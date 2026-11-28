@@ -1,4 +1,7 @@
-# FLE environment variables (v1.3.0, dense line)
+# FLE environment variables (v1.3.1, dense line)
+
+v1.3.1 adds the prefix checkpoint (`FLE_CKPT_PRAEFIX`, `FLE_CACHE_LOAD_PIN`), `FLE_MMVQ_MAX`, upstream's rotated K/V order in
+the flash-attention kernel (#32407, always on) and partial-vocabulary DSpine heads. Everything else is as in v1.3.0.
 
 v1.3.0 is FLE's dense line: upstream llama.cpp `344846b4f` (2026-10-30) plus the changes that run Katy and Kate
 (Qwen3.8-27B fine-tunes with Gated DeltaNet layers) with the DSpine draft head. Every change listed here is off unless
@@ -35,6 +38,19 @@ on one RTX PRO 4500 Blackwell (32 GB) with Katy (IQ4_XS) and the DSpine b16 head
 | `FLE_MITSCHNITT_ALLES` | off | With `FLE_MITSCHNITT`: also write rows of chunks without a verify step (prefill). | - |
 | `FLE_MITSCHNITT_MAX_GB` | off | With `FLE_MITSCHNITT`: stop recording when the file reaches this size. | - |
 
+## Prompt cache and checkpoints (v1.3.1)
+
+Hybrid models (Gated DeltaNet) cannot roll their recurrent state back token by token; when a long prompt changes late,
+the server can only continue from a context checkpoint before the change. The checkpoints live in a ring
+(`--ctx-checkpoints`), and the one at the end of the unchanged system prompt is the oldest and goes first.
+
+| Variable | Default | What it does | Measured |
+|---|---|---|---|
+| `FLE_CKPT_PRAEFIX` | off | `1`: creates one checkpoint at the end of the leading system messages (the tool list included, as Qwen templates put it there) and pins it: the ring does not evict it and it does not count against `--ctx-checkpoints`. The state lives in host RAM, one checkpoint per slot. Logs `FLE_CKPT_PRAEFIX: pinned` when it is set. | Agent that compacts its history, first turn after a compaction: 51,448 → 33,494 tokens recomputed, prefill 40.8 → 28.8 s (Katy, 32-layer test model on a 16 GB card); answers identical with and without the switch |
+| `FLE_CKPT_PRAEFIX_MIN` | 256 | Shortest prefix (tokens) worth a pinned checkpoint. We run 4096. | - |
+| `FLE_CACHE_LOAD_PIN` | off | `1`: the RAM prompt cache (`--cache-ram`) normally skips a stored prompt that shares less than 25 % of its length with the new one. With this switch such a prompt is still loaded if it carries a pinned prefix checkpoint inside the shared part, so the slot continues there instead of recomputing everything. Only useful together with `FLE_CKPT_PRAEFIX`. | needed for the saving above when another client used the slot in between |
+| `FLE_CACHE_LOAD_MIN_TOKENS` | 4096 | With `FLE_CACHE_LOAD_PIN`: the pinned checkpoint must be at least this long. | - |
+
 ## Sampler
 
 | Variable | Default | What it does | Measured |
@@ -50,8 +66,11 @@ on one RTX PRO 4500 Blackwell (32 GB) with Katy (IQ4_XS) and the DSpine b16 head
 | `FLE_GRAPH_FORMEN` | off | `1`: one CUDA graph per batch shape instead of one graph that is rebuilt when the shape changes (draft, verify and prefill alternate). Technique from Infernix. | +0.5 %, noise, k72 |
 | `FLE_IQ4_MMA` | off | `1`: Tensor Core verify kernel for IQ4_XS, Q4_K and Q5_K at 9 to 16 columns (weights stay packed, F16 activations, `mma.sync m16n8k16`, cp.async double buffering, deterministic split-K). Technique from Infernix. KLD is slightly better because activations stay in F16. | **slower in decode**: −7.1 % (−15.1…−0.9) agent, k73c; KLD −0.0015 / −0.0004 / −0.0003, k76. Leave off |
 | `FLE_IQ4_MMA_Q6` | off | With `FLE_IQ4_MMA`: the same kernel for Q6_K. Slower than the stock path on our card. | - |
+| `FLE_MMVQ_MAX` | off | `<n>`: use the mmvq kernel only up to n tokens per batch and mmq above, instead of the tuned per-architecture tables. For tuning verify rounds of a given draft length. | not in the production setup |
+| rotated K/V order (v1.3.1) | always on | Upstream PR #32407 (Gaurav Garg): with multi-stage loading, concurrent CUDA blocks of the flash-attention kernel walk the K/V blocks in a rotated order so they share them in L2. Not a switch. | agent +3.7 %, code ±0 (temperature 0, cold n-gram table, Kate); outputs identical; `test-backend-ops -o FLASH_ATTN_EXT` 4040/4040 |
+| partial-vocabulary DSpine head (v1.3.1) | - | A DSpine head whose output matrix covers only part of the vocabulary (with a `d2t` map, as in EAGLE-3 heads) now works with the lattice step: the step takes its rows from the target model's full output matrix. | head cut to Kate's 65,536 most frequent output tokens (99.76 % of them): agent +1.5 %, code +2.7 % (Kate) |
 
 ## What we run
 
-Katy in production (and Kate, same build): `FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1 LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1`,
-optionally `FLE_NGRAM_MOD_FILE`. The command line is in the [README](../../README.md#kate-and-katy).
+Kate in production (v1.3.1): `FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1 LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_CKPT_PRAEFIX=1
+FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1`, `--spec-ngram-mod-n-max 15`, optionally `FLE_NGRAM_MOD_FILE`. The command line is in the [README](../../README.md#kate-and-katy).

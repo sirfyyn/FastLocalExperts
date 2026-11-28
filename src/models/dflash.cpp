@@ -1390,7 +1390,13 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (model.dflash_selector_hidden) {
         build_dflash2_selector(*this, model, inp_tokens);
     } else if (model.dspine_codebook) {
-        build_dspine_lattice(*this, model, inp_tokens, output, dspine);
+        // FLE (partial draft vocabulary): with d2t the head computes with its small output matrix; the lattice step
+        // looks up rows by target-model token id and therefore needs the full output matrix of the target model
+        ggml_tensor * output_voll = output;
+        if (model.d2t && cparams.ctx_other != nullptr) {
+            output_voll = llama_get_model(cparams.ctx_other)->output;
+        }
+        build_dspine_lattice(*this, model, inp_tokens, output_voll, dspine);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
     }

@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "server-fle-ckpt.h"
 
 #include <sstream>
 
@@ -1854,12 +1855,16 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        // don't trash large prompts (FLE_CACHE_LOAD_PIN: unless a pinned prefix checkpoint lies within the lcp)
+        const bool fle_pin = f_keep_cur < 0.25f && fle_ckpt::laden_pin_ok(it->prompt.checkpoints, lcp_cur);
+        if (f_keep_cur < 0.25f && !fle_pin) {
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (fle_pin ? f_sim_best < f_sim_cur : (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur)) {
+            if (fle_pin) {
+                SRV_INF(" - FLE_CACHE_LOAD_PIN: candidate with lcp = %d of %zu tokens, f_keep = %.3f, pinned checkpoint within lcp\n", lcp_cur, it->prompt.tokens.size(), f_keep_cur);
+            }
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 

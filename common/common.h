@@ -1316,6 +1316,8 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
+    bool fle_pinned = false; // FLE_CKPT_PRAEFIX: not evicted by the checkpoint ring (tools/server/server-fle-ckpt.h)
+
     llama_pos pos_min;
     llama_pos pos_max;
 
