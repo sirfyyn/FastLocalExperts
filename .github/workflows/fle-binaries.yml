@@ -12,7 +12,7 @@ name: FLE binaries
 # The CUDA runtime (cudart, cublas, cublasLt) is not part of the packages: the launcher puts the
 # matching upstream llama.cpp cudart package next to them (same CUDA major version).
 #
-# The web UI is built once from tools/ui (job "web-ui") and put into the engine builds as prebuilt
+# The web UI (Llama Chat, ui/apps/chat since upstream #32032) is built once (job "web-ui") and put into the engine builds as prebuilt
 # assets, so the builds do not download anything for it. If that job fails, the engine builds fall
 # back to the prebuilt UI of the llama.cpp project, and without it to no embedded UI.
 #
@@ -56,13 +56,13 @@ jobs:
     outputs:
       sha: ${{ steps.src.outputs.sha }}
     steps:
-      - name: Check out tools/ui
+      - name: Check out the UI sources
         uses: actions/checkout@v6
         with:
           ref: ${{ env.SRC_REF }}
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: tools/ui
+          sparse-checkout: ui
 
       - name: Resolve the commit
         id: src
@@ -75,27 +75,27 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: tools/ui/package-lock.json
+          cache-dependency-path: ui/apps/chat/package-lock.json
 
       - name: Install dependencies
         id: npm_ci
         continue-on-error: true
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
         run: npm ci
 
       - name: Build the UI
         id: npm_build
         if: steps.npm_ci.outcome == 'success'
         continue-on-error: true
-        working-directory: tools/ui
+        working-directory: ui/apps/chat
         run: |
           export LLAMA_BUILD_NUMBER="b$(git rev-list --count HEAD)"
           npm run build
 
       - name: Report
         run: |
-          if [ -f tools/ui/dist/index.html ]; then
-            echo "UI built: $(find tools/ui/dist -type f | wc -l) files"
+          if [ -f ui/apps/chat/dist/index.html ]; then
+            echo "UI built: $(find ui/apps/chat/dist -type f | wc -l) files"
           else
             echo "::warning::the web UI could not be built; the engine builds fall back to the prebuilt UI download, or to no embedded UI"
           fi
@@ -104,7 +104,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: fle-ui-dist
-          path: tools/ui/dist/
+          path: ui/apps/chat/dist/
           retention-days: 1
           if-no-files-found: warn
           overwrite: true
@@ -156,7 +156,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: fle-ui-dist
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Configure ccache
         run: |
@@ -187,7 +187,7 @@ jobs:
           echo "cpus: $(nproc)"
           free -m
           df -h /
-          ls tools/ui/dist | head -n 20 || true
+          ls ui/apps/chat/dist | head -n 20 || true
 
       - name: Configure
         run: |
@@ -338,7 +338,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: fle-ui-dist
-          path: tools/ui/dist
+          path: ui/apps/chat/dist
 
       - name: Install the CUDA toolkit ${{ env.CUDA_REDIST_VERSION }}
         run: .\.github\fle-binaries\install_cuda_windows.ps1 -Version $env:CUDA_REDIST_VERSION -Destination $env:FLE_CUDA_ROOT
@@ -383,7 +383,7 @@ jobs:
           ccache --version
           python --version
           Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[int]($_.Free / 1GB)}}
-          Get-ChildItem tools\ui\dist -ErrorAction SilentlyContinue | Select-Object -First 20 | Format-Table Name
+          Get-ChildItem ui\apps\chat\dist -ErrorAction SilentlyContinue | Select-Object -First 20 | Format-Table Name
 
       - name: Configure
         run: |
