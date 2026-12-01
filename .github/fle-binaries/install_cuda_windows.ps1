@@ -14,7 +14,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $Destination,
     [string[]] $Components = @(
         'cuda_crt', 'cuda_cudart', 'cuda_nvcc', 'libnvvm', 'libcublas', 'cccl',
-        'cuda_nvtx', 'cuda_profiler_api', 'visual_studio_integration', 'cuda_cuobjdump'
+        'cuda_nvtx', 'cuda_profiler_api', 'visual_studio_integration', 'cuda_cuobjdump', 'cuda_nvml_dev'
     )
 )
 
