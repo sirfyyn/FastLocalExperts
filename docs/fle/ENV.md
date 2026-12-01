@@ -1,4 +1,7 @@
-# FLE environment variables (v1.3.1, dense line)
+# FLE environment variables (v1.4.0, dense line)
+
+v1.4.0 moves the dense line onto upstream llama.cpp v1.1.0 (`171527522`). Upstream's own Gated DeltaNet replay (#31669)
+replaces `FLE_RS_WINDOW` and `FLE_GDN_REPLAY`, which are ignored from v1.4.0; every other variable works as in v1.3.1.
 
 v1.3.1 adds the prefix checkpoint (`FLE_CKPT_PRAEFIX`, `FLE_CACHE_LOAD_PIN`), `FLE_MMVQ_MAX`, upstream's rotated K/V order in
 the flash-attention kernel (#32407, always on) and partial-vocabulary DSpine heads. Everything else is as in v1.3.0.
@@ -18,11 +21,15 @@ on one RTX PRO 4500 Blackwell (32 GB) with Katy (IQ4_XS) and the DSpine b16 head
 
 ## Verify rounds in hybrid models
 
+From **v1.4.0** the two switches below have no effect and are ignored: upstream llama.cpp v1.1.0 replays the accepted
+tokens through the Gated DeltaNet state on its own (#31669, automatic for Qwen3.5/3.8 with a draft model), so FLE's own
+window and replay were removed when the dense line moved onto v1.1.0. Their rows describe v1.3.x.
+
 | Variable | Default | What it does | Measured |
 |---|---|---|---|
 | `FLE_RS_WINDOW` | off | The short causal convolution in front of each Gated DeltaNet layer keeps its last inputs as a window addressed by an index input, so rolling a rejected draft back moves the index instead of copying buffers. Needs `--parallel 1`. Prints one line at start saying whether it took effect. | +1.2 % (+1.1…+1.3), k28; recurrent state 35.6 instead of 90 MiB; bit-identical on 30 of 30 tasks |
 | `FLE_GDN_REPLAY` | off | Needs `FLE_RS_WINDOW`. Instead of one recurrent-state snapshot per drafted position, a verify round keeps one saved level and replays the accepted tokens through the DeltaNet update. Only layers on CUDA; layers on the CPU keep snapshots. | +4.6 % (+4.5…+4.7) over the window, k30; recurrent state 348 instead of 2,340 MiB; bit-identical 30/30. With less VRAM the freed memory matters more: +23.7 % at 20 GB (k32), +16.6 % at 16 GB (k33) |
-| `FLE_RS_SEQ` | off | `<n>`: deeper recurrent rollback than the draft model needs, so n-gram drafts of up to n tokens roll back through the recurrent state instead of a checkpoint. Cheap with `FLE_GDN_REPLAY`, expensive with snapshots. | not in the production setup |
+| `FLE_RS_SEQ` | off | `<n>`: deeper recurrent rollback than the draft model needs, so n-gram drafts of up to n tokens roll back through the recurrent state instead of a checkpoint. In v1.4.0 it raises upstream's `n_rs_seq`. | v1.4.0, Kate, `FLE_RS_SEQ=32` with n-gram drafts up to 32: decode −2.6 % (−5.7…+0.1), acceptance −6.2 % (4 seeds, 96 paired runs); not in the production setup |
 
 ## Speculative decoding
 
@@ -72,5 +79,7 @@ the server can only continue from a context checkpoint before the change. The ch
 
 ## What we run
 
-Kate in production (v1.3.1): `FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1 LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_CKPT_PRAEFIX=1
-FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1`, `--spec-ngram-mod-n-max 15`, optionally `FLE_NGRAM_MOD_FILE`. The command line is in the [README](../../README.md#kate-and-katy).
+Kate in production (v1.4.0, since 1 December 2026): `LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_CKPT_PRAEFIX=1
+FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1`, `--spec-draft-sampling probabilistic`, `--spec-ngram-mod-n-max 15`,
+f16 KV cache. Before v1.4.0 also `FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1`. A persistent n-gram table (`FLE_NGRAM_MOD_FILE`)
+gave nothing measurable on agent tasks (−0.1 %, 1 December 2026). The command line is in the [README](../../README.md#kate-and-katy).

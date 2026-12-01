@@ -25,6 +25,7 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
+                         bool   rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -74,19 +75,11 @@ public:
     // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
     uint32_t n_rs_seq = 0;
 
-    // FLE_RS_WINDOW=1: the conv history r holds one window of history plus verify columns per cell, one copy per
-    // layer instead of one per snapshot; a rollback only moves the start of the window. Single sequence only.
-    bool     r_window = false;
-    uint32_t r_win_d  = 0; // history columns
-    uint32_t r_win_w  = 0; // window columns
-    uint32_t r_win_ch = 0; // channels
-
-    // FLE_GDN_REPLAY=1: S keeps two rows, k/v/g/beta of the last verify batch are recorded per layer
-    bool s_replay = false;
-    std::vector<bool> s_replay_l; // per layer: only layers in a CUDA buffer replay
-
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
+
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
@@ -104,17 +97,12 @@ public:
         int32_t   tail = -1;
 
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
-        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
 
-        // FLE_RS_WINDOW: columns written by the last ubatch, and where this ubatch reads its history
-        uint32_t win_n     = 0;
-        uint32_t win_start = 0;
-
-        // FLE_GDN_REPLAY: tokens to fold before the next ubatch, and the size of the last ubatch
-        int32_t  rep_m = 0;
-        uint32_t rep_n = 0;
-        int32_t  rep_pend = 0; // fold restored from a saved state, applied by the next ubatch
+        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -136,9 +124,12 @@ public:
     // per layer
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
-    std::vector<ggml_tensor *> rec_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -203,20 +194,16 @@ public:
     uint32_t get_size() const;
 
     ggml_tensor * get_r_l(int32_t il) const;
-
-    bool     r_window() const;
-    uint32_t r_win_w() const;
-    uint32_t r_win_d() const;
-
-    bool s_replay() const;
-    bool s_replay(int32_t il) const;
-    int32_t replay_m() const;
-    ggml_tensor * get_rec_l(int32_t il) const;
-    uint32_t r_win_start() const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const;
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    bool     get_rs_replay() const;
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;

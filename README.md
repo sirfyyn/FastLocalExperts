@@ -40,12 +40,13 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 
 ## Kate and Katy
 
-> **v1.3.x is the dense line.** It is upstream llama.cpp `344846b4f` (2026-10-30) plus the engine changes that run
-> Katy and Kate, two Qwen3.8-27B fine-tunes, at about 155 tokens/s on one 32 GB card with the DSpine draft head.
-> v1.3.1 adds a pinned prefix checkpoint for agents that compact their history, upstream's rotated flash-attention K/V
+> **v1.3.x and v1.4.x are the dense line.** v1.4.0 is upstream llama.cpp v1.1.0 (`171527522`, 2026-11-26) plus the
+> engine changes that run Katy and Kate, two Qwen3.8-27B fine-tunes, at about 180 tokens/s on one 32 GB card with the
+> DSpine draft head; Kate decodes 8.5 % faster than on v1.3.1 ([release notes](docs/fle/RELEASE-v1.4.0.md)).
+> v1.3.1 added a pinned prefix checkpoint for agents that compact their history, upstream's rotated flash-attention K/V
 > order (#32407) and partial-vocabulary DSpine heads ([release notes](docs/fle/RELEASE-v1.3.1.md)).
 > The MoE features described further down (GPU expert cache, expert store, split experts, `/fle/status`) are **not**
-> in v1.3.0: for DeepSeek V4.1 Flash, Rin and Qwen3.8-Flash-Next use
+> in the dense line: for DeepSeek V4.1 Flash, Rin and Qwen3.8-Flash-Next use
 > [v1.2.6](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v1.2.6). [FLE Link](https://flelink.run)
 > chooses the line per recipe: Kate and Katy get the dense line, the MoE recipes stay on v1.2.6.
 
@@ -67,23 +68,26 @@ It no longer refuses requests the original refused for safety reasons: you are r
 
 One RTX PRO 4500 Blackwell (32 GB), Linux, IQ4_XS, DSpine b16 head (Q4_K_M) with n-max 15 and the n-gram table,
 temperature 1.0. What each engine change gained is in [docs/fle/ENV.md](docs/fle/ENV.md) and the
-release notes of [v1.3.0](docs/fle/RELEASE-v1.3.0.md) and [v1.3.1](docs/fle/RELEASE-v1.3.1.md).
+release notes of [v1.3.0](docs/fle/RELEASE-v1.3.0.md), [v1.3.1](docs/fle/RELEASE-v1.3.1.md) and
+[v1.4.0](docs/fle/RELEASE-v1.4.0.md).
 
-**Run it with FLE Link:** `flelink run kate-27b-dspine` (0.1.17 or newer for Kate v2 and FLE v1.3.1). By hand:
+**Run it with FLE Link:** `flelink run kate-27b-dspine` (0.1.17 or newer for Kate v2). By hand (v1.4.0):
 
 ```bash
-FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1 LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 \
+LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 \
 FLE_CKPT_PRAEFIX=1 FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1 \
 ./build/bin/llama-server -m kate-27b-IQ4_XS-imat-R1-A-heal-A2.gguf \
   -md Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf --spec-type draft-dflash,ngram-mod \
-  --spec-draft-n-max 15 --spec-draft-p-min 0 --spec-draft-ngl all \
+  --spec-draft-n-max 15 --spec-draft-p-min 0 --spec-draft-ngl all --spec-draft-sampling probabilistic \
   --spec-ngram-mod-n-min 8 --spec-ngram-mod-n-max 15 --spec-ngram-mod-n-match 16 \
   -ngl 99 -c 32768 -fa on --parallel 1 --jinja -t 8 \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
 ```
 
-`FLE_RS_WINDOW` and `FLE_GDN_REPLAY` need `--parallel 1`. At about 150k tokens of context, `-ctk f16 -ctv f16` decoded
-27.7 % faster than q8_0 (k62) but needs more VRAM; we run 163,840 tokens with f16 on 32 GB.
+`--spec-draft-sampling probabilistic` lets the draft head sample its proposal and Kate verify it by rejection sampling
+(lossless); with the FLE Link recipe settings it decoded 12.2 % faster than greedy drafting. On v1.3.x, also set
+`FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1` (they need `--parallel 1`); v1.4.0 ignores both. At about 150k tokens of context,
+`-ctk f16 -ctv f16` decoded 27.7 % faster than q8_0 (k62) but needs more VRAM; we run 163,840 tokens with f16 on 32 GB.
 
 ## What FLE is
 
@@ -305,8 +309,8 @@ measurements behind this table are on the [model card](https://huggingface.co/si
 
 ## Tools and documentation
 
-- [`docs/fle/ENV.md`](docs/fle/ENV.md): every `FLE_*` variable of v1.3.1; the MoE variables of v1.2.x are in [v1.2.6's ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v1.2.6/docs/fle/ENV.md).
-- [`docs/fle/RELEASE-v1.3.0.md`](docs/fle/RELEASE-v1.3.0.md) and [`docs/fle/RELEASE-v1.3.1.md`](docs/fle/RELEASE-v1.3.1.md): what each release changes, with the measured runs.
+- [`docs/fle/ENV.md`](docs/fle/ENV.md): every `FLE_*` variable of the dense line (v1.3.x, v1.4.0); the MoE variables of v1.2.x are in [v1.2.6's ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v1.2.6/docs/fle/ENV.md).
+- [`docs/fle/RELEASE-v1.3.0.md`](docs/fle/RELEASE-v1.3.0.md), [`docs/fle/RELEASE-v1.3.1.md`](docs/fle/RELEASE-v1.3.1.md) and [`docs/fle/RELEASE-v1.4.0.md`](docs/fle/RELEASE-v1.4.0.md): what each release changes, with the measured runs.
 - [`docs/fle/fle-paper-v1.0.1.pdf`](docs/fle/fle-paper-v1.0.1.pdf): the technical report as archived with `v1.0.1`.
 
 ## Making Rhea fast: eight short films
@@ -343,7 +347,8 @@ pull requests are the best way to send them.
 
 ## Built on llama.cpp
 
-FLE is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). **v1.3.0** is based on commit `344846b4f`
+FLE is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). **v1.4.0** is based on the upstream release
+v1.1.0 (`171527522`, 2026-11-26). **v1.3.x** is based on commit `344846b4f`
 (2026-10-30) plus the cherry-picked upstream changes listed in the release notes. **v1.2.x** is based on commit
 `6a1a922d` (2026-09-05) plus the upstream changes #28302 (checkpoint eviction), #29599 (`llama_prefetch_rows`) and,
 partly and adapted, #29761 (Qwen4Exp MTP). Everything FLE does not change works as in upstream: its README is kept in
