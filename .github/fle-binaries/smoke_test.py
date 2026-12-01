@@ -40,7 +40,7 @@ MODEL_SHA256 = "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739
 # options that only exist in the FLE fork
 # v1.3.0 (dense line) adds no command-line options: the FLE build is recognised by its FLE_* switches in the libraries
 FLE_OPTIONS = ()
-FLE_MARKERS = (b"FLE_GDN_REPLAY", b"FLE_SAMPLE_TOPK")
+FLE_MARKERS = (b"FLE_RS_SEQ", b"FLE_SAMPLE_TOPK")  # v1.4.0: FLE_GDN_REPLAY is gone (upstream #31669)
 
 # lines of the server log worth showing in the CI log
 INTERESTING = (
