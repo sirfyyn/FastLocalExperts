@@ -159,7 +159,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     GGML_ASSERT(n_conv <= inp->n_conv);
 
     if (hist_rows == nullptr) {
-        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
+        hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs, nullptr, true); // FLE_RS_VIEW
     }
     GGML_ASSERT(hist_rows->ne[0] == conv_states_all->ne[0] && hist_rows->ne[1] == n_seqs);
 

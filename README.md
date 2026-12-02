@@ -43,6 +43,7 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 > **v1.3.x and v1.4.x are the dense line.** v1.4.0 is upstream llama.cpp v1.1.0 (`171527522`, 2026-11-26) plus the
 > engine changes that run Katy and Kate, two Qwen3.8-27B fine-tunes, at about 180 tokens/s on one 32 GB card with the
 > DSpine draft head; Kate decodes 8.5 % faster than on v1.3.1 ([release notes](docs/fle/RELEASE-v1.4.0.md)).
+> v1.4.1 adds `FLE_RS_VIEW=1`, another 1.0 % for Kate with identical outputs ([release notes](docs/fle/RELEASE-v1.4.1.md)).
 > v1.3.1 added a pinned prefix checkpoint for agents that compact their history, upstream's rotated flash-attention K/V
 > order (#32407) and partial-vocabulary DSpine heads ([release notes](docs/fle/RELEASE-v1.3.1.md)).
 > The MoE features described further down (GPU expert cache, expert store, split experts, `/fle/status`) are **not**
@@ -68,13 +69,13 @@ It no longer refuses requests the original refused for safety reasons: you are r
 
 One RTX PRO 4500 Blackwell (32 GB), Linux, IQ4_XS, DSpine b16 head (Q4_K_M) with n-max 15 and the n-gram table,
 temperature 1.0. What each engine change gained is in [docs/fle/ENV.md](docs/fle/ENV.md) and the
-release notes of [v1.3.0](docs/fle/RELEASE-v1.3.0.md), [v1.3.1](docs/fle/RELEASE-v1.3.1.md) and
-[v1.4.0](docs/fle/RELEASE-v1.4.0.md).
+release notes of [v1.3.0](docs/fle/RELEASE-v1.3.0.md), [v1.3.1](docs/fle/RELEASE-v1.3.1.md),
+[v1.4.0](docs/fle/RELEASE-v1.4.0.md) and [v1.4.1](docs/fle/RELEASE-v1.4.1.md).
 
-**Run it with FLE Link:** `flelink run kate-27b-dspine` (0.1.17 or newer for Kate v2). By hand (v1.4.0):
+**Run it with FLE Link:** `flelink run kate-27b-dspine` (0.1.17 or newer for Kate v2). By hand (v1.4.1):
 
 ```bash
-LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 \
+LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_RS_VIEW=1 \
 FLE_CKPT_PRAEFIX=1 FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1 \
 ./build/bin/llama-server -m kate-27b-IQ4_XS-imat-R1-A-heal-A2.gguf \
   -md Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf --spec-type draft-dflash,ngram-mod \
@@ -86,7 +87,7 @@ FLE_CKPT_PRAEFIX=1 FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1 \
 
 `--spec-draft-sampling probabilistic` lets the draft head sample its proposal and Kate verify it by rejection sampling
 (lossless); with the FLE Link recipe settings it decoded 12.2 % faster than greedy drafting. On v1.3.x, also set
-`FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1` (they need `--parallel 1`); v1.4.0 ignores both. At about 150k tokens of context,
+`FLE_RS_WINDOW=1 FLE_GDN_REPLAY=1` (they need `--parallel 1`); v1.4.x ignores both, and v1.4.0 has no `FLE_RS_VIEW`. At about 150k tokens of context,
 `-ctk f16 -ctv f16` decoded 27.7 % faster than q8_0 (k62) but needs more VRAM; we run 163,840 tokens with f16 on 32 GB.
 
 ## What FLE is
@@ -309,8 +310,8 @@ measurements behind this table are on the [model card](https://huggingface.co/si
 
 ## Tools and documentation
 
-- [`docs/fle/ENV.md`](docs/fle/ENV.md): every `FLE_*` variable of the dense line (v1.3.x, v1.4.0); the MoE variables of v1.2.x are in [v1.2.6's ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v1.2.6/docs/fle/ENV.md).
-- [`docs/fle/RELEASE-v1.3.0.md`](docs/fle/RELEASE-v1.3.0.md), [`docs/fle/RELEASE-v1.3.1.md`](docs/fle/RELEASE-v1.3.1.md) and [`docs/fle/RELEASE-v1.4.0.md`](docs/fle/RELEASE-v1.4.0.md): what each release changes, with the measured runs.
+- [`docs/fle/ENV.md`](docs/fle/ENV.md): every `FLE_*` variable of the dense line (v1.3.x, v1.4.x); the MoE variables of v1.2.x are in [v1.2.6's ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v1.2.6/docs/fle/ENV.md).
+- [`docs/fle/RELEASE-v1.3.0.md`](docs/fle/RELEASE-v1.3.0.md), [`docs/fle/RELEASE-v1.3.1.md`](docs/fle/RELEASE-v1.3.1.md), [`docs/fle/RELEASE-v1.4.0.md`](docs/fle/RELEASE-v1.4.0.md) and [`docs/fle/RELEASE-v1.4.1.md`](docs/fle/RELEASE-v1.4.1.md): what each release changes, with the measured runs.
 - [`docs/fle/fle-paper-v1.0.1.pdf`](docs/fle/fle-paper-v1.0.1.pdf): the technical report as archived with `v1.0.1`.
 
 ## Making Rhea fast: eight short films
