@@ -1,4 +1,4 @@
-// fle-ablation (Rhea uncensored, 2026-10-10, decision book no. 117/118): abliteration tool.
+// fle-ablation (Rhea uncensored, 2026-10-10): abliteration tool.
 // Tess port 2026-12-04 (Qwen4-35B-A3B, qwen4exp on v1.4.1): capture reads 'l_last-<il>' = stream after layer il, [n_embd, hc, T];
 // mean over the hc streams at the last token of the output rows. .bin format: float32 [n_prompt][n_layer][n_embd]
 // (n_layer without the MTP block), plus <name>.json - fits richtungen.py / kandidaten.py / ablehnung_pruefen.py.

@@ -29,7 +29,7 @@ static bool fle_hc_lr() {
     return on;
 }
 
-// FLE ablation (Rhea uncensored, 2026-10-10, decision book no. 117/118): run-time switch that removes a direction r (the
+// FLE ablation (Rhea uncensored, 2026-10-10): run-time switch that removes a direction r (the
 // "refusal direction") from all writes into the residual stream: x <- x - (x.r) r, for the embedding, the output of every
 // attention block, every FFN block and the PLE injection. Because the hyper-connection streams only grow by
 // "stream + weight * block output" (build_hc_combine), no stream contains a component along r afterwards:
