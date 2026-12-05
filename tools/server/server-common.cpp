@@ -1670,13 +1670,14 @@ json oaicompat_chat_params_parse(
 
     llama_params["prompt"] = out_session.prompt().str();
 
-    // FLE_QWEN4_ENCODER=1 (Tess, 04.12.2026): Prompt nach Qwens Referenz-Encoder (encoding_qwen4.py, nachgebaut in
-    // common/chat-qwen4.cpp) als Token-IDs. Der Text ist derselbe wie aus der Kompat-Vorlage, aber Sonder-Token-Texte in Daten
-    // (Systemtext, Werkzeugergebnisse, Dateien) bleiben Text statt Steuer-Token. Nur ohne Medien; Bilder bleiben beim Jinja-Weg.
+    // FLE: the prompt as token ids from Qwen's reference encoder (encoding_qwen4.py, rebuilt in common/chat-qwen4.cpp). The
+    // text is the same as from the compatibility template, but control-token texts inside data (system text, tool results,
+    // files) stay text instead of becoming control tokens. Only without media; requests with images keep the Jinja path.
+    // On by default for Qwen4 models with their own chat template (opt.qwen4_encoder, decided at load in server-context.cpp;
+    // FLE_QWEN4_ENCODER=0/1 overrides), per request "fle_qwen4_encoder": true/false.
     {
-        static const bool fle_qwen4_enc = [] { const char * v = std::getenv("FLE_QWEN4_ENCODER"); return v != nullptr && std::atoi(v) != 0; }();
         const bool fle_qwen4_enc_an = body.contains("fle_qwen4_encoder") && body.at("fle_qwen4_encoder").is_boolean()
-            ? body.at("fle_qwen4_encoder").get<bool>() : fle_qwen4_enc;
+            ? body.at("fle_qwen4_encoder").get<bool>() : opt.qwen4_encoder;
         if (fle_qwen4_enc_an && out_files.empty() && body.contains("messages")) {
             try {
                 qwen4_encode_opts eo;

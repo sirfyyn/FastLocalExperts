@@ -393,6 +393,7 @@ struct server_chat_params {
     std::string media_path;
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    bool qwen4_encoder = false; // FLE: Qwen4 reference encoder for chat requests without media (decided at load)
 };
 
 // used by /completions endpoint

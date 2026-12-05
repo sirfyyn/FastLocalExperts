@@ -1779,6 +1779,24 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser
             };
 
+            // FLE: Qwen's reference chat encoder (common/chat-qwen4.cpp) is the default for Qwen4 models that run with their own
+            // chat template: architecture qwen4exp, no --chat-template, and the template's reasoning-effort check. FLE_QWEN4_ENCODER=0/1
+            // overrides; a request can still set "fle_qwen4_encoder". Requests with media keep the Jinja/mtmd path.
+            {
+                char arch[64] = "";
+                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+                const std::string tmpl_src = common_chat_templates_source(chat_params.tmpls.get(), "");
+                const bool qwen4_tmpl = std::string(arch) == "qwen4exp" && params_base.chat_template.empty() &&
+                    tmpl_src.find("Supported efforts are xhigh, high, low and off") != std::string::npos;
+                const char * env = std::getenv("FLE_QWEN4_ENCODER");
+                const bool   env_set = env != nullptr && *env != '\0';
+                chat_params.qwen4_encoder = env_set ? std::atoi(env) != 0 : qwen4_tmpl;
+                if (env_set || qwen4_tmpl) {
+                    SRV_INF("Qwen4 reference encoder: %s (%s)\n", chat_params.qwen4_encoder ? "on" : "off",
+                            env_set ? "FLE_QWEN4_ENCODER" : "Qwen4 chat template");
+                }
+            }
+
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                 auto it = params_base.default_template_kwargs.find("preserve_reasoning");
