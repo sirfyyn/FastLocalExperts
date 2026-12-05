@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <vector>
 
 // FLE_HC_LR=1 computes the low-rank projection of the hyper-connection (down, SiLU, up, gating, mean, inject) as two kernels
@@ -25,6 +27,145 @@ static bool fle_hc_lr() {
         return a;
     }();
     return on;
+}
+
+// FLE Abliteration (Rhea unzensiert, 2026-10-10, Entscheidungsbuch Nr. 117/118): Laufzeit-Schalter, der eine Richtung r (die
+// "Ablehnungsrichtung") aus allen Schreibzugriffen in den Residualstrom entfernt: x <- x - (x.r) r, fuer die Einbettung, die
+// Ausgabe jedes Aufmerksamkeitsblocks, jedes FFN-Blocks und die PLE-Einspeisung. Weil die Streams der Hyper-Connections nur
+// durch "Strom + Gewicht * Blockausgabe" wachsen (build_hc_combine), enthaelt danach kein Strom mehr einen Anteil entlang r:
+// das ist dasselbe wie das Orthogonalisieren der Ausgangsgewichte (Arditi et al. 2024), nur zur Laufzeit und fuer jede Quant-Stufe.
+//   FLE_ABLATION=<Datei>      rohe float32; n_embd Werte (eine Richtung fuer alle Schichten) oder (n_layer+1)*n_embd Werte
+//                             (Platz 0 = Einbettung, Platz 1+il = Schicht il). Jede Zeile wird auf Laenge 1 gebracht.
+//   FLE_ABLATION_LAYERS=a-b   nur Schichten a..b (nur bei einer Richtung; a=0 schliesst die Einbettung ein), Vorgabe alle
+//   FLE_ABLATION_SCALE=s      Staerke (Vorgabe 1,0; 0 = aus, 0 < s < 1 teilweise)
+//   FLE_ABLATION_INIT=1       Knoten im Graphen anlegen, Richtung kommt spaeter ueber llama_fle_ablation_set (Werkzeug fle-ablation)
+// Ohne diese Variablen entsteht kein einziger Knoten: der Pfad ist exakt der alte.
+namespace {
+struct fle_abl_state {
+    std::mutex                   mu;
+    int                          state  = -1;      // -1 noch nicht entschieden, 0 aus, 1 an
+    int64_t                      n_slot = 0;
+    int64_t                      n_embd = 0;
+    std::vector<float>           host;             // n_slot * n_embd, je Zeile Laenge 1 (oder 0)
+    struct bank { ggml_context * ctx = nullptr; ggml_backend_buffer_t buf = nullptr; ggml_tensor * t = nullptr; };
+    std::map<ggml_backend_buffer_type_t, bank> banks;
+};
+fle_abl_state & fle_abl() {
+    static fle_abl_state * s = new fle_abl_state;   // lebt bis Prozessende (kein Abbau nach dem CUDA-Backend)
+    return *s;
+}
+void fle_abl_normalize(std::vector<float> & v, int64_t n_slot, int64_t n_embd, float scale) {
+    const float k = std::sqrt(std::max(0.0f, scale));
+    for (int64_t s = 0; s < n_slot; ++s) {
+        double q = 0.0;
+        for (int64_t i = 0; i < n_embd; ++i) { q += (double) v[s*n_embd + i] * v[s*n_embd + i]; }
+        const float inv = q > 0.0 ? (float) (k / std::sqrt(q)) : 0.0f;
+        for (int64_t i = 0; i < n_embd; ++i) { v[s*n_embd + i] *= inv; }
+    }
+}
+// einmal je Prozess aus der Umgebung entscheiden; true = Knoten bauen
+bool fle_abl_active(int64_t n_embd, int64_t n_layer) {
+    auto & st = fle_abl();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.state == 0 || st.state == 1) {
+        const bool passt = st.state == 1 && st.n_embd == n_embd && st.n_slot == n_layer + 1;
+        if (st.state == 1 && !passt) {
+            LLAMA_LOG_WARN("[fle-ablation] shape mismatch (set %" PRId64 " slots x %" PRId64 ", graph wants %" PRId64 " x %" PRId64 "): NO ablation nodes\n",
+                           st.n_slot, st.n_embd, n_layer + 1, n_embd);
+        }
+        return passt;
+    }
+    st.state = 0;
+    const char * path = std::getenv("FLE_ABLATION");
+    const char * init = std::getenv("FLE_ABLATION_INIT");
+    if (!path && !(init && std::atoi(init) != 0)) {
+        return false;
+    }
+    st.n_embd = n_embd;
+    st.n_slot = n_layer + 1;
+    st.host.assign((size_t) (st.n_slot * n_embd), 0.0f);
+    if (path) {
+        FILE * f = std::fopen(path, "rb");
+        if (!f) { LLAMA_LOG_WARN("[fle-ablation] cannot open %s: off\n", path); return false; }
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        std::vector<float> raw((size_t) sz / sizeof(float));
+        const size_t got = std::fread(raw.data(), sizeof(float), raw.size(), f);
+        std::fclose(f);
+        if (got != raw.size()) { LLAMA_LOG_WARN("[fle-ablation] short read of %s: off\n", path); return false; }
+        float scale = 1.0f;
+        if (const char * e = std::getenv("FLE_ABLATION_SCALE")) { scale = (float) std::atof(e); }
+        if ((int64_t) raw.size() == n_embd) {
+            int a = 0, b = (int) n_layer - 1;
+            if (const char * e = std::getenv("FLE_ABLATION_LAYERS")) { std::sscanf(e, "%d-%d", &a, &b); }
+            for (int64_t s = 0; s < st.n_slot; ++s) {
+                const int64_t il = s - 1;          // Platz 0 = Einbettung zaehlt als Schicht 0
+                if ((il < 0 ? 0 : il) >= a && (il < 0 ? 0 : il) <= b) {
+                    std::memcpy(&st.host[(size_t) (s*n_embd)], raw.data(), (size_t) n_embd * sizeof(float));
+                }
+            }
+        } else if ((int64_t) raw.size() == st.n_slot * n_embd) {
+            st.host = raw;
+        } else {
+            LLAMA_LOG_WARN("[fle-ablation] %s has %zu values, expected %" PRId64 " or %" PRId64 ": off\n",
+                           path, raw.size(), n_embd, st.n_slot * n_embd);
+            return false;
+        }
+        fle_abl_normalize(st.host, st.n_slot, n_embd, scale);
+    }
+    st.state = 1;
+    int64_t aktiv = 0;
+    for (int64_t s = 0; s < st.n_slot; ++s) {
+        for (int64_t i = 0; i < n_embd; ++i) { if (st.host[s*n_embd + i] != 0.0f) { ++aktiv; break; } }
+    }
+    LLAMA_LOG_INFO("[fle-ablation] on: %" PRId64 " of %" PRId64 " slots carry a direction (%s)\n", aktiv, st.n_slot, path ? path : "set later");
+    return true;
+}
+// Tensor [n_embd, n_slot] F32 im Puffertyp des angegebenen Gewichts (gleiche Karte wie die Schicht)
+ggml_tensor * fle_abl_bank(const ggml_tensor * anchor) {
+    auto & st = fle_abl();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.state != 1 || !anchor || !anchor->buffer) { return nullptr; }
+    ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(anchor->buffer);
+    auto it = st.banks.find(bt);
+    if (it != st.banks.end()) { return it->second.t; }
+    fle_abl_state::bank b;
+    ggml_init_params ip = { /*.mem_size =*/ 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+    b.ctx = ggml_init(ip);
+    b.t   = ggml_new_tensor_2d(b.ctx, GGML_TYPE_F32, st.n_embd, st.n_slot);
+    ggml_set_name(b.t, "fle_ablation_dirs");
+    b.buf = ggml_backend_alloc_ctx_tensors_from_buft(b.ctx, bt);
+    if (!b.buf) { ggml_free(b.ctx); LLAMA_LOG_WARN("[fle-ablation] out of memory for the direction bank\n"); return nullptr; }
+    ggml_backend_buffer_set_usage(b.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(b.t, st.host.data(), 0, st.host.size() * sizeof(float));
+    st.banks[bt] = b;
+    return b.t;
+}
+// x <- x - (x.r) r mit r = Zeile `slot` der Bank (Null-Zeile = Identitaet)
+ggml_tensor * fle_abl_proj(ggml_context * ctx, ggml_tensor * x, ggml_tensor * bank, int slot) {
+    ggml_tensor * r  = ggml_view_2d(ctx, bank, bank->ne[0], 1, bank->nb[1], (size_t) slot * bank->nb[1]);
+    ggml_tensor * d  = ggml_mul_mat(ctx, r, x);
+    ggml_tensor * rr = ggml_repeat(ctx, r, x);
+    return ggml_sub(ctx, x, ggml_mul(ctx, rr, d));
+}
+}
+
+// Richtung zur Laufzeit setzen oder ersetzen (n_slot = n_layer + 1 Zeilen zu je n_embd; Nullzeile = aus). Vor dem ersten
+// Graphbau legt der Aufruf den Schalter an; danach schreibt er in die vorhandenen Tensoren (der Graph aendert sich nicht).
+// Zeilen werden hier NICHT normiert (Aufrufer liefert sqrt(Staerke) * r_dach); Rueckgabe 0 = ok.
+int32_t llama_fle_ablation_set(const float * dirs, int32_t n_slot, int32_t n_embd) {
+    auto & st = fle_abl();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.state == 1 && (st.n_slot != n_slot || st.n_embd != n_embd)) { return -1; }
+    st.state  = 1;
+    st.n_slot = n_slot;
+    st.n_embd = n_embd;
+    st.host.assign(dirs, dirs + (size_t) n_slot * n_embd);
+    for (auto & kv : st.banks) {
+        ggml_backend_tensor_set(kv.second.t, st.host.data(), 0, st.host.size() * sizeof(float));
+    }
+    return 0;
 }
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -541,16 +682,31 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // FLE ablation: remove the direction from every write into the residual (only with FLE_ABLATION / FLE_ABLATION_INIT)
+    const bool abl_on = fle_abl_active(n_embd, n_layer);
+    auto abl = [&](ggml_tensor * x, int slot, int il_anchor) -> ggml_tensor * {
+        if (!abl_on) {
+            return x;
+        }
+        ggml_tensor * bank = fle_abl_bank(model.layers[il_anchor].hc_attn_norm);
+        return bank ? fle_abl_proj(ctx0, x, bank, slot) : x;
+    };
+
     // the wide residual starts as hc identical copies of the embedding
+    ggml_tensor * inp_abl = abl(inpL, 0, 0);
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+            ggml_reshape_3d(ctx0, inp_abl, n_embd, 1, n_tokens),
             n_embd, hc, n_tokens, 1);
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // FLE_DFLASH_HCMIX=1: DFlash-Abgriff wie Basalt/SGLang = Blockeingang der Schicht (gemischte Zeilen des hc-Lesens, nach der PLE),
+    // sonst wie bisher das Mittel der rohen Straenge am Schichtanfang (Tess 04.12.2026).
+    static const bool fle_dflash_hcmix = [] { const char * v = std::getenv("FLE_DFLASH_HCMIX"); return v != nullptr && std::atoi(v) != 0; }();
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (want_layer_inp && !fle_dflash_hcmix) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -558,6 +714,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+            res_hc = abl(res_hc, 1 + il, il);
         }
 
         hc_mix attn_mix = build_hc_mix(res_hc,
@@ -568,6 +725,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+        if (want_layer_inp && fle_dflash_hcmix) {
+            res->t_layer_inp[il] = ggml_cont(ctx0, attn_mix.cur);
+            cb(res->t_layer_inp[il], "layer_inp_hcmix", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -576,6 +738,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         } else {
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
+        cur = abl(cur, 1 + il, il);
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
@@ -599,6 +762,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cur = ffn_mix.cur;
 
         cur = build_layer_ffn(cur, il);
+        cur = abl(cur, 1 + il, il);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
@@ -816,6 +980,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
             "MTP block missing, load the model with MTP enabled");
 
+    // FLE ablation: the draft block writes into the same stream; use the direction of the last target layer (FLE_ABLATION_MTP=0 turns it off)
+    const char * abl_mtp_env = std::getenv("FLE_ABLATION_MTP");
+    const bool abl_mtp_on = fle_abl_active(n_embd, il) && (abl_mtp_env == nullptr || std::atoi(abl_mtp_env) != 0);
+    auto abl_mtp = [&](ggml_tensor * x) -> ggml_tensor * {
+        if (!abl_mtp_on) {
+            return x;
+        }
+        ggml_tensor * bank = fle_abl_bank(layer.hc_attn_norm);
+        return bank ? fle_abl_proj(ctx0, x, bank, il) : x;
+    };
+
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -862,16 +1037,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(e_norm, "mtp_enorm", il);
 
     ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
+    res_hc = abl_mtp(res_hc);
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+    cur    = abl_mtp(cur);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
     cur    = ffn_mix.cur;
     cur    = build_layer_ffn(cur, il);
+    cur    = abl_mtp(cur);
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
     // the next draft step reads this residual as its h

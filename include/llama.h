@@ -1735,6 +1735,12 @@ extern "C" {
     LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_reset(      struct llama_sampler * chain);
 
+    // FLE ablation (own fork, qwen4exp): set the refusal direction(s) at run time. dirs = n_slot rows of n_embd floats
+    // (slot 0 = embedding, slot 1+il = writes of layer il), each row already scaled to sqrt(strength) * unit vector,
+    // an all-zero row switches that slot off. Call before the first decode (creates the graph nodes) or between decodes.
+    // Returns 0 on success. Without FLE_ABLATION / FLE_ABLATION_INIT / this call the graph has no extra nodes.
+    LLAMA_API int32_t llama_fle_ablation_set(const float * dirs, int32_t n_slot, int32_t n_embd);
+
     //
     // training
     //
