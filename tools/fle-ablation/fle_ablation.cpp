@@ -148,7 +148,13 @@ std::string json_text(const std::string & s) {
 
 int main(int argc, char ** argv) {
     const std::string modus = env_str("FLE_ABL_MODE", "lauf");
-    if (modus == "lauf" && env_int("FLE_ABL_NODES", 1) != 0) setenv("FLE_ABLATION_INIT", "1", 0);
+    if (modus == "lauf" && env_int("FLE_ABL_NODES", 1) != 0 && std::getenv("FLE_ABLATION_INIT") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("FLE_ABLATION_INIT", "1");  // no setenv in MSVC
+#else
+        setenv("FLE_ABLATION_INIT", "1", 0);
+#endif
+    }
 
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_PERPLEXITY)) return 1;
