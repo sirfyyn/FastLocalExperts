@@ -69,6 +69,8 @@ add_library(${TARGET}
     chat-tts-norm.cpp
     chat-tts-norm.h
     chat.cpp
+    chat-qwen4.cpp
+    chat-qwen4.h
     chat.h
     common.cpp
     common.h

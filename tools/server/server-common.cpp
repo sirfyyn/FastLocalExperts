@@ -10,6 +10,7 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "chat-qwen4.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -1668,6 +1669,46 @@ json oaicompat_chat_params_parse(
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
+
+    // FLE_QWEN4_ENCODER=1 (Tess, 04.12.2026): Prompt nach Qwens Referenz-Encoder (encoding_qwen4.py, nachgebaut in
+    // common/chat-qwen4.cpp) als Token-IDs. Der Text ist derselbe wie aus der Kompat-Vorlage, aber Sonder-Token-Texte in Daten
+    // (Systemtext, Werkzeugergebnisse, Dateien) bleiben Text statt Steuer-Token. Nur ohne Medien; Bilder bleiben beim Jinja-Weg.
+    {
+        static const bool fle_qwen4_enc = [] { const char * v = std::getenv("FLE_QWEN4_ENCODER"); return v != nullptr && std::atoi(v) != 0; }();
+        const bool fle_qwen4_enc_an = body.contains("fle_qwen4_encoder") && body.at("fle_qwen4_encoder").is_boolean()
+            ? body.at("fle_qwen4_encoder").get<bool>() : fle_qwen4_enc;
+        if (fle_qwen4_enc_an && out_files.empty() && body.contains("messages")) {
+            try {
+                qwen4_encode_opts eo;
+                eo.add_generation_prompt = json_value(body, "add_generation_prompt", true);
+                const auto kw = json_value(body, "chat_template_kwargs", json::object());
+                if (kw.contains("enable_thinking") && kw.at("enable_thinking").is_boolean()) {
+                    eo.enable_thinking = kw.at("enable_thinking").get<bool>();
+                }
+                std::string effort = json_value(body, "reasoning_effort", std::string(""));
+                if (effort.empty() && kw.contains("reasoning_effort") && kw.at("reasoning_effort").is_string()) {
+                    effort = kw.at("reasoning_effort").get<std::string>();
+                }
+                if (effort == "none") {
+                    effort = "off";
+                }
+                eo.reasoning_effort = effort;
+                const nlohmann::ordered_json msgs  = nlohmann::ordered_json::parse(body.at("messages").dump());
+                const nlohmann::ordered_json tl    = has_tools ? nlohmann::ordered_json::parse(tools.dump()) : nlohmann::ordered_json::array();
+                const std::vector<llama_token> ids = qwen4_encode(vocab, msgs, tl, eo);
+                llama_params["prompt"] = ids;
+                if (const char * dump = std::getenv("FLE_QWEN4_ENCODER_DUMP")) {
+                    if (FILE * f = std::fopen(dump, "a")) {
+                        const std::string zeile = json({{"n", ids.size()}, {"ids", ids}}).dump() + "\n";
+                        std::fwrite(zeile.data(), 1, zeile.size(), f);
+                        std::fclose(f);
+                    }
+                }
+            } catch (const std::exception & e) {
+                LOG_WRN("FLE_QWEN4_ENCODER: Referenz-Encoder fehlgeschlagen (%s), Jinja-Prompt bleibt\n", e.what());
+            }
+        }
+    }
 
     // Reasoning budget: pass parameters through to sampling layer
     {
