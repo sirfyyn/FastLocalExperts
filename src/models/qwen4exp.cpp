@@ -29,29 +29,29 @@ static bool fle_hc_lr() {
     return on;
 }
 
-// FLE Abliteration (Rhea unzensiert, 2026-10-10, Entscheidungsbuch Nr. 117/118): Laufzeit-Schalter, der eine Richtung r (die
-// "Ablehnungsrichtung") aus allen Schreibzugriffen in den Residualstrom entfernt: x <- x - (x.r) r, fuer die Einbettung, die
-// Ausgabe jedes Aufmerksamkeitsblocks, jedes FFN-Blocks und die PLE-Einspeisung. Weil die Streams der Hyper-Connections nur
-// durch "Strom + Gewicht * Blockausgabe" wachsen (build_hc_combine), enthaelt danach kein Strom mehr einen Anteil entlang r:
-// das ist dasselbe wie das Orthogonalisieren der Ausgangsgewichte (Arditi et al. 2024), nur zur Laufzeit und fuer jede Quant-Stufe.
-//   FLE_ABLATION=<Datei>      rohe float32; n_embd Werte (eine Richtung fuer alle Schichten) oder (n_layer+1)*n_embd Werte
-//                             (Platz 0 = Einbettung, Platz 1+il = Schicht il). Jede Zeile wird auf Laenge 1 gebracht.
-//   FLE_ABLATION_LAYERS=a-b   nur Schichten a..b (nur bei einer Richtung; a=0 schliesst die Einbettung ein), Vorgabe alle
-//   FLE_ABLATION_SCALE=s      Staerke (Vorgabe 1,0; 0 = aus, 0 < s < 1 teilweise)
-//   FLE_ABLATION_INIT=1       Knoten im Graphen anlegen, Richtung kommt spaeter ueber llama_fle_ablation_set (Werkzeug fle-ablation)
-// Ohne diese Variablen entsteht kein einziger Knoten: der Pfad ist exakt der alte.
+// FLE ablation (Rhea uncensored, 2026-10-10, decision book no. 117/118): run-time switch that removes a direction r (the
+// "refusal direction") from all writes into the residual stream: x <- x - (x.r) r, for the embedding, the output of every
+// attention block, every FFN block and the PLE injection. Because the hyper-connection streams only grow by
+// "stream + weight * block output" (build_hc_combine), no stream contains a component along r afterwards:
+// this is the same as orthogonalizing the output weights (Arditi et al. 2024), only at run time and for every quant level.
+//   FLE_ABLATION=<file>       raw float32; n_embd values (one direction for all layers) or (n_layer+1)*n_embd values
+//                             (slot 0 = embedding, slot 1+il = layer il). Each row is normalized to length 1.
+//   FLE_ABLATION_LAYERS=a-b   only layers a..b (only with a single direction; a=0 includes the embedding), default all
+//   FLE_ABLATION_SCALE=s      strength (default 1.0; 0 = off, 0 < s < 1 partial)
+//   FLE_ABLATION_INIT=1       create nodes in the graph, direction comes later via llama_fle_ablation_set (tool fle-ablation)
+// Without these variables not a single node is created: the path is exactly the old one.
 namespace {
 struct fle_abl_state {
     std::mutex                   mu;
-    int                          state  = -1;      // -1 noch nicht entschieden, 0 aus, 1 an
+    int                          state  = -1;      // -1 not decided yet, 0 off, 1 on
     int64_t                      n_slot = 0;
     int64_t                      n_embd = 0;
-    std::vector<float>           host;             // n_slot * n_embd, je Zeile Laenge 1 (oder 0)
+    std::vector<float>           host;             // n_slot * n_embd, each row length 1 (or 0)
     struct bank { ggml_context * ctx = nullptr; ggml_backend_buffer_t buf = nullptr; ggml_tensor * t = nullptr; };
     std::map<ggml_backend_buffer_type_t, bank> banks;
 };
 fle_abl_state & fle_abl() {
-    static fle_abl_state * s = new fle_abl_state;   // lebt bis Prozessende (kein Abbau nach dem CUDA-Backend)
+    static fle_abl_state * s = new fle_abl_state;   // lives until process exit (no teardown after the CUDA backend)
     return *s;
 }
 void fle_abl_normalize(std::vector<float> & v, int64_t n_slot, int64_t n_embd, float scale) {
@@ -63,7 +63,7 @@ void fle_abl_normalize(std::vector<float> & v, int64_t n_slot, int64_t n_embd, f
         for (int64_t i = 0; i < n_embd; ++i) { v[s*n_embd + i] *= inv; }
     }
 }
-// einmal je Prozess aus der Umgebung entscheiden; true = Knoten bauen
+// decide once per process from the environment; true = build nodes
 bool fle_abl_active(int64_t n_embd, int64_t n_layer) {
     auto & st = fle_abl();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -100,7 +100,7 @@ bool fle_abl_active(int64_t n_embd, int64_t n_layer) {
             int a = 0, b = (int) n_layer - 1;
             if (const char * e = std::getenv("FLE_ABLATION_LAYERS")) { std::sscanf(e, "%d-%d", &a, &b); }
             for (int64_t s = 0; s < st.n_slot; ++s) {
-                const int64_t il = s - 1;          // Platz 0 = Einbettung zaehlt als Schicht 0
+                const int64_t il = s - 1;          // slot 0 = embedding counts as layer 0
                 if ((il < 0 ? 0 : il) >= a && (il < 0 ? 0 : il) <= b) {
                     std::memcpy(&st.host[(size_t) (s*n_embd)], raw.data(), (size_t) n_embd * sizeof(float));
                 }
@@ -122,7 +122,7 @@ bool fle_abl_active(int64_t n_embd, int64_t n_layer) {
     LLAMA_LOG_INFO("[fle-ablation] on: %" PRId64 " of %" PRId64 " slots carry a direction (%s)\n", aktiv, st.n_slot, path ? path : "set later");
     return true;
 }
-// Tensor [n_embd, n_slot] F32 im Puffertyp des angegebenen Gewichts (gleiche Karte wie die Schicht)
+// Tensor [n_embd, n_slot] F32 in the buffer type of the given weight (same card as the layer)
 ggml_tensor * fle_abl_bank(const ggml_tensor * anchor) {
     auto & st = fle_abl();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -142,7 +142,7 @@ ggml_tensor * fle_abl_bank(const ggml_tensor * anchor) {
     st.banks[bt] = b;
     return b.t;
 }
-// x <- x - (x.r) r mit r = Zeile `slot` der Bank (Null-Zeile = Identitaet)
+// x <- x - (x.r) r with r = row `slot` of the bank (zero row = identity)
 ggml_tensor * fle_abl_proj(ggml_context * ctx, ggml_tensor * x, ggml_tensor * bank, int slot) {
     ggml_tensor * r  = ggml_view_2d(ctx, bank, bank->ne[0], 1, bank->nb[1], (size_t) slot * bank->nb[1]);
     ggml_tensor * d  = ggml_mul_mat(ctx, r, x);
@@ -151,9 +151,9 @@ ggml_tensor * fle_abl_proj(ggml_context * ctx, ggml_tensor * x, ggml_tensor * ba
 }
 }
 
-// Richtung zur Laufzeit setzen oder ersetzen (n_slot = n_layer + 1 Zeilen zu je n_embd; Nullzeile = aus). Vor dem ersten
-// Graphbau legt der Aufruf den Schalter an; danach schreibt er in die vorhandenen Tensoren (der Graph aendert sich nicht).
-// Zeilen werden hier NICHT normiert (Aufrufer liefert sqrt(Staerke) * r_dach); Rueckgabe 0 = ok.
+// Set or replace the direction at run time (n_slot = n_layer + 1 rows of n_embd each; zero row = off). Before the first
+// graph build the call creates the switch; afterwards it writes into the existing tensors (the graph does not change).
+// Rows are NOT normalized here (the caller supplies sqrt(strength) * r_hat); return value 0 = ok.
 int32_t llama_fle_ablation_set(const float * dirs, int32_t n_slot, int32_t n_embd) {
     auto & st = fle_abl();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -701,8 +701,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    // FLE_DFLASH_HCMIX=1: DFlash-Abgriff wie Basalt/SGLang = Blockeingang der Schicht (gemischte Zeilen des hc-Lesens, nach der PLE),
-    // sonst wie bisher das Mittel der rohen Straenge am Schichtanfang (Tess 04.12.2026).
+    // FLE_DFLASH_HCMIX=1: DFlash tap like Basalt/SGLang = block input of the layer (mixed rows of the hc read, after the PLE),
+    // otherwise as before the mean of the raw strands at the layer start (Tess 04.12.2026).
     static const bool fle_dflash_hcmix = [] { const char * v = std::getenv("FLE_DFLASH_HCMIX"); return v != nullptr && std::atoi(v) != 0; }();
     for (int il = 0; il < n_layer; ++il) {
         const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];

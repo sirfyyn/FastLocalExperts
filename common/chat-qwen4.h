@@ -1,19 +1,19 @@
 #pragma once
 
-// Qwen4-Chat-Encoder: C++-Nachbau von Qwens Referenz (encoding_qwen4.py, Klasse Qwen4ChatEncoder).
+// Qwen4 chat encoder: C++ port of Qwen's reference (encoding_qwen4.py, class Qwen4ChatEncoder).
 //
-// Eingabe : OpenAI-Nachrichten (+ tools, reasoning_effort, enable_thinking, add_generation_prompt)
-// Ausgabe : Token-IDs. Protokoll-Trennzeichen (<|im_start|>, <think>, <tool_call> ...) werden als
-//           Steuer-Token erkannt (parse_special=true); alle Daten (Inhalte, Werkzeugergebnisse,
-//           Argumente, Tool-Schemata, Denkinhalt) werden als reiner Text tokenisiert
-//           (parse_special=false) - Segment fuer Segment, nie der ganze String auf einmal.
+// Input : OpenAI messages (+ tools, reasoning_effort, enable_thinking, add_generation_prompt)
+// Output: token ids. Protocol delimiters (<|im_start|>, <think>, <tool_call> ...) are recognized as
+//         control tokens (parse_special=true); all data (contents, tool results, arguments,
+//         tool schemas, reasoning content) is tokenized as plain text
+//         (parse_special=false) - segment by segment, never the whole string at once.
 //
-// Abweichung zur Jinja-Kompatibilitaetsvorlage: dort wird der gerenderte Gesamttext tokenisiert, so dass
-// Sonder-Token-Texte in Daten zu Steuer-Token werden. Hier nicht.
+// Difference to the Jinja compatibility template: there the rendered full text is tokenized, so that
+// special-token texts in data become control tokens. Not here.
 //
-// Nicht abgedeckt: Bild/Video/Audio werden wie in der Referenz als ein Platzhalter-Token-Tripel
-// (<|vision_start|><|image_pad|><|vision_end|> usw.) ausgegeben; die Expansion auf die echte
-// Patch-Zahl macht der Aufrufer (mtmd). preserve_thinking ist fest "true" (Standard der Referenz).
+// Not covered: image/video/audio are emitted as one placeholder token triple, as in the reference
+// (<|vision_start|><|image_pad|><|vision_end|> etc.); the caller (mtmd) expands them to the real
+// patch count. preserve_thinking is fixed to "true" (the reference default).
 
 #include "llama.h"
 
@@ -25,29 +25,29 @@
 
 struct qwen4_encode_opts {
     bool add_generation_prompt = true;
-    // wie encode(enable_thinking=...): nullopt = nicht gesetzt
+    // like encode(enable_thinking=...): nullopt = not set
     std::optional<bool> enable_thinking;
-    // "xhigh" | "high" | "low" | "off" | "" (leer = nicht gesetzt)
+    // "xhigh" | "high" | "low" | "off" | "" (empty = not set)
     std::string reasoning_effort;
 };
 
 struct qwen4_segment {
     std::string text;
-    bool        allow_special; // true = Protokoll (Steuer-Token erkennen), false = Daten
+    bool        allow_special; // true = protocol (recognize control tokens), false = data
 };
 
-// Segmentliste (wie Qwen4ChatEncoder.encode); wirft std::runtime_error bei ungueltiger Eingabe
+// Segment list (like Qwen4ChatEncoder.encode); throws std::runtime_error on invalid input
 std::vector<qwen4_segment> qwen4_encode_segments(
         const nlohmann::ordered_json & messages,
         const nlohmann::ordered_json & tools,
         const qwen4_encode_opts      & opts);
 
-// Token-IDs (ohne BOS); wirft std::runtime_error bei ungueltiger Eingabe
+// Token ids (without BOS); throws std::runtime_error on invalid input
 std::vector<llama_token> qwen4_encode(
         const llama_vocab            * vocab,
         const nlohmann::ordered_json & messages,
         const nlohmann::ordered_json & tools,
         const qwen4_encode_opts      & opts);
 
-// Python-kompatibles json.dumps(v, ensure_ascii=False) (Trenner ", " und ": ")
+// Python-compatible json.dumps(v, ensure_ascii=False) (separators ", " and ": ")
 std::string qwen4_json_dumps(const nlohmann::ordered_json & v);

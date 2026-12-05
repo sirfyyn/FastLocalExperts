@@ -1,10 +1,10 @@
-// qwen4-encode: Qwen4-Chat-Encoder-Test (laedt nur das Vokabular).
+// qwen4-encode: Qwen4 chat encoder test (loads only the vocabulary).
 //
-//   qwen4-encode MODELL.gguf EINGABE.jsonl [AUSGABE.jsonl]
+//   qwen4-encode MODEL.gguf INPUT.jsonl [OUTPUT.jsonl]
 //
-// Eingabe je Zeile: {"id", "messages", "tools"?, "reasoning_effort"?, "enable_thinking"?, "add_generation_prompt"?}
-// Ausgabe je Zeile: {"id", "ids": [...]}   oder   {"id", "fehler": "..."}
-// Ohne AUSGABE wird nach stdout geschrieben.
+// Input per line:  {"id", "messages", "tools"?, "reasoning_effort"?, "enable_thinking"?, "add_generation_prompt"?}
+// Output per line: {"id", "ids": [...]}   or   {"id", "fehler": "..."}   ("fehler" = error)
+// Without OUTPUT, output goes to stdout.
 
 #include "chat-qwen4.h"
 
@@ -19,7 +19,7 @@ using ordered_json = nlohmann::ordered_json;
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s MODELL.gguf EINGABE.jsonl [AUSGABE.jsonl]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s MODEL.gguf INPUT.jsonl [OUTPUT.jsonl]\n", argv[0]);
         return 2;
     }
     llama_log_set([](enum ggml_log_level, const char *, void *) {}, nullptr);
@@ -29,14 +29,14 @@ int main(int argc, char ** argv) {
     mp.vocab_only = true;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
     if (!model) {
-        std::fprintf(stderr, "Modell/Vokabular nicht ladbar: %s\n", argv[1]);
+        std::fprintf(stderr, "cannot load model/vocabulary: %s\n", argv[1]);
         return 1;
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     std::ifstream in(argv[2]);
     if (!in) {
-        std::fprintf(stderr, "Eingabe nicht lesbar: %s\n", argv[2]);
+        std::fprintf(stderr, "input not readable: %s\n", argv[2]);
         return 1;
     }
     std::ofstream fout;

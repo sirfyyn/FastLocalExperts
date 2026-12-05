@@ -23,7 +23,7 @@ const char * const THINK_C = "</think>";
     throw std::runtime_error("qwen4: " + msg);
 }
 
-// ---- Python-kompatibles strip() auf UTF-8 ------------------------------------------------------
+// ---- Python-compatible strip() on UTF-8 --------------------------------------------------------
 
 bool py_is_space(uint32_t cp) {
     return (cp >= 0x09 && cp <= 0x0d) || (cp >= 0x1c && cp <= 0x20) || cp == 0x85 || cp == 0xa0 ||
@@ -31,7 +31,7 @@ bool py_is_space(uint32_t cp) {
            cp == 0x202f || cp == 0x205f || cp == 0x3000;
 }
 
-// liest ein Zeichen ab Position i; liefert Laenge in Bytes (ungueltig: 1 Byte, cp = 0xFFFFFFFF)
+// reads one character at position i; returns its length in bytes (invalid: 1 byte, cp = 0xFFFFFFFF)
 size_t utf8_at(const std::string & s, size_t i, uint32_t & cp) {
     const unsigned char c = (unsigned char) s[i];
     size_t n = 1;
@@ -105,13 +105,13 @@ void dumps_into(const ordered_json & v, std::string & out) {
     }
 }
 
-// _as_text: Strings unveraendert, alles andere als JSON-Text
+// _as_text: strings unchanged, everything else as JSON text
 std::string as_text(const ordered_json & v) {
     if (v.is_string()) return v.get<std::string>();
     return qwen4_json_dumps(v);
 }
 
-// ---- Segmente -----------------------------------------------------------------------------------
+// ---- Segments -----------------------------------------------------------------------------------
 
 struct seg_t {
     std::string text;
@@ -130,11 +130,11 @@ void dt(segs_t & segs, const std::string & text) {
     segs.push_back({text, false});
 }
 
-// Python: part.get(key, "") mit None -> leer
+// Python: part.get(key, "") with None -> empty
 std::string text_of(const ordered_json & part, const char * key) {
     auto it = part.find(key);
     if (it == part.end() || it->is_null()) return "";
-    if (!it->is_string()) fail(std::string("Feld ") + key + " ist kein String");
+    if (!it->is_string()) fail(std::string("field ") + key + " is not a string");
     return it->get<std::string>();
 }
 
@@ -144,7 +144,7 @@ void render_content(segs_t & segs, const ordered_json & content) {
     if (content.is_array()) {
         for (const auto & part : content) {
             if (part.is_string()) { dt(segs, part.get<std::string>()); continue; }
-            if (!part.is_object()) fail("Inhaltsteil ist weder String noch Objekt");
+            if (!part.is_object()) fail("content part is neither string nor object");
             std::string ptype;
             if (part.contains("type") && part["type"].is_string()) ptype = part["type"].get<std::string>();
             if (ptype == "text") {
@@ -156,7 +156,7 @@ void render_content(segs_t & segs, const ordered_json & content) {
             } else if (ptype == "audio" || ptype == "audio_url") {
                 sp(segs, "<|audio_start|><|audio_pad|><|audio_end|>");
             } else {
-                fail("nicht unterstuetzter Inhaltsteil-Typ: " + ptype);
+                fail("unsupported content part type: " + ptype);
             }
         }
         return;
@@ -185,7 +185,7 @@ std::string reasoning_to_text(const ordered_json & r) {
     return as_text(r);
 }
 
-// ---- Werkzeug-Argumente -------------------------------------------------------------------------
+// ---- Tool arguments -----------------------------------------------------------------------------
 
 std::vector<std::pair<std::string, ordered_json>> normalize_arguments(const ordered_json & arguments_in) {
     std::vector<std::pair<std::string, ordered_json>> pairs;
@@ -219,14 +219,14 @@ std::vector<std::pair<std::string, ordered_json>> normalize_arguments(const orde
 }
 
 void tool_call_segments(segs_t & segs, const ordered_json & tc) {
-    if (!tc.is_object()) fail("tool_call ist kein Objekt");
+    if (!tc.is_object()) fail("tool_call is not an object");
     std::string name;
     ordered_json arguments;
     const ordered_json * fn = nullptr;
     if (tc.contains("function") && tc["function"].is_object()) fn = &tc["function"];
     const ordered_json & src = fn ? *fn : tc;
     if (src.contains("name") && !src["name"].is_null()) {
-        if (!src["name"].is_string()) fail("tool_call name ist kein String");
+        if (!src["name"].is_string()) fail("tool_call name is not a string");
         name = src["name"].get<std::string>();
     }
     if (src.contains("arguments")) arguments = src["arguments"];
@@ -243,7 +243,7 @@ void tool_call_segments(segs_t & segs, const ordered_json & tc) {
     sp(segs, TOOL_CALL_C);
 }
 
-// ---- Nachrichten --------------------------------------------------------------------------------
+// ---- Messages -----------------------------------------------------------------------------------
 
 std::string id_key(const ordered_json & v) {
     if (v.is_string()) return v.get<std::string>();
@@ -252,7 +252,7 @@ std::string id_key(const ordered_json & v) {
 
 std::vector<ordered_json> reorder_tool_results(const std::vector<ordered_json> & messages) {
     std::vector<ordered_json> out;
-    // id -> Position (1-basiert); erste Fundstelle gewinnt
+    // id -> position (1-based); first occurrence wins
     std::map<std::string, size_t> id_index;
     size_t i = 0;
     const size_t n = messages.size();
@@ -317,12 +317,12 @@ std::vector<ordered_json> reorder_tool_results(const std::vector<ordered_json> &
 }
 
 std::vector<ordered_json> normalize_messages(const ordered_json & messages) {
-    if (!messages.is_array()) fail("messages ist kein Array");
+    if (!messages.is_array()) fail("messages is not an array");
     std::vector<ordered_json> msgs;
     for (const auto & m0 : messages) {
-        if (!m0.is_object()) fail("Nachricht ist kein Objekt");
+        if (!m0.is_object()) fail("message is not an object");
         ordered_json m = m0;
-        if (!m.contains("role") || !m["role"].is_string()) fail("Nachricht ohne role");
+        if (!m.contains("role") || !m["role"].is_string()) fail("message without role");
         std::string role = m["role"].get<std::string>();
         if (role == "developer") { role = "system"; m["role"] = role; }
         if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
@@ -340,7 +340,7 @@ std::vector<ordered_json> normalize_messages(const ordered_json & messages) {
 std::vector<ordered_json> normalize_tools(const ordered_json & tools) {
     std::vector<ordered_json> out;
     if (tools.is_null()) return out;
-    if (!tools.is_array()) fail("tools ist kein Array");
+    if (!tools.is_array()) fail("tools is not an array");
     for (const auto & t : tools) {
         if (!t.is_object()) fail("unsupported tool spec");
         if (t.contains("type") && t["type"] == "function" && t.contains("function")) {
@@ -414,7 +414,7 @@ void render_assistant(segs_t & segs, const ordered_json & m) {
     segs_t content_block;
     render_content(content_block, m.contains("content") ? m["content"] : ordered_json());
 
-    // aeussere Datenraender des Inhalts wie in der Referenz kanonisieren (bis zum ersten Steuersegment)
+    // canonicalize the outer data edges of the content as in the reference (up to the first control segment)
     for (auto & s : content_block) {
         if (s.text.empty()) continue;
         if (s.special) break;
@@ -438,14 +438,14 @@ void render_assistant(segs_t & segs, const ordered_json & m) {
 
     auto tcit = m.find("tool_calls");
     if (tcit != m.end() && !tcit->is_null()) {
-        if (!tcit->is_array()) fail("tool_calls ist kein Array");
+        if (!tcit->is_array()) fail("tool_calls is not an array");
         for (const auto & tc : *tcit) tool_call_segments(segs, tc);
     }
     sp(segs, IM_END);
     sp(segs, "\n");
 }
 
-// (enable_thinking, reasoning_effort) -> effektive Denkstufe (THINKING_MAPPING)
+// (enable_thinking, reasoning_effort) -> effective thinking level (THINKING_MAPPING)
 std::string normalize_thinking(const std::optional<bool> & enable, const std::string & effort) {
     if (!effort.empty() && effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") {
         fail("unsupported reasoning_effort value: " + effort);
@@ -488,7 +488,7 @@ std::vector<qwen4_segment> qwen4_encode_segments(
         sys["content"] = "Reasoning effort is set to " + effort + ".";
         msgs.insert(msgs.begin(), sys);
     }
-    // Werkzeugblock in die erste Systemnachricht; sonst eine leere voranstellen
+    // tools block goes into the first system message; otherwise prepend an empty one
     size_t tools_target = (size_t) -1;
     if (!tools_norm.empty()) {
         if (msgs.empty() || msgs[0].value("role", std::string()) != "system") {

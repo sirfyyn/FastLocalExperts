@@ -1706,7 +1706,7 @@ json oaicompat_chat_params_parse(
                     }
                 }
             } catch (const std::exception & e) {
-                LOG_WRN("FLE_QWEN4_ENCODER: Referenz-Encoder fehlgeschlagen (%s), Jinja-Prompt bleibt\n", e.what());
+                LOG_WRN("FLE_QWEN4_ENCODER: reference encoder failed (%s), Jinja prompt is kept\n", e.what());
             }
         }
     }

@@ -887,7 +887,7 @@ class DFlashModel(Qwen3Model):
         target_cls = get_model_class(target_arch)
 
         if target_cls is not type(self) and target_cls.__name__ == "Qwen4ExpTextModel":
-            # Qwen4: Tokenizer liegt in tokenizer-compat/, Qwen4ExpTextModel.set_vocab braucht super() auf sich selbst
+            # Qwen4: tokenizer lives in tokenizer-compat/, Qwen4ExpTextModel.set_vocab needs super() on itself
             compat = self.target_model_dir / "tokenizer-compat"
             if (compat / "tokenizer.json").is_file():
                 self.dir_model = compat
