@@ -886,7 +886,13 @@ class DFlashModel(Qwen3Model):
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
+        if target_cls is not type(self) and target_cls.__name__ == "Qwen4ExpTextModel":
+            # Qwen4: Tokenizer liegt in tokenizer-compat/, Qwen4ExpTextModel.set_vocab braucht super() auf sich selbst
+            compat = self.target_model_dir / "tokenizer-compat"
+            if (compat / "tokenizer.json").is_file():
+                self.dir_model = compat
+            self._set_vocab_gpt2()
+        elif target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
