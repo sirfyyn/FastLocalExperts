@@ -110,10 +110,11 @@ gains are paired A-B-B-A runs, "sieve" values are single passes.
 
 ## What we run
 
-Tess (Qwen4-35B-A3B, our quant mix-ramp-g23-hc16, test profile on the v1.5.0 source since 5 December 2026):
-`FLE_MTP_VOCAB=<token list> FLE_MTP_VOCAB_N=32768 FLE_SAMPLE_TOPK=1`, MTP head Q8_0 with `--spec-type draft-mtp
---spec-draft-n-max 1`, `-b 1024 -ub 1024`, f16 KV cache, 163,840 tokens of context, vision projector loaded, the
-reference encoder on by default: 187.0 tok/s decode on agent tasks at temperature 1.0.
+Tess (Qwen4-35B-A3B, our quant mix-ramp-g23-hc16, recipe v0.2 on the v1.5.0 source since 5 December 2026):
+`FLE_MTP_VOCAB=<token list> FLE_MTP_VOCAB_N=32768 FLE_SAMPLE_TOPK=1`, the code-tuned MTP head
+(beanscrack/Qwen4-35B-A3B-NVFP4-CodeMTP, Q8_0) with `--spec-type draft-mtp --spec-draft-n-max 3`, `-b 1024 -ub 1024`, f16 KV
+cache, 163,840 tokens of context, vision projector loaded, the reference encoder on by default: 229.3 tok/s decode on agent
+tasks at temperature 1.0 (Qwen's own MTP head with one draft token: 188.0).
 
 Kate in production (v1.4.0, since 1 December 2026): `LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_CKPT_PRAEFIX=1
 FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1`, `--spec-draft-sampling probabilistic`, `--spec-ngram-mod-n-max 15`,

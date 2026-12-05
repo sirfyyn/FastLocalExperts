@@ -49,14 +49,17 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 expert gate and up projections in Q4_K up to layer 22 and Q5_K from layer 23, expert down projections in Q5_K,
 hyper-connection weights in F16, the rest in Q8_0, with an importance matrix. Its KL divergence against the BF16 model is
 0.0365, against 0.0439 for unsloth's UD-Q4_K_XL at 23.02 GiB. On one RTX PRO 4500 Blackwell (32 GB) with 163,840 tokens of
-f16 KV cache, the vision projector and the MTP head it decodes at **187.0 tok/s** on agent tasks at temperature 1.0.
+f16 KV cache and the vision projector it decodes at **229.3 tok/s** on agent tasks at temperature 1.0, drafting three tokens
+with the code-tuned MTP head of
+[beanscrack/Qwen4-35B-A3B-NVFP4-CodeMTP](https://huggingface.co/beanscrack/Qwen4-35B-A3B-NVFP4-CodeMTP) (Qwen's own MTP head
+with one draft token: 188.0).
 
 By hand (v1.5.0; file names as on the model card):
 
 ```bash
 FLE_MTP_VOCAB=tess-mtp-vocab.txt FLE_MTP_VOCAB_N=32768 FLE_SAMPLE_TOPK=1 \
 ./build/bin/llama-server -m <tess>.gguf --ple <tess-ple-BF16>.gguf -mm <mmproj>.gguf \
-  --spec-type draft-mtp -md <tess-mtp-Q8_0>.gguf -ngld 99 --spec-draft-n-max 1 \
+  --spec-type draft-mtp -md <tess-codemtp-Q8_0>.gguf -ngld 99 --spec-draft-n-max 3 \
   -ngl 99 -c 163840 -fa on --parallel 1 --jinja -t 8 -b 1024 -ub 1024 -ctk f16 -ctv f16 \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
 ```
