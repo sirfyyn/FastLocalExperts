@@ -1,4 +1,10 @@
-# FLE environment variables (v1.4.0, dense line)
+# FLE environment variables (v1.5.0)
+
+v1.5.0 is v1.4.1 plus Qwen4 (architecture `qwen4exp`: Qwen4-35B-A3B and the dense Qwen4 models) from upstream (#33380,
+#33626), Qwen's reference chat encoder and the switches in [Qwen4](#qwen4-v150) below. Two of them act without a
+variable, both only on Qwen4 paths: the reference encoder, for Qwen4 models with their own chat template, and penalties in
+MTP drafts (`--spec-type draft-mtp`) of requests that use repetition, frequency or presence penalties. Everything else is
+as in v1.4.1; Kate and Katy run unchanged.
 
 v1.4.0 moves the dense line onto upstream llama.cpp v1.1.0 (`171527522`). Upstream's own Gated DeltaNet replay (#31669)
 replaces `FLE_RS_WINDOW` and `FLE_GDN_REPLAY`, which are ignored from v1.4.0; every other variable works as in v1.3.1.
@@ -78,7 +84,36 @@ the server can only continue from a context checkpoint before the change. The ch
 | rotated K/V order (v1.3.1) | always on | Upstream PR #32407 (Gaurav Garg): with multi-stage loading, concurrent CUDA blocks of the flash-attention kernel walk the K/V blocks in a rotated order so they share them in L2. Not a switch. | agent +3.7 %, code ±0 (temperature 0, cold n-gram table, Kate); outputs identical; `test-backend-ops -o FLASH_ATTN_EXT` 4040/4040 |
 | partial-vocabulary DSpine head (v1.3.1) | - | A DSpine head whose output matrix covers only part of the vocabulary (with a `d2t` map, as in EAGLE-3 heads) now works with the lattice step: the step takes its rows from the target model's full output matrix. | head cut to Kate's 65,536 most frequent output tokens (99.76 % of them): agent +1.5 %, code +2.7 % (Kate) |
 
+## Qwen4 (v1.5.0)
+
+Measured on Qwen4-35B-A3B in our own quants (mix-down5, mix-down5-hc16, mix-ramp-g23-hc16) on one RTX PRO 4500 Blackwell
+(32 GB), agent tasks at temperature 1.0, MTP head (Q8_0) with one draft token, 163,840 tokens of f16 KV cache; confirmed
+gains are paired A-B-B-A runs, "sieve" values are single passes.
+
+| Variable | Default | What it does | Measured |
+|---|---|---|---|
+| `FLE_QWEN4_ENCODER` | on for Qwen4 chat templates | Chat requests without media get their prompt as token ids from Qwen's reference encoder (`encoding_qwen4.py`, rebuilt in `common/chat-qwen4.cpp`) instead of the Jinja compatibility template: the same text, but control-token texts inside data (files, tool results, system text) stay text instead of becoming control tokens. On by default when the model is `qwen4exp`, runs without `--chat-template` and carries Qwen4's own template; `0` turns it off, `1` forces it on. Per request: `"fle_qwen4_encoder": true` or `false`. Requests with images keep the Jinja/mtmd path. The server logs the choice at start. | `tools/qwen4-encode` against the Python reference: 47 of 47 cases identical. 192 agent requests: tool target 0.411 against 0.402, text target 0.379 against 0.381, no measurable quality difference |
+| `FLE_QWEN4_ENCODER_DUMP` | off | `<file>`: append the encoder's token ids per request (diagnostics). | - |
+| `FLE_MTP_VOCAB` | off | `<file>`: a token list, most frequent first; the MTP head computes its logits over the first `FLE_MTP_VOCAB_N` tokens only. Drafts can then only propose those tokens; the main model still decides every token, so outputs do not change. | 32,768 tokens from the model's own outputs: decode +6.1 % (+5.5…+6.8), outputs identical on 24 of 24 tasks; together with `FLE_SAMPLE_TOPK=1` +7.1 % (+6.5…+7.7) |
+| `FLE_MTP_VOCAB_N` | whole list | Number of tokens taken from the list. | 16,384 was slower than 32,768 in the sieve (187.9 against 191.0 tok/s) |
+| `FLE_MTP_ARGMAX` | on with `FLE_MTP_VOCAB` | `1`: greedy MTP draft in one pass over the logits instead of the top-k sampler chain; only when `--spec-draft-p-min` ≤ 0 and drafts are not rejection-sampled. `0` turns it off. | alone +0.7 %, within noise |
+| `FLE_MTP_PENALTIES` (alias `FLE_MTP_STRAFEN`) | on | MTP drafts apply the request's repetition, frequency and presence penalties to the draft logits too, so a draft no longer proposes a token the main path is about to penalize. Does nothing for requests without penalties; `0` restores v1.4.1. | from Rhea; not measured on Qwen4-35B-A3B |
+| `FLE_PREFILL_LEAN` (alias `FLE_PREFILL_SCHLANK`) | off | `1`: the MTP draft context reserves with a physical ubatch of `FLE_MTP_UBATCH` instead of the target's `-ub`; otherwise its compute buffer grows with a large `-ub`, unseen by `-fit`. | Rhea's MTP head at `-ub 4096`: 361 instead of 2,888 MiB; not measured on Qwen4-35B-A3B |
+| `FLE_MTP_UBATCH` | 512 | Physical ubatch of the MTP context with `FLE_PREFILL_LEAN`. | - |
+| `FLE_HC_LR` | off | `1`: compute the low-rank projection of the hyper-connections as two fused operations (`ggml_fle_hc_lr_a`, `ggml_fle_hc_lr_b`, CPU and CUDA, covered by `test-backend-ops`). | **slower**: 150.9 against 177.1 tok/s in the sieve. Leave off |
+| `FLE_DFLASH_HCMIX` | off | `1`: a DFlash draft head reads the block input of each tapped layer (the mixed rows after the hyper-connection read and the PLE), as Basalt and SGLang do, instead of the mean of the raw streams. | RadixArk's DFlash2 head for Qwen4-35B-A3B, 8 draft tokens: acceptance 0.129 → 0.252, 116.3 → 167.9 tok/s; MTP with one draft token stays ahead at 170.9 |
+| `FLE_ABLATION` | off | `<file>`: removes a direction (for example the refusal direction) from every write into the residual stream at run time: embedding, attention and FFN outputs, the PLE injection and the MTP block. Raw float32 with `n_embd` values (one direction) or `(n_layer + 1) × n_embd` (slot 0 = embedding). Equals orthogonalizing the output weights, at any quantization, so directions can be compared without a new GGUF. Without it the graph has no extra node. | direction of layer 12, strength 1.5, layers 6–39: harmful validation prompts refused 3 of 32 (English) and 0 of 16 (German); KL divergence +0.009 to +0.016 per text |
+| `FLE_ABLATION_LAYERS` | all | `a-b`: only layers a to b (one direction; `a = 0` includes the embedding). | - |
+| `FLE_ABLATION_SCALE` | 1.0 | Strength: 0 off, below 1 partial. | - |
+| `FLE_ABLATION_MTP` | on | `0`: leave the MTP block out. | - |
+| `FLE_ABLATION_INIT` | off | `1`: create the nodes without a file; `llama_fle_ablation_set()` (used by `tools/fle-ablation`) sets the direction between decodes. | - |
+
 ## What we run
+
+Tess (Qwen4-35B-A3B, our quant mix-ramp-g23-hc16, test profile on the v1.5.0 source since 5 December 2026):
+`FLE_MTP_VOCAB=<token list> FLE_MTP_VOCAB_N=32768 FLE_SAMPLE_TOPK=1`, MTP head Q8_0 with `--spec-type draft-mtp
+--spec-draft-n-max 1`, `-b 1024 -ub 1024`, f16 KV cache, 163,840 tokens of context, vision projector loaded, the
+reference encoder on by default: 187.0 tok/s decode on agent tasks at temperature 1.0.
 
 Kate in production (v1.4.0, since 1 December 2026): `LLAMA_DFLASH_DEV=1 FLE_SAMPLE_TOPK=1 FLE_CKPT_PRAEFIX=1
 FLE_CKPT_PRAEFIX_MIN=4096 FLE_CACHE_LOAD_PIN=1`, `--spec-draft-sampling probabilistic`, `--spec-ngram-mod-n-max 15`,

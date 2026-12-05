@@ -19,6 +19,7 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 [Model files](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF) ·
 [Rin (DeepSeek V4.1 Flash)](https://huggingface.co/sirfyyn/Rin-Deepseek-V4.1-Flash-1017-FLE-GGUF) ·
 [Kate (27B)](https://huggingface.co/sirfyyn/Kate-Qwen-27B-GGUF-SpedUp-Abliterated) ·
+[Tess (Qwen4-35B-A3B)](#tess-qwen4-35b-a3b) ·
 [Kate and Katy](#kate-and-katy) ·
 [Quick start](#quick-start) ·
 [Films](#making-rhea-fast-eight-short-films) ·
@@ -37,6 +38,31 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 <sub>Film 1 of 8, <i>The race</i>: upstream llama.cpp, our previous setup and FLE decode side by side (click to play, 0:33).</sub>
 
 </div>
+
+## Tess (Qwen4-35B-A3B)
+
+> **v1.5.0** adds Qwen4 to the dense line: Qwen4-35B-A3B and the dense Qwen4 models, cherry-picked from upstream,
+> Qwen's reference chat encoder and the switches that run Tess ([release notes](docs/fle/RELEASE-v1.5.0.md),
+> [switches](docs/fle/ENV.md#qwen4-v150)). Kate and Katy run unchanged.
+
+**Tess** is our quant of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), mix-ramp-g23-hc16 at 22.95 GiB:
+expert gate and up projections in Q4_K up to layer 22 and Q5_K from layer 23, expert down projections in Q5_K,
+hyper-connection weights in F16, the rest in Q8_0, with an importance matrix. Its KL divergence against the BF16 model is
+0.0365, against 0.0439 for unsloth's UD-Q4_K_XL at 23.02 GiB. On one RTX PRO 4500 Blackwell (32 GB) with 163,840 tokens of
+f16 KV cache, the vision projector and the MTP head it decodes at **187.0 tok/s** on agent tasks at temperature 1.0.
+
+By hand (v1.5.0; file names as on the model card):
+
+```bash
+FLE_MTP_VOCAB=tess-mtp-vocab.txt FLE_MTP_VOCAB_N=32768 FLE_SAMPLE_TOPK=1 \
+./build/bin/llama-server -m <tess>.gguf --ple <tess-ple-BF16>.gguf -mm <mmproj>.gguf \
+  --spec-type draft-mtp -md <tess-mtp-Q8_0>.gguf -ngld 99 --spec-draft-n-max 1 \
+  -ngl 99 -c 163840 -fa on --parallel 1 --jinja -t 8 -b 1024 -ub 1024 -ctk f16 -ctv f16 \
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
+```
+
+The PLE table (`--ple`, 41 GB in BF16) is read through mmap; keep it on a fast NVMe drive. Qwen's reference encoder is
+on by default for this model; `FLE_QWEN4_ENCODER=0` switches back to the Jinja template.
 
 ## Kate and Katy
 
