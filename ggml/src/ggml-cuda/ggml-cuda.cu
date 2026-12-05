@@ -3145,6 +3145,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_FLE_HC_LR_A:
+            ggml_cuda_op_fle_hc_lr_a(ctx, dst);
+            break;
+        case GGML_OP_FLE_HC_LR_B:
+            ggml_cuda_op_fle_hc_lr_b(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -6913,6 +6919,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_FLE_HC_LR_A:
+            return op->src[0]->type == GGML_TYPE_F32 && (op->src[1]->type == GGML_TYPE_Q8_0 || op->src[1]->type == GGML_TYPE_BF16) &&
+                op->type == GGML_TYPE_F32 && op->src[0]->ne[1] <= 8 && op->src[0]->ne[0] % 32 == 0 &&
+                ggml_get_op_params_i32(op, 1) <= 4 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+        case GGML_OP_FLE_HC_LR_B:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                (op->src[2]->type == GGML_TYPE_Q8_0 || op->src[2]->type == GGML_TYPE_BF16) &&
+                op->type == GGML_TYPE_F32 && op->src[0]->ne[1] <= 8 && op->src[2]->ne[0] <= 512 && op->src[2]->ne[0] % 32 == 0 &&
+                ggml_get_op_params_i32(op, 0) <= 4 &&
+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[2]) && op->src[1]->nb[0] == sizeof(float);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_CROSS_ENTROPY_LOSS:

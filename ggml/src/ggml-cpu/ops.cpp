@@ -11842,6 +11842,146 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_compute_forward_fle_hc_lr_a
+
+// Reference computation: dequantize the weight row (Q8_0 or BF16) to F32, F32 activation, sum in element order.
+static void ggml_compute_forward_fle_hc_lr_a_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * xn = dst->src[0];
+    const ggml_tensor * w  = dst->src[1];
+
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const int   hc    = ggml_get_op_params_i32(dst, 1);
+
+    const int64_t k  = xn->ne[0];
+    const int64_t nt = xn->ne[1];
+    const int64_t nr = w->ne[1];
+    const int64_t r  = nr - hc;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (nr + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    const struct ggml_type_traits * tt = ggml_get_type_traits(w->type);
+    std::vector<float> wrow(k);
+
+    for (int64_t row = ir0; row < ir1; ++row) {
+        tt->to_float((const char *) w->data + row*w->nb[1], wrow.data(), k);
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * x = (const float *) ((const char *) xn->data + t*xn->nb[1]);
+            float sum = 0.0f;
+            for (int64_t i = 0; i < k; ++i) {
+                sum = fmaf(wrow[i], x[i], sum);
+            }
+            float out = sum * scale;
+            if (row < r) {
+                out = out / (1.0f + expf(-out));
+            }
+            *(float *) ((char *) dst->data + t*dst->nb[1] + row*sizeof(float)) = out;
+        }
+    }
+}
+
+void ggml_compute_forward_fle_hc_lr_a(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_fle_hc_lr_a_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
+// ggml_compute_forward_fle_hc_lr_b
+
+static void ggml_compute_forward_fle_hc_lr_b_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * xn   = dst->src[0];
+    const ggml_tensor * a    = dst->src[1];
+    const ggml_tensor * w_up = dst->src[2];
+
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0 || w_up->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int   hc    = ggml_get_op_params_i32(dst, 0);
+    const float scale = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n_embd = dst->ne[0];
+    const int64_t nt     = dst->ne[1];
+    const int64_t r      = w_up->ne[0];
+
+    GGML_ASSERT(nt <= 8 && hc <= 4);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (n_embd + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, n_embd);
+
+    const struct ggml_type_traits * tt = ggml_get_type_traits(w_up->type);
+    std::vector<float> wrow(r);
+    float g[8][4];
+
+    for (int64_t j = ir0; j < ir1; ++j) {
+        for (int c = 0; c < hc; ++c) {
+            tt->to_float((const char *) w_up->data + (c*n_embd + j)*w_up->nb[1], wrow.data(), r);
+            for (int64_t t = 0; t < nt; ++t) {
+                const float * lo = (const float *) ((const char *) a->data + t*a->nb[1]);
+                float sum = 0.0f;
+                for (int64_t i = 0; i < r; ++i) {
+                    sum = fmaf(wrow[i], lo[i], sum);
+                }
+                g[t][c] = sum;
+            }
+        }
+        for (int64_t t = 0; t < nt; ++t) {
+            const float * x = (const float *) ((const char *) xn->data + t*xn->nb[1]);
+            float s = 0.0f;
+            for (int c = 0; c < hc; ++c) {
+                const float sig = 1.0f / (1.0f + expf(-g[t][c]));
+                s += x[c*n_embd + j] * sig;
+            }
+            *(float *) ((char *) dst->data + t*dst->nb[1] + j*sizeof(float)) = s * scale;
+        }
+    }
+}
+
+void ggml_compute_forward_fle_hc_lr_b(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_fle_hc_lr_b_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

@@ -79,6 +79,10 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // FLE_MTP_STRAFEN: sampling parameters of the request (penalties), so that the MTP draft applies the same penalties as the main path.
+    // nullptr = no penalties in the draft.
+    const common_params_sampling * sampling = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

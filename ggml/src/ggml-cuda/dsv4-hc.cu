@@ -331,3 +331,300 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
 }
+
+
+// ---- FLE: low-rank projection of the qwen4exp hyper-connection (ggml_fle_hc_lr_a / ggml_fle_hc_lr_b, see ggml.h) ----
+// Small batches (n_tokens <= 8). Weights (Q8_0 or BF16) are dequantized in registers and multiplied with F32 activations
+// (no Q8_1 quantization of the activation). One "block" below is 32 consecutive elements of a weight row; a lane owns one element of it.
+#define FLE_LR_MAXTOK 8
+
+struct fle_lr_q8_0 {
+    typedef block_q8_0 blk;
+    static __device__ __forceinline__ float get(const char * row, int b, int lane) {
+        const block_q8_0 * wb = (const block_q8_0 *) row + b;
+        return __half2float(wb->d) * (float) wb->qs[lane];
+    }
+};
+
+struct fle_lr_bf16 {
+    static __device__ __forceinline__ float get(const char * row, int b, int lane) {
+        return __bfloat162float(((const nv_bfloat16 *) row)[b * QK8_0 + lane]);
+    }
+};
+
+static __device__ __forceinline__ float fle_lr_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffff, v, o);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float fle_hc_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));   // like op_sigmoid in unary.cu
+}
+
+// Kernel A: FLE_LR_R rows of the merged [hc_down | hc_inject] weight per block. Each warp takes every eighth block of the rows;
+// the activation is loaded once per block and used for all rows of the group (less L2 traffic), the weight loads are independent (many in flight at once).
+// Rows below r get silu(scale*dot), the hc inject rows scale*dot.
+template <typename TW, int FLE_LR_R>
+static __global__ void __launch_bounds__(256) fle_hc_lr_a_f32(
+        const float * xn,
+        const char * w,
+        float * dst,
+        int64_t k,
+        int n_rows,
+        int r,
+        int nt,
+        int64_t sxn1,
+        int64_t snbw1,
+        int64_t sd1,
+        float scale) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = blockIdx.x * FLE_LR_R;
+
+    float acc[FLE_LR_R][FLE_LR_MAXTOK];
+#pragma unroll
+    for (int rr = 0; rr < FLE_LR_R; ++rr) {
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            acc[rr][t] = 0.0f;
+        }
+    }
+
+    const int nb = (int) (k / QK8_0);
+#pragma unroll 4
+    for (int b = warp; b < nb; b += 8) {
+        float xv[FLE_LR_MAXTOK];
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            xv[t] = t < nt ? xn[t * sxn1 + b * QK8_0 + lane] : 0.0f;
+        }
+#pragma unroll
+        for (int rr = 0; rr < FLE_LR_R; ++rr) {
+            if (row0 + rr < n_rows) {
+                const float wq = TW::get(w + (int64_t) (row0 + rr) * snbw1, b, lane);
+#pragma unroll
+                for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+                    acc[rr][t] = fmaf(wq, xv[t], acc[rr][t]);
+                }
+            }
+        }
+    }
+
+    __shared__ float red[8][FLE_LR_R][FLE_LR_MAXTOK];
+#pragma unroll
+    for (int rr = 0; rr < FLE_LR_R; ++rr) {
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            const float v = fle_lr_warp_sum(acc[rr][t]);
+            if (lane == 0) {
+                red[warp][rr][t] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < FLE_LR_R * FLE_LR_MAXTOK) {
+        const int rr = tid % FLE_LR_R;
+        const int t  = tid / FLE_LR_R;
+        const int row = row0 + rr;
+        if (t < nt && row < n_rows) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int ww = 0; ww < 8; ++ww) {
+                sum += red[ww][rr][t];
+            }
+            float x = sum * scale;
+            if (row < r) {
+                x = x / (1.0f + expf(-x));     // like ggml_cuda_op_silu_single
+            }
+            dst[(int64_t) t * sd1 + row] = x;
+        }
+    }
+}
+
+// Kernel B: one warp per output column j (8 columns per block): all blocks of the hc rows (up to 4 x 16) are loaded first (independent loads), then follow the dot products with lo from shared memory,
+// then sigmoid, product with xn, sum over the streams (fixed order) and scaling.
+template <typename TW>
+static __global__ void __launch_bounds__(256) fle_hc_lr_b_f32(
+        const float * xn,
+        const float * a,
+        const char * w_up,
+        float * dst,
+        int n_embd,
+        int hc,
+        int r,
+        int nt,
+        int64_t sxn1,
+        int64_t sa1,
+        int64_t snbw1,
+        int64_t sd1,
+        float scale) {
+    ggml_cuda_pdl_lc();
+    __shared__ float slo[FLE_LR_MAXTOK][512];
+    ggml_cuda_pdl_sync();
+
+    for (int idx = threadIdx.x; idx < nt * r; idx += 256) {
+        const int t = idx / r;
+        const int i = idx - t * r;
+        slo[t][i] = a[(int64_t) t * sa1 + i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int j    = blockIdx.x * 8 + warp;
+    if (j >= n_embd) {
+        return;
+    }
+
+    const int nb = r / QK8_0;
+    float wq[4][16];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const char * wr = w_up + ((int64_t) c * n_embd + j) * snbw1;
+#pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            wq[c][b] = (c < hc && b < nb) ? TW::get(wr, b, lane) : 0.0f;
+        }
+    }
+
+    float g[4][FLE_LR_MAXTOK];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            g[c][t] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            if (c < hc && b < nb) {
+#pragma unroll
+                for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+                    if (t < nt) {
+                        g[c][t] = fmaf(wq[c][b], slo[t][b * QK8_0 + lane], g[c][t]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            if (c < hc && t < nt) {
+                g[c][t] = fle_lr_warp_sum(g[c][t]);
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < FLE_LR_MAXTOK; ++t) {
+            if (t < nt) {
+                const float * x = xn + (int64_t) t * sxn1;
+                float s = __fmul_rn(x[j], fle_hc_sigmoid(g[0][t]));
+#pragma unroll
+                for (int c = 1; c < 4; ++c) {
+                    if (c < hc) {
+                        s = __fadd_rn(s, __fmul_rn(x[c * n_embd + j], fle_hc_sigmoid(g[c][t])));
+                    }
+                }
+                dst[(int64_t) t * sd1 + j] = __fmul_rn(s, scale);
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_fle_hc_lr_a(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * xn = dst->src[0];
+    const ggml_tensor * w  = dst->src[1];
+
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    float scale;
+    int   hc;
+    memcpy(&scale, (const float *)   dst->op_params + 0, sizeof(float));
+    memcpy(&hc,    (const int32_t *) dst->op_params + 1, sizeof(int));
+
+    const int64_t k      = xn->ne[0];
+    const int     nt     = (int) xn->ne[1];
+    const int     n_rows = (int) w->ne[1];
+    const int     r      = n_rows - hc;
+
+    GGML_ASSERT(nt <= FLE_LR_MAXTOK);
+    GGML_ASSERT(k % QK8_0 == 0);
+
+    // rows per block: as many as keep at least two blocks per SM busy (the weight is read once, the activation is shared by the rows of a block)
+    const int n_sm = ggml_cuda_info().devices[ctx.device].nsm;
+    const int R    = (n_rows + 3) / 4 >= 2 * n_sm ? 4 : (n_rows + 1) / 2 >= 2 * n_sm ? 2 : 1;
+
+    const dim3 block_dims(256, 1, 1);
+    const dim3 grid_dims((unsigned) ((n_rows + R - 1) / R), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float *) xn->data, (const char *) w->data, (float *) dst->data,
+                k, n_rows, r, nt,
+                (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) w->nb[1], (int64_t) (dst->nb[1] / sizeof(float)),
+                scale);
+    };
+    if (w->type == GGML_TYPE_Q8_0) {
+        if      (R == 4) { launch(fle_hc_lr_a_f32<fle_lr_q8_0, 4>); }
+        else if (R == 2) { launch(fle_hc_lr_a_f32<fle_lr_q8_0, 2>); }
+        else             { launch(fle_hc_lr_a_f32<fle_lr_q8_0, 1>); }
+    } else {
+        if      (R == 4) { launch(fle_hc_lr_a_f32<fle_lr_bf16, 4>); }
+        else if (R == 2) { launch(fle_hc_lr_a_f32<fle_lr_bf16, 2>); }
+        else             { launch(fle_hc_lr_a_f32<fle_lr_bf16, 1>); }
+    }
+}
+
+void ggml_cuda_op_fle_hc_lr_b(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * xn   = dst->src[0];
+    const ggml_tensor * a    = dst->src[1];
+    const ggml_tensor * w_up = dst->src[2];
+
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0 || w_up->type == GGML_TYPE_BF16);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    int   hc;
+    float scale;
+    memcpy(&hc,    (const int32_t *) dst->op_params + 0, sizeof(int));
+    memcpy(&scale, (const float *)   dst->op_params + 1, sizeof(float));
+
+    const int n_embd = (int) dst->ne[0];
+    const int nt     = (int) dst->ne[1];
+    const int r      = (int) w_up->ne[0];
+
+    GGML_ASSERT(nt <= FLE_LR_MAXTOK);
+    GGML_ASSERT(hc <= 4);
+    GGML_ASSERT(r <= 512 && r % QK8_0 == 0);
+
+    const dim3 block_dims(256, 1, 1);
+    const dim3 grid_dims((unsigned) ((n_embd + 7) / 8), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    auto kernel = w_up->type == GGML_TYPE_Q8_0 ? fle_hc_lr_b_f32<fle_lr_q8_0> : fle_hc_lr_b_f32<fle_lr_bf16>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float *) xn->data, (const float *) a->data, (const char *) w_up->data, (float *) dst->data,
+            n_embd, hc, r, nt,
+            (int64_t) (xn->nb[1] / sizeof(float)), (int64_t) (a->nb[1] / sizeof(float)), (int64_t) w_up->nb[1],
+            (int64_t) (dst->nb[1] / sizeof(float)),
+            scale);
+}

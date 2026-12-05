@@ -3906,6 +3906,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .sampling = */ &slot.task->params.sampling,   // FLE_MTP_STRAFEN
                         };
 
                         drafting.push_back(&slot);

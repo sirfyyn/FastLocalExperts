@@ -32,6 +32,111 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
+// FLE switches have a pre-release German alias; name is the English one
+static inline const char * fle_getenv_compat(const char * name, const char * alias) {
+    const char * v = std::getenv(name);
+    return v ? v : std::getenv(alias);
+}
+
+// FLE: greedy draft without the sampler chain. The MTP sampler is top-k 10 over all n_vocab logits: it builds a candidate list over
+// all 248 320 tokens (3 MB) and partially sorts it; one pass with a block maximum yields the same top token (for exactly equal logits the one
+// with the smallest id). Only valid when nothing needs the candidate distribution: no rejection sampling (result_q), p_min <= 0 and no backend sampler.
+// FLE_MTP_ARGMAX=1 on, =0 off; if unset, on when FLE_MTP_VOCAB is set (short list), otherwise off.
+static bool fle_mtp_argmax_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("FLE_MTP_ARGMAX");
+        const char * v = std::getenv("FLE_MTP_VOCAB");
+        const bool r = (e && *e) ? (*e != '0') : (v && *v);
+        if (r) {
+            LOG_INF("[fle-mtp-argmax] greedy draft without sampler chain if p_min <= 0 and no rejection sampling (FLE_MTP_ARGMAX=%s, FLE_MTP_VOCAB=%s)\n", e ? e : "-", v ? v : "-");
+        }
+        return r;
+    }();
+    return on;
+}
+
+static llama_token fle_mtp_argmax(const float * x, int n) {
+    constexpr int B = 16;
+    float m    = -INFINITY;
+    int   best = 0;
+    int   i    = 0;
+    for (; i + B <= n; i += B) {
+        float bm = x[i];
+        for (int j = 1; j < B; ++j) {
+            bm = bm > x[i + j] ? bm : x[i + j];
+        }
+        if (bm > m) {
+            for (int j = 0; j < B; ++j) {
+                if (x[i + j] > m) {
+                    m    = x[i + j];
+                    best = i + j;
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        if (x[i] > m) {
+            m    = x[i];
+            best = i;
+        }
+    }
+    return (llama_token) best;
+}
+
+// FLE_MTP_STRAFEN (alias FLE_MTP_PENALTIES): penalties in the draft as well. Before selecting, the main path subtracts repetition, frequency and
+// presence penalties; the draft took the raw maximum and thus often proposed a token the main path was about to penalize. This is the same
+// computation as llama_sampler_penalties_apply over the same window (last penalty_last_n tokens from prompt + id_last + draft so far,
+// like the sampler's ring), only on the draft logits. It only changes which tokens are drafted; the output is still determined by the
+// main path. Needs the request's sampling params in the draft params (set by the server). FLE_MTP_STRAFEN=0 turns it off.
+static bool fle_mtp_penalties_enabled() {
+    static const bool on = [] {
+        const char * e = fle_getenv_compat("FLE_MTP_STRAFEN", "FLE_MTP_PENALTIES");
+        const bool r = !(e && *e == '0');
+        LOG_INF("[fle-mtp-strafen] penalties in the draft %s (FLE_MTP_STRAFEN=%s)\n", r ? "on" : "off", e ? e : "-");
+        return r;
+    }();
+    return on;
+}
+
+// Applies the penalties of s to the logits x (index = token id). Returns the number of penalized tokens.
+static int fle_mtp_penalties_apply(float * x, int n_vocab, const common_params_sampling & s,
+                                   const llama_tokens & prompt, llama_token id_last, const llama_tokens & draft) {
+    if (s.penalty_last_n == 0 || (s.penalty_repeat == 1.0f && s.penalty_freq == 0.0f && s.penalty_present == 0.0f)) {
+        return 0;
+    }
+    const size_t n_all = prompt.size() + 1 + draft.size();
+    const size_t n_win = s.penalty_last_n < 0 ? n_all : std::min(n_all, (size_t) s.penalty_last_n);
+
+    std::vector<llama_token> window;
+    window.reserve(n_win);
+    for (size_t k = n_all - n_win; k < n_all; ++k) {
+        const size_t np = prompt.size();
+        window.push_back(k < np ? prompt[k] : (k == np ? id_last : draft[k - np - 1]));
+    }
+    std::sort(window.begin(), window.end());
+
+    int n_penalized = 0;
+    for (size_t a = 0; a < window.size();) {
+        size_t b = a;
+        while (b < window.size() && window[b] == window[a]) {
+            ++b;
+        }
+        const llama_token t = window[a];
+        if (t >= 0 && t < n_vocab) {
+            float & l = x[t];
+            if (l <= 0) {
+                l *= s.penalty_repeat;
+            } else {
+                l /= s.penalty_repeat;
+            }
+            l -= float(b - a) * s.penalty_freq + s.penalty_present;
+            ++n_penalized;
+        }
+        a = b;
+    }
+    return n_penalized;
+}
+
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
 static void spec_retune(
@@ -2451,6 +2556,70 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
+                // FLE: greedy path (fle_mtp_argmax_enabled): same top token as the sampler chain, without the candidate list over the whole vocabulary
+                const bool fle_greedy = fle_mtp_argmax_enabled() && backend_chains[seq_id] == nullptr &&
+                        dparams.at(seq_id).result_q == nullptr && params.p_min <= 0.0f;
+
+                // FLE_MTP_STRAFEN: main-path penalties on the draft logits (before the greedy path and the sampler chain)
+                if (fle_mtp_penalties_enabled() && backend_chains[seq_id] == nullptr) {
+                    const auto & fle_dp = dparams.at(seq_id);
+                    float * fle_x = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
+                    if (fle_dp.sampling && fle_dp.prompt && fle_dp.result && fle_x) {
+                        const int fle_nv = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                        const int fle_nb = fle_mtp_penalties_apply(fle_x, fle_nv, *fle_dp.sampling, *fle_dp.prompt, fle_dp.id_last, *fle_dp.result);
+                        static bool fle_reported = false;
+                        if (!fle_reported && fle_nb > 0) {
+                            fle_reported = true;
+                            LOG_INF("[fle-mtp-strafen] first application: %d tokens penalized (last_n %d, repeat %.2f, freq %.2f, present %.2f)\n",
+                                    fle_nb, fle_dp.sampling->penalty_last_n, fle_dp.sampling->penalty_repeat,
+                                    fle_dp.sampling->penalty_freq, fle_dp.sampling->penalty_present);
+                        }
+                    }
+                }
+
+                if (fle_greedy) {
+                    const llama_token id = fle_mtp_argmax(llama_get_logits_ith(ctx_dft, i_last[seq_id]),
+                            llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))));
+                    const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+
+                    SPC_DBG(" - seq_id %d, draft argmax, pos %3d: %6d '%s'\n",
+                            seq_id, i, id, common_token_to_piece(ctx_dft, id).c_str());
+
+                    common_sampler_accept(smpl, id, true);
+
+                    auto & dp = dparams.at(seq_id);
+                    auto & result = *dp.result;
+
+                    result.push_back(id);
+
+                    if (params.n_max <= (int) result.size()) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+
+                    if (chain_heads) {
+                        chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
+
+                        const int n_rows = (int) result.size() + 1; // id_last + tokens drafted so far
+                        for (int t = 0; t < n_rows; ++t) {
+                            const llama_token tok = (t == 0) ? dp.id_last : result[t - 1];
+                            const int32_t idx = batch.add(tok, dp.pos0 + t, seq_id, t == n_rows - 1);
+                            batch.set_embd_state(idx, { chain_h[seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
+                            i_last[seq_id] = idx;
+                        }
+                    } else if (is_mem_shared) {
+                        const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                        i_last[seq_id] = idx;
+                    } else {
+                        const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                        batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                        i_last[seq_id] = idx;
+                    }
+                    continue;
+                }
+
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
@@ -3432,6 +3601,27 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
+
+    // FLE_PREFILL_SCHLANK=1 (alias FLE_PREFILL_LEAN) caps the physical ubatch of the MTP context (FLE_MTP_UBATCH, default 512).
+    // Otherwise the MTP context reserves with the target ubatch: with -ub 4096 that is a multiple of the CUDA compute buffer
+    // (2888 instead of 361 MiB measured on the Rhea MTP head) that -fit does not measure. n_batch stays: process() decodes
+    // the whole server batch, llama_decode splits it into ubatches.
+    if (spec_mtp) {
+        const char * e = fle_getenv_compat("FLE_PREFILL_SCHLANK", "FLE_PREFILL_LEAN");
+        if (e && std::atoi(e) != 0) {
+            uint32_t cap = 512;
+            if (const char * k = std::getenv("FLE_MTP_UBATCH")) {
+                const int v = std::atoi(k);
+                if (v >= 1) {
+                    cap = (uint32_t) v;
+                }
+            }
+            if (cparams.n_ubatch > cap) {
+                LOG_INF("%s: [fle-prefill-schlank] MTP ubatch %u -> %u (FLE_MTP_UBATCH)\n", __func__, cparams.n_ubatch, cap);
+                cparams.n_ubatch = cap;
+            }
+        }
     }
 
     // the draft context holds as many tokens per sequence as the target context

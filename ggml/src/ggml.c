@@ -1099,6 +1099,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "FLE_HC_LR_A",
+    "FLE_HC_LR_B",
 
     "UNARY",
 
@@ -1120,7 +1122,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1218,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "fle_hc_lr_a(xn, w_down_inject)",
+    "fle_hc_lr_b(xn, a, w_up)",
 
     "unary(x)",
 
@@ -1237,7 +1241,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6671,6 +6675,82 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    return result;
+}
+
+// ggml_fle_hc_lr_a
+
+struct ggml_tensor * ggml_fle_hc_lr_a(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * xn,
+        struct ggml_tensor  * w_down_inject,
+        int                   hc,
+        float                 scale) {
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_down_inject->type == GGML_TYPE_Q8_0 || w_down_inject->type == GGML_TYPE_BF16);
+
+    const int64_t k        = xn->ne[0];
+    const int64_t n_tokens = xn->ne[1];
+    const int64_t n_rows   = w_down_inject->ne[1];
+
+    GGML_ASSERT(hc > 0 && hc <= 4);
+    GGML_ASSERT(n_rows > hc);
+    GGML_ASSERT(k % 32 == 0);
+    GGML_ASSERT(xn->ne[2] == 1 && xn->ne[3] == 1);
+    GGML_ASSERT(w_down_inject->ne[0] == k && w_down_inject->ne[2] == 1 && w_down_inject->ne[3] == 1);
+    GGML_ASSERT(n_tokens <= 8);
+    GGML_ASSERT(ggml_is_contiguous(xn));
+    GGML_ASSERT(ggml_is_contiguous(w_down_inject));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rows, n_tokens);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, hc);
+
+    result->op     = GGML_OP_FLE_HC_LR_A;
+    result->src[0] = xn;
+    result->src[1] = w_down_inject;
+
+    return result;
+}
+
+// ggml_fle_hc_lr_b
+
+struct ggml_tensor * ggml_fle_hc_lr_b(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * xn,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * w_up,
+        int                   hc,
+        float                 scale) {
+    GGML_ASSERT(xn->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(w_up->type == GGML_TYPE_Q8_0 || w_up->type == GGML_TYPE_BF16);
+    GGML_ASSERT(hc > 0 && hc <= 4);
+
+    const int64_t k        = xn->ne[0];
+    const int64_t n_tokens = xn->ne[1];
+    const int64_t r        = w_up->ne[0];
+
+    GGML_ASSERT(k % hc == 0);
+    GGML_ASSERT(r % 32 == 0);
+    GGML_ASSERT(w_up->ne[1] == k && w_up->ne[2] == 1 && w_up->ne[3] == 1);
+    GGML_ASSERT(a->ne[0] >= r && a->ne[1] == n_tokens && a->ne[2] == 1 && a->ne[3] == 1);
+    GGML_ASSERT(xn->ne[2] == 1 && xn->ne[3] == 1);
+    GGML_ASSERT(n_tokens <= 8);
+    GGML_ASSERT(ggml_is_contiguous(xn));
+    GGML_ASSERT(ggml_is_contiguous(w_up));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k / hc, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, hc);
+    ggml_set_op_params_f32(result, 1, scale);
+
+    result->op     = GGML_OP_FLE_HC_LR_B;
+    result->src[0] = xn;
+    result->src[1] = a;
+    result->src[2] = w_up;
 
     return result;
 }

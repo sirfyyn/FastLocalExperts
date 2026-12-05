@@ -3,8 +3,29 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+// FLE_HC_LR=1 computes the low-rank projection of the hyper-connection (down, SiLU, up, gating, mean, inject) as two kernels
+// (ggml_fle_hc_lr_a, ggml_fle_hc_lr_b) for small batches (n_tokens <= 8) with Q8_0 or BF16 weights; F32 activations, not bit-identical to the mul_mat chain.
+// The fused gate/mean and combine ops (Rhea's FLE_HC_FUSED) already exist in this tree as ggml_dsv4_hc_pre_gated / ggml_dsv4_hc_post (cparams.fused_dsv4_hc_*, on by default).
+static bool fle_hc_lr() {
+    static const bool on = [] {
+        const char * e = std::getenv("FLE_HC_LR");
+        const bool a = e && std::atoi(e) != 0;
+        LLAMA_LOG_INFO("[fle-hc-lr] %s (FLE_HC_LR=%s)\n", a ? "low-rank kernels" : "primitive ops", e ? e : "not set");
+        return a;
+    }();
+    return on;
+}
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -376,6 +397,30 @@ llama_model_qwen4exp::graph::build_hc_mix(
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
+    // FLE_HC_LR=1: the low-rank projection (down, SiLU, up, sigmoid gate, stream mean, inject) as two kernels for small batches,
+    // see ggml_fle_hc_lr_a / ggml_fle_hc_lr_b. Needs the merged [down | inject] weight and Q8_0 or BF16 weights on the device.
+    // Not bit-identical to the mul_mat chain (F32 activations instead of the mul_mat activation path).
+    const auto fle_lr_type_ok = [](const ggml_tensor * w) {
+        return w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_BF16;
+    };
+    if (fle_hc_lr() && w_down_inject && w_up && nt <= 8 && hc <= 4 && loras->empty() &&
+            w_down_inject->buffer && !ggml_backend_buffer_is_host(w_down_inject->buffer) &&
+            w_up->buffer && !ggml_backend_buffer_is_host(w_up->buffer) &&
+            !model.get_w_scale(w_down_inject) && !model.get_w_scale(w_up) &&
+            xn->type == GGML_TYPE_F32 && ggml_is_contiguous(xn) &&
+            fle_lr_type_ok(w_down_inject) && fle_lr_type_ok(w_up) &&
+            w_down_inject->ne[0] == hc_dim && w_down_inject->ne[1] > hc &&
+            w_up->ne[1] == hc_dim && w_up->ne[0] == w_down_inject->ne[1] - hc && w_up->ne[0] <= 512 && w_up->ne[0] % 32 == 0) {
+        // (down, SiLU, inject) in one kernel, (up, gating, mean) in the second
+        ggml_tensor * a = ggml_fle_hc_lr_a(ctx0, xn, w_down_inject, (int) hc, 1.0f / (float) hc);
+        cb(a, "hc_lr_a", il);
+        ggml_tensor * fused_mixed = ggml_fle_hc_lr_b(ctx0, xn, a, w_up, (int) hc, 1.0f / (float) hc);
+        cb(fused_mixed, "hc_mixed", il);
+        ggml_tensor * fused_inject = ggml_view_2d(ctx0, a, hc, nt, a->nb[1], w_up->ne[0] * sizeof(float));
+        cb(fused_inject, "hc_inject", il);
+        return { fused_mixed, fused_inject };
+    }
+
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
     if (w_down_inject) {
@@ -587,6 +632,176 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// Patch 33: vocabulary shortlist for the MTP draft head (idea from VocabTrim, arXiv 2506.22694; SpecVocab, arXiv 2602.13836).
+// The draft head reads the whole output matrix on every pass (248,320 x 2560, Q6_K, 0.52 GB, about 0.7 ms). With FLE_MTP_VOCAB=<file> it computes only the rows
+// of a shortlist (token ids sorted by frequency, one per line, '#' = comment; FLE_MTP_VOCAB_N = the first N of them, default all).
+// Control, user-defined and end-of-generation tokens (CONTROL, USER_DEFINED, EOG) are always added. The sub-matrix [n_embd, N] is created once at the first graph build in the same
+// buffer type as the output matrix (rows copied raw, same quant type); the N logits are scattered back to their token ids in the graph,
+// all others are set to -inf. The logit row therefore stays n_vocab wide: the context buffer, sampler and backend sampler see the same shape as before.
+// Only the draft changes; the target verifies over the full vocabulary as before, so the output stays exact. Without FLE_MTP_VOCAB: the old path.
+// Ids are ascending: at N = full vocabulary the sub-matrix is the output matrix and the scatter is the identity (check for identical drafts).
+namespace {
+struct fle_mtp_vocab_state {
+    bool                  off    = false;   // list rejected or not set: never try again
+    const ggml_tensor   * source = nullptr; // output matrix w_sub was built from
+    ggml_context        * ctx    = nullptr;
+    ggml_backend_buffer_t buf    = nullptr;
+    ggml_tensor         * w_sub  = nullptr; // [n_embd, N], type of the output matrix
+    ggml_tensor         * ids    = nullptr; // [N] I32: shortlist index -> token id (ascending)
+};
+}
+
+// deliberately never freed: lives as long as the model in the process (one server, one model); tearing it down in a static destructor
+// would run after the CUDA backend has been torn down.
+static fle_mtp_vocab_state & fle_mtp_vocab() {
+    static fle_mtp_vocab_state s;
+    return s;
+}
+
+static std::vector<int32_t> fle_mtp_vocab_read(const llama_model & model, const char * path, int64_t n_vocab) {
+    std::vector<int32_t> list;
+    FILE * f = std::fopen(path, "r");
+    if (f == nullptr) {
+        LLAMA_LOG_WARN("[fle-mtp-vocab] %s not readable: shortlist off\n", path);
+        return list;
+    }
+    const char * n_env = std::getenv("FLE_MTP_VOCAB_N");
+    const int64_t n_max = n_env && *n_env ? std::atoll(n_env) : n_vocab;
+    std::vector<uint8_t> in_list(n_vocab, 0);
+    char line[256];
+    int64_t n_list = 0, n_dropped = 0;
+    while (std::fgets(line, sizeof(line), f) != nullptr && n_list < n_max) {
+        char * z = line;
+        while (*z == ' ' || *z == '\t') {
+            ++z;
+        }
+        if (*z == '#' || *z == '\n' || *z == '\r' || *z == '\0') {
+            continue;
+        }
+        char * end = nullptr;
+        const long long id = std::strtoll(z, &end, 10);
+        if (end == z || id < 0 || id >= n_vocab) {
+            ++n_dropped;
+            continue;
+        }
+        if (!in_list[id]) {
+            in_list[id] = 1;
+            ++n_list;
+        }
+    }
+    std::fclose(f);
+    int64_t n_mandatory = 0;
+    for (int64_t id = 0; id < n_vocab; ++id) {
+        const llama_token_attr a = model.vocab.token_get_attr((llama_token) id);
+        const bool mandatory = model.vocab.is_eog((llama_token) id) ||
+                               (a & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN));
+        if (mandatory && !in_list[id]) {
+            in_list[id] = 1;
+            ++n_mandatory;
+        }
+        if (in_list[id]) {
+            list.push_back((int32_t) id);   // ascending
+        }
+    }
+    LLAMA_LOG_INFO("[fle-mtp-vocab] %s: %" PRId64 " tokens from the list (N = %" PRId64 "), %" PRId64 " mandatory tokens added, %" PRId64 " lines dropped, %zu of %" PRId64 " in total\n",
+                   path, n_list, n_max, n_mandatory, n_dropped, list.size(), n_vocab);
+    return list;
+}
+
+// Returns the sub-matrix (and the mapping in *ids) or nullptr = old path.
+static ggml_tensor * fle_mtp_vocab_sub(const llama_model & model, ggml_tensor * head_w, ggml_tensor * head_s, ggml_tensor ** ids) {
+    auto & st = fle_mtp_vocab();
+    if (st.off) {
+        return nullptr;
+    }
+    if (st.w_sub != nullptr && st.source == head_w) {
+        *ids = st.ids;
+        return st.w_sub;
+    }
+    const char * path = std::getenv("FLE_MTP_VOCAB");
+    if (path == nullptr || *path == '\0') {
+        st.off = true;
+        return nullptr;
+    }
+    if (st.w_sub != nullptr) {
+        LLAMA_LOG_WARN("[fle-mtp-vocab] second output matrix in the process: shortlist only for the first, old path here\n");
+        return nullptr;
+    }
+    const int64_t n_vocab = model.vocab.n_tokens();
+    ggml_backend_buffer_t src_buf = head_w->buffer;
+    if (src_buf == nullptr || head_w->data == nullptr) {
+        // dry-run graph (memory estimate before the weights are allocated): old path here, the shortlist is decided at the real build
+        return nullptr;
+    }
+    const char * reason = nullptr;
+    if (head_w->ne[1] != n_vocab || ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w)) {
+        reason = "output matrix does not have the shape [n_embd, n_vocab]";
+    } else if (head_s != nullptr && ggml_nelements(head_s) != 1) {
+        reason = "output matrix has row scales (output_s)";
+    } else {
+        const char * bt = ggml_backend_buft_name(ggml_backend_buffer_get_type(src_buf));
+        if (std::strstr(bt, "Split") != nullptr || std::strstr(bt, "REPACK") != nullptr || std::strstr(bt, "repack") != nullptr) {
+            reason = "output matrix buffer type has its own row format";
+        }
+    }
+    if (reason != nullptr) {
+        LLAMA_LOG_WARN("[fle-mtp-vocab] %s: shortlist off\n", reason);
+        st.off = true;
+        return nullptr;
+    }
+
+    const std::vector<int32_t> list = fle_mtp_vocab_read(model, path, n_vocab);
+    const int64_t n_sub = (int64_t) list.size();
+    if (n_sub == 0) {
+        st.off = true;
+        return nullptr;
+    }
+
+    ggml_init_params ip = { /*.mem_size =*/ 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+    st.ctx   = ggml_init(ip);
+    st.w_sub = ggml_new_tensor_2d(st.ctx, head_w->type, head_w->ne[0], n_sub);
+    st.ids   = ggml_new_tensor_1d(st.ctx, GGML_TYPE_I32, n_sub);
+    ggml_set_name(st.w_sub, "fle_mtp_vocab_w");
+    ggml_set_name(st.ids,   "fle_mtp_vocab_ids");
+    st.buf = ggml_backend_alloc_ctx_tensors_from_buft(st.ctx, ggml_backend_buffer_get_type(src_buf));
+    if (st.buf == nullptr) {
+        LLAMA_LOG_WARN("[fle-mtp-vocab] out of memory for the sub-matrix (%.1f MB): shortlist off\n", ggml_nbytes(st.w_sub) / 1e6);
+        ggml_free(st.ctx);
+        st = fle_mtp_vocab_state{};
+        st.off = true;
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(st.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // read the rows in blocks of 8192 (17 MB for Q6_K), copy out the selected ones, upload once.
+    const size_t rs = head_w->nb[1];
+    GGML_ASSERT(rs == ggml_row_size(head_w->type, head_w->ne[0]));
+    std::vector<uint8_t> packed((size_t) n_sub * rs);
+    const int64_t B = 8192;
+    std::vector<uint8_t> blk((size_t) B * rs);
+    size_t k = 0;
+    for (int64_t r0 = 0; r0 < n_vocab && k < list.size(); r0 += B) {
+        const int64_t r1 = std::min(n_vocab, r0 + B);
+        if (list[k] >= r1) {
+            continue;
+        }
+        ggml_backend_tensor_get(head_w, blk.data(), (size_t) r0 * rs, (size_t) (r1 - r0) * rs);
+        for (; k < list.size() && list[k] < r1; ++k) {
+            std::memcpy(packed.data() + k * rs, blk.data() + (size_t) (list[k] - r0) * rs, rs);
+        }
+    }
+    GGML_ASSERT(k == list.size());
+    ggml_backend_tensor_set(st.w_sub, packed.data(), 0, packed.size());
+    ggml_backend_tensor_set(st.ids, list.data(), 0, list.size() * sizeof(int32_t));
+    st.source = head_w;
+
+    LLAMA_LOG_INFO("[fle-mtp-vocab] sub-matrix %" PRId64 " x %" PRId64 " %s created (%.1f MB in %s instead of %.1f MB per draft pass)\n",
+                   head_w->ne[0], n_sub, ggml_type_name(head_w->type), ggml_nbytes(st.w_sub) / 1e6,
+                   ggml_backend_buffer_name(st.buf), ggml_nbytes(head_w) / 1e6);
+    *ids = st.ids;
+    return st.w_sub;
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -673,7 +888,25 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    // FLE_MTP_VOCAB: shortlist (see fle_mtp_vocab_sub); without it the old path. Only for 1 to 16 output rows (draft steps):
+    // the reservation graph (n_outputs = n_ubatch) and the catch-up without logits stay on the old path, otherwise the compute buffer would grow
+    // by two times [n_vocab, n_ubatch] F32. The sub-matrix is still created at the first graph build (reservation when the context is created).
+    ggml_tensor * sub_ids = nullptr;
+    ggml_tensor * sub_w   = cur->ne[1] > 0 ? fle_mtp_vocab_sub(model, model.output, model.output_s, &sub_ids) : nullptr;
+    if (sub_w != nullptr && cur->ne[1] <= 16) {
+        const int64_t n_out = cur->ne[1];
+        const int64_t n_sub = sub_w->ne[1];
+        ggml_tensor * short_logits = build_lora_mm(sub_w, cur, model.output_s);        // [N, T]
+        cb(short_logits, "mtp_logits_short", -1);
+        // scatter back by rows: [T, n_vocab] filled with -inf, row ids[j] = column j of short_logits
+        ggml_tensor * transposed = n_out == 1 ? ggml_reshape_2d(ctx0, short_logits, 1, n_sub)
+                                              : ggml_cont(ctx0, ggml_transpose(ctx0, short_logits)); // [T, N]
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_out, model.output->ne[1]), -INFINITY);
+        full = ggml_set_rows(ctx0, full, transposed, sub_ids);                         // [T, n_vocab]
+        cur  = ggml_cont(ctx0, ggml_transpose(ctx0, full));                            // [n_vocab, T], its own node (not a view) as the output
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

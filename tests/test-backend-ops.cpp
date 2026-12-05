@@ -5082,6 +5082,74 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// FLE_HC_LR: low-rank projection of the qwen4exp hyper-connection as two kernels (ggml_fle_hc_lr_a / ggml_fle_hc_lr_b)
+struct test_fle_hc_lr_a : public test_case {
+    const ggml_type wtype;
+    const int64_t   k;
+    const int64_t   r;
+    const int       hc;
+    const int64_t   n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR5(wtype, k, r, hc, n_tokens);
+    }
+
+    // CUDA sums in a different order than the sequential CPU reference
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_fle_hc_lr_a(ggml_type wtype = GGML_TYPE_Q8_0, int64_t k = 8192, int64_t r = 256, int hc = 4, int64_t n_tokens = 1)
+        : wtype(wtype), k(k), r(r), hc(hc), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(xn, "xn");
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, k, r + hc);
+        ggml_set_name(w, "w_down_inject");
+
+        ggml_tensor * out = ggml_fle_hc_lr_a(ctx, xn, w, hc, 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+struct test_fle_hc_lr_b : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_embd;
+    const int64_t   r;
+    const int       hc;
+    const int64_t   n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR5(wtype, n_embd, r, hc, n_tokens);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    test_fle_hc_lr_b(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t r = 256, int hc = 4, int64_t n_tokens = 1)
+        : wtype(wtype), n_embd(n_embd), r(r), hc(hc), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc * n_embd, n_tokens);
+        ggml_set_name(xn, "xn");
+
+        // the first r rows of a are the activation of the up projection; the rest (the inject rows) is ignored
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r + hc, n_tokens);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, wtype, r, hc * n_embd);
+        ggml_set_name(w, "w_up");
+
+        ggml_tensor * out = ggml_fle_hc_lr_b(ctx, xn, a, w, hc, 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -11772,6 +11840,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    // FLE_HC_LR: Tess (Qwen4-35B-A3B): n_embd 2048, hc 4, hc_dim 8192, rank 256; decode and small batches
+    for (ggml_type wt : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        for (int64_t n_tokens : {1, 2, 3, 5, 8}) {
+            test_cases.emplace_back(new test_fle_hc_lr_a(wt, 8192, 256, 4, n_tokens));
+            test_cases.emplace_back(new test_fle_hc_lr_b(wt, 2048, 256, 4, n_tokens));
+        }
+        test_cases.emplace_back(new test_fle_hc_lr_a(wt, 256, 64, 4, 3));
+        test_cases.emplace_back(new test_fle_hc_lr_a(wt, 192, 32, 2, 4));
+        test_cases.emplace_back(new test_fle_hc_lr_a(wt, 288, 36, 3, 2));
+        test_cases.emplace_back(new test_fle_hc_lr_b(wt, 96, 64, 2, 4));
+        test_cases.emplace_back(new test_fle_hc_lr_b(wt, 100, 32, 3, 2));
+        test_cases.emplace_back(new test_fle_hc_lr_b(wt, 2048, 512, 4, 1));
+    }
+
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -14989,6 +15071,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+    }
+
+    // FLE_HC_LR: Tess hyper-connection low-rank kernels, decode and verification batches
+    for (ggml_type wt : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        for (int64_t n_tokens : {1, 2, 4, 8}) {
+            test_cases.emplace_back(new test_fle_hc_lr_a(wt, 8192, 256, 4, n_tokens));
+            test_cases.emplace_back(new test_fle_hc_lr_b(wt, 2048, 256, 4, n_tokens));
+        }
     }
     // FLE_IQ4_MMA (Nr. 1103, Mechanismus 6): Katy-Formen bei 16 und 24 Spalten (an/aus über die Umgebung)
     for (int64_t n : {16, 24}) {

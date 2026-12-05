@@ -415,6 +415,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_FLE_HC_LR_A,
+        GGML_OP_FLE_HC_LR_B,
 
         GGML_OP_UNARY,
 
@@ -2559,6 +2561,33 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // FLE: low-rank projection of the qwen4exp hyper-connection as two kernels for small batches (n_tokens <= 8).
+    // Weights are Q8_0 or BF16 (dequantized block-wise, F32 activations and accumulation), so the result is more accurate than the
+    // path via Q8_1 activations and not bit-identical to the chain of mul_mat.
+    //
+    // fle_hc_lr_a: xn [k, n_tokens] (F32), w [k, r + hc] (the merged hc_down | hc_inject weight) -> [r + hc, n_tokens]
+    //   result[i, t] = silu(scale*dot(w[i, :], xn[:, t]))   for i < r
+    //   result[r + c, t] = scale*dot(w[r + c, :], xn[:, t])  for c < hc
+    //
+    GGML_API struct ggml_tensor * ggml_fle_hc_lr_a(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * xn,
+            struct ggml_tensor  * w_down_inject,
+            int                   hc,
+            float                 scale);
+
+    // fle_hc_lr_b: xn [hc*n_embd, n_tokens] (F32), a [>= r, n_tokens] (output of fle_hc_lr_a, only the first r rows count),
+    //              w_up [r, hc*n_embd] -> [n_embd, n_tokens]
+    //   g[c, j, t] = dot(w_up[c*n_embd + j, :], a[0:r, t]);  result[j, t] = scale*sum_c xn[c*n_embd + j, t]*sigmoid(g[c, j, t])
+    //
+    GGML_API struct ggml_tensor * ggml_fle_hc_lr_b(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * xn,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * w_up,
+            int                   hc,
+            float                 scale);
 
     // custom operators
 
