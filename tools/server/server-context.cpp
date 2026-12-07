@@ -5245,6 +5245,10 @@ bool server_context::load_model(common_params & params) {
 
 void server_context::start_loop() {
     auto & params = impl->params_base;
+    // FLE v1.5.1: the defaults this server runs with (FLE_<NAME>=0 or FLE_DEFAULTS=0 turn them off, common/fle-defaults.h)
+    SRV_INF("FLE defaults: FLE_RS_VIEW=%d FLE_SAMPLE_TOPK=%d FLE_CKPT_PRAEFIX=%d (min %lld tokens) FLE_CACHE_LOAD_PIN=%d\n",
+            (int) fle_default_on("FLE_RS_VIEW"), (int) fle_default_on("FLE_SAMPLE_TOPK"), (int) fle_ckpt::praefix_an(),
+            (long long) fle_ckpt::praefix_min(), (int) fle_ckpt::laden_an());
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// FLE: pinned context checkpoint at the prefix boundary (switch FLE_CKPT_PRAEFIX=1, default OFF).
+// FLE: pinned context checkpoint at the prefix boundary (switch FLE_CKPT_PRAEFIX, default ON since v1.5.1).
 //
 // Problem: hybrid/recurrent models (Qwen3.x, Katy and Kate with Gated DeltaNet) cannot roll their state back with
 // seq_rm. If a long prompt diverges late from the slot contents, only a checkpoint BEFORE the divergence helps.
@@ -23,6 +23,7 @@
 
 #include "chat.h"
 #include "common.h"
+#include "fle-defaults.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,10 +32,7 @@
 namespace fle_ckpt {
 
 inline bool praefix_an() {
-    static const bool an = [] {
-        const char * e = getenv("FLE_CKPT_PRAEFIX");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool an = fle_default_on("FLE_CKPT_PRAEFIX");
     return an;
 }
 
@@ -42,7 +40,7 @@ inline bool praefix_an() {
 inline int64_t praefix_min() {
     static const int64_t n = [] {
         const char * e = getenv("FLE_CKPT_PRAEFIX_MIN");
-        return (int64_t) (e ? std::max(1, atoi(e)) : 256);
+        return (int64_t) (e ? std::max(1, atoi(e)) : 4096);  // v1.5.1: 4096 as in the Kate recipe (was 256)
     }();
     return n;
 }
@@ -94,7 +92,7 @@ inline typename L::iterator opfer(L & ckpts) {
     return ckpts.begin();
 }
 
-// --- FLE_CACHE_LOAD_PIN=1 (default OFF): load from the RAM prompt cache despite a small f_keep ---
+// --- FLE_CACHE_LOAD_PIN (default ON since v1.5.1): load from the RAM prompt cache despite a small f_keep ---
 //
 // server_prompt_cache::load skips stored prompts with f_keep = LCP/length < 0.25 ("don't trash large prompts").
 // A stored 112k prompt that shares only 18k tokens with the new one (f_keep ~ 0.16) therefore never came back, and
@@ -105,10 +103,7 @@ inline typename L::iterator opfer(L & ckpts) {
 // Switched off: laden_an() is a static bool check.
 
 inline bool laden_an() {
-    static const bool an = [] {
-        const char * e = getenv("FLE_CACHE_LOAD_PIN");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool an = fle_default_on("FLE_CACHE_LOAD_PIN");
     return an;
 }
 

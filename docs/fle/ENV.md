@@ -1,4 +1,9 @@
-# FLE environment variables (v1.5.0)
+# FLE environment variables (v1.5.1)
+
+v1.5.1 turns four measured switches on by default: `FLE_RS_VIEW`, `FLE_SAMPLE_TOPK`, `FLE_CKPT_PRAEFIX` (shortest prefix
+now 4096 tokens) and `FLE_CACHE_LOAD_PIN`. `FLE_<NAME>=0` turns one off, `FLE_DEFAULTS=0` turns all four off (the
+v1.5.0 behaviour without variables); `=1` still works. The server logs the active set at start (`FLE defaults: …`).
+Where the tables below say "off by default" for these four, read "on" from v1.5.1 ([release notes](RELEASE-v1.5.1.md)).
 
 v1.5.0 is v1.4.1 plus Qwen4 (architecture `qwen4exp`: Qwen4-35B-A3B and the dense Qwen4 models) from upstream (#33380,
 #33626), Qwen's reference chat encoder and the switches in [Qwen4](#qwen4-v150) below. Two of them act without a

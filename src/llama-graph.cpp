@@ -4267,8 +4267,15 @@ ggml_tensor * llm_graph_context::build_rs(
         bool fle_sicht) const {
     const auto * kv_state = inp->mctx;
 
-    // FLE_RS_VIEW=1: with a single state cell the gather only copies row 0, so read the state through a view instead
-    static const bool fle_rs_sicht = getenv("FLE_RS_VIEW") != nullptr && atoi(getenv("FLE_RS_VIEW")) != 0;
+    // FLE_RS_VIEW (on by default since v1.5.1, =0 or FLE_DEFAULTS=0 turns it off): with a single state cell the gather
+    // only copies row 0, so read the state through a view instead
+    static const bool fle_rs_sicht = [] {
+        if (const char * v = getenv("FLE_RS_VIEW")) {
+            return atoi(v) != 0;
+        }
+        const char * d = getenv("FLE_DEFAULTS");
+        return !(d != nullptr && atoi(d) == 0);
+    }();
     if (fle_sicht && fle_rs_sicht && !get_state_rows && n_seqs == 1 && kv_state->get_size() == 1 &&
         kv_state->get_n_rs() == 1 && kv_state->get_head() == 0 && kv_state->get_rs_z() < 0) {
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);

@@ -41,6 +41,9 @@ cache, computes the rest on the CPU, and drafts with the model's own multi-token
 
 ## Tess (Qwen4-35B-A3B)
 
+> **v1.5.1** needs fewer variables: `FLE_RS_VIEW`, `FLE_SAMPLE_TOPK`, `FLE_CKPT_PRAEFIX` and `FLE_CACHE_LOAD_PIN` are on by
+> default (`FLE_DEFAULTS=0` turns them off), see the [release notes](docs/fle/RELEASE-v1.5.1.md).
+
 > **v1.5.0** adds Qwen4 to the dense line: Qwen4-35B-A3B and the dense Qwen4 models, cherry-picked from upstream,
 > Qwen's reference chat encoder and the switches that run Tess ([release notes](docs/fle/RELEASE-v1.5.0.md),
 > [switches](docs/fle/ENV.md#qwen4-v150)). Kate and Katy run unchanged.

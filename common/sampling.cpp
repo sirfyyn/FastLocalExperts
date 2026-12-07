@@ -1,6 +1,7 @@
 #include "sampling.h"
 
 #include "common.h"
+#include "fle-defaults.h"
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
@@ -501,7 +502,7 @@ struct common_sampler * common_sampler_init(
 
     // FLE_SAMPLE_TOPK: Schnellweg nur, wenn vor top_k nichts den ganzen Wortschatz braucht
     {
-        static const bool fle_an = [] { const char * v = getenv("FLE_SAMPLE_TOPK"); return v != nullptr && atoi(v) != 0; }();
+        static const bool fle_an = fle_default_on("FLE_SAMPLE_TOPK");  // v1.5.1: on by default
         bool ok = fle_an && params.top_k >= 1 && params.top_k <= 128 && params.mirostat == 0 &&
                   params.logit_bias.empty();  // logit_bias_eog ist vorgerechnet und wirkt nur über ignore_eos (dann in logit_bias)
         if (ok) {
