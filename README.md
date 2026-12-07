@@ -20,7 +20,7 @@ multi-token-prediction head.
 [Quick start](#quick-start) ·
 [Releases](https://github.com/sirfyyn/FastLocalExperts/releases) ·
 [FLE Link](https://flelink.run) ·
-[YouTube](https://www.youtube.com/@sirfyyn)
+[YouTube](https://www.youtube.com/@sir_fyyn)
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23272400.svg)](https://doi.org/10.5281/zenodo.23272400)
 [![Release](https://img.shields.io/github/v/release/sirfyyn/FastLocalExperts)](https://github.com/sirfyyn/FastLocalExperts/releases)
