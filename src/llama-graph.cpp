@@ -529,7 +529,8 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
+    // FLE_RS_VIEW: if every layer reads its state through a view, s_copy is unused and the scheduler gives it no buffer
+    if (s_copy && s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -1278,7 +1279,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // FLE_RS_VIEW: unused and unallocated when every layer reads its state through a view
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1326,7 +1328,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // FLE_RS_VIEW: unused and unallocated when every layer reads its state through a view
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1385,7 +1388,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // FLE_RS_VIEW: unused and unallocated when every layer reads its state through a view
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1466,7 +1470,8 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    // FLE_RS_VIEW: unused and unallocated when every layer reads its state through a view
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -4278,6 +4283,11 @@ ggml_tensor * llm_graph_context::build_rs(
     }();
     if (fle_sicht && fle_rs_sicht && !get_state_rows && n_seqs == 1 && kv_state->get_size() == 1 &&
         kv_state->get_n_rs() == 1 && kv_state->get_head() == 0 && kv_state->get_rs_z() < 0) {
+        static bool fle_sicht_gemeldet = false;
+        if (!fle_sicht_gemeldet) {
+            fle_sicht_gemeldet = true;
+            LLAMA_LOG_INFO("%s: FLE_RS_VIEW: recurrent state read through a view (single cell)\n", __func__);
+        }
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         return ggml_view_2d(ctx0, states, state_size, 1, states->nb[1], 0);
     }
