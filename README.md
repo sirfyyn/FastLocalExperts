@@ -4,37 +4,42 @@
 
 # FLE · Fast Local Experts
 
-**DeepSeek V4.1 Flash (763B) at about 50 tokens/s and an 89 GB Qwen model at ~90 tokens/s, each on one 32 GB GPU.**
+**The engine behind [FLE Link](https://flelink.run).** Qwen 4 35B-A3B ([Tess](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF)) at 239.5 tokens/s and DeepSeek V4.1 Flash (763B) at about 50 tokens/s, each on one 32 GB GPU.
 
 *Best performance measured on Linux.*
 
-**Run it in one command with [FLE Link](https://flelink.run):** `curl -fsSL https://flelink.run/install.sh | sh`, then `flelink run rin-deepseek-v41-dspark`. FLE Link installs this engine, fetches the model and serves an OpenAI- and Anthropic-compatible API.
+**Run it in one command with [FLE Link](https://flelink.run):** `curl -fsSL https://flelink.run/install.sh | sh`, then `flelink run tess-35b-a3b`. FLE Link installs this engine, fetches the model and serves an OpenAI- and Anthropic-compatible API.
 
-A [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for running large MoE GGUF models locally (local LLM
-inference) that keeps the hot experts of a large MoE model in a GPU
-cache, computes the rest on the CPU, and drafts with the model's own multi-token-prediction head.
+A [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for running large models locally on one GPU: it keeps the hot
+experts of a large MoE model in a GPU cache, computes the rest on the CPU, and drafts with the model's own
+multi-token-prediction head.
 
+[Open Weights](https://flelink.run/models/) ·
 [Technical report](https://sirfyyn.github.io/FastLocalExperts/) ·
 [PDF](https://sirfyyn.github.io/FastLocalExperts/fle-paper.pdf) ·
-[Model files](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF) ·
-[Rin (DeepSeek V4.1 Flash)](https://huggingface.co/sirfyyn/Rin-Deepseek-V4.1-Flash-1017-FLE-GGUF) ·
 [Quick start](#quick-start) ·
-[Films](#making-rhea-fast-eight-short-films) ·
-[Website](https://sirfyyn.de/en/fle/) ·
+[Releases](https://github.com/sirfyyn/FastLocalExperts/releases) ·
 [FLE Link](https://flelink.run) ·
-[FLE Durable](https://github.com/sirfyyn/fle-durable) ·
-[YouTube](https://www.youtube.com/@sirfyyn)
+[YouTube](https://www.youtube.com/@sir_fyyn)
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23272400.svg)](https://doi.org/10.5281/zenodo.23272400)
 [![Release](https://img.shields.io/github/v/release/sirfyyn/FastLocalExperts)](https://github.com/sirfyyn/FastLocalExperts/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Model files on Hugging Face](https://img.shields.io/badge/model%20files-Hugging%20Face-yellow)](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF)
-
-<a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-1.mp4"><img src="media/fle/the-race.jpg" width="860" alt="Film 1, The race: the same model file on the same GPU for twelve seconds. Upstream llama.cpp decodes at 40.1 tokens/s, the previous production setup at 55.9 and FLE at 99.8 tokens/s, 2.49 times as fast as upstream."></a>
-
-<sub>Film 1 of 8, <i>The race</i>: upstream llama.cpp, our previous setup and FLE decode side by side (click to play, 0:33).</sub>
+[![Open Weights](https://img.shields.io/badge/open%20weights-flelink.run-yellow)](https://flelink.run/models/)
 
 </div>
+
+## Two lines, one engine
+
+FLE has two lines without shared code, each on its own llama.cpp base. FLE Link picks the right one for each model.
+
+| Line | Releases | For | Example |
+|---|---|---|---|
+| **dense** | v1.3.0 and newer ([v1.5.0](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v1.5.0): Qwen 4) | dense and hybrid models | Tess (Qwen 4 35B-A3B): 239.5 tokens/s on 32 GB, 244.0 on 24 GB, 76.1 on 16 GB, +15 to +26 % over Qwen's own MTP head |
+| **moe** | v1.2.x | very large MoE models with experts in RAM | DeepSeek V4.1 Flash (763B) at about 50 tokens/s, Qwen3.8-Flash-Next at ~90 |
+
+This page describes the moe line and the technical report behind it; the dense line's changes are in its
+[release notes](https://github.com/sirfyyn/FastLocalExperts/releases).
 
 ## What FLE is
 
@@ -112,7 +117,7 @@ flag is listed in [docs/fle/ENV.md](docs/fle/ENV.md); how each part works and wh
 
 ### Nine steps, each measured on its own
 
-<p align="center"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-3.mp4"><img src="media/fle/the-staircase.jpg" width="860" alt="Film 3, The staircase: nine engine steps from about 56 to about 100 tokens/s, each measured against its own reference with a 95 % interval, among them the expert cache with policies (+12.2 %) and the GPU/CPU overlap with fused kernels plus the MTP head in IQ4_NL (+19.5 %)."></a></p>
+<p align="center"><img src="media/fle/the-staircase.jpg" width="860" alt="Nine engine steps from about 56 to about 100 tokens/s, each measured against its own reference with a 95 % interval, among them the expert cache with policies (+12.2 %) and the GPU/CPU overlap with fused kernels plus the MTP head in IQ4_NL (+19.5 %)."></p>
 
 Each step was measured against the engine state before it, so the percentages do not add up. What did not work is in
 the report as well: expert prefetching by pre-gating, n-gram drafting, low-rank kernels, fully self-made quantizations,
@@ -125,6 +130,7 @@ copying cache misses over PCIe and a rebase onto current upstream all lost
 
 ```bash
 curl -fsSL https://flelink.run/install.sh | sh
+flelink run tess-35b-a3b                 # Tess (Qwen 4 35B-A3B) on a 32 GB card; tess-35b-a3b-24gb for 24 or 16 GB
 flelink run rin-deepseek-v41-dspark     # DeepSeek V4.1 Flash, needs about 120 GB RAM and 260 GB of fast disk
 flelink run fle-iq3-m                    # Qwen3.8-Flash-Next
 ```
@@ -202,13 +208,10 @@ times as fast as upstream in bracket B1e.
 
 ### FLE Link: run it without a command line
 
-[FLE Link](https://github.com/sirfyyn/flelink) is the layer between an inference engine and the tools that use it. It is one
-file (`flelink`) for macOS, Linux and Windows that looks at the machine, installs the engine that fits (FLE or plain
-llama.cpp), downloads a model that fits and checks it against its SHA-256, chooses the start settings, and serves an
-OpenAI-compatible API with a browser interface beside it: a chat with the live numbers (decode and prefill speed, MTP drafts
-accepted, expert-cache hits, GPU use), launch profiles that show the full command before it runs, and a short repeatable
-speed test. It can also attach to a llama-server that already runs, also as a systemd service. This repository is the
-engine only; FLE Link and the engine can be replaced independently.
+[FLE Link](https://flelink.run) ([source](https://github.com/sirfyyn/flelink)) is one file (`flelink`) and a desktop app
+for macOS, Linux and Windows. It looks at the machine, installs the engine that fits (FLE or plain llama.cpp), checks that
+a model fits before it downloads it, verifies its SHA-256, chooses the start settings from a measured recipe, and serves an
+OpenAI- and Anthropic-compatible API with a chat beside it. This repository is the engine only.
 
 <a href="https://flelink.run"><img alt="FLE Link running Rin (DeepSeek V4.1 Flash, 763B) on FLE: a pagoda answer, the finished scene in the preview, and the live numbers beside it." src="media/flelink-chat.png" width="860"></a>
 
@@ -217,17 +220,14 @@ engine only; FLE Link and the engine can be replaced independently.
 Recorded on the reference machine. The speeds in the screenshots are single answers right
 after a restart, not measurements; the measured numbers are in [Results](#results).
 
-### FLE Durable: an agent on top
-
-[FLE Durable](https://github.com/sirfyyn/fle-durable) is a local agent that runs all the time next to the model and works
-from events: items on its agenda (planned by you or by the agent itself), webhooks from your tools, your messages. Every
-event lands in one durable queue in a SQLite file before the agent sees it, so a restart neither loses nor repeats one;
-only destructive steps wait for your approval. FLE Link starts it with the running model on its Agent page. Engine, FLE Link
-and FLE Durable are separate projects and can each be replaced.
-
 ## Model files
 
-All on Hugging Face in [sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF);
+**Open Weights:** our quants, each measured against the original, are listed on
+[flelink.run/models](https://flelink.run/models/), first
+[Tess](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF) (Qwen 4 35B-A3B for 32, 24 and 16 GB cards, needs FLE
+v1.5.0) and [Kate](https://huggingface.co/sirfyyn/Kate-Qwen-27B-GGUF-SpedUp-Abliterated) (27B, dense line).
+
+The moe-line files for Qwen3.8-Flash-Next are on Hugging Face in [sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF);
 the pruned file has its own repo,
 [sirfyyn/Qwen3.8-Flash-Next-FLE-REAP448-GGUF](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-REAP448-GGUF). The
 hybrids are splices of public quantizations by [Unsloth](https://unsloth.ai) and
@@ -257,32 +257,6 @@ measurements behind this table are on the [model card](https://huggingface.co/si
 - [`tools/fle-kernel-bench/`](tools/fle-kernel-bench/), [`tools/fle-step-bench/`](tools/fle-step-bench/): kernel and decode-step measurement tools (with `llama-bench`, `llama-perplexity`, `llama-batched-bench`).
 - [`docs/fle/ENV.md`](docs/fle/ENV.md): every `FLE_*` variable and every flag the fork adds.
 - [`docs/fle/fle-paper-v1.0.1.pdf`](docs/fle/fle-paper-v1.0.1.pdf): the technical report as archived with `v1.0.1`.
-
-## Making Rhea fast: eight short films
-
-Eight short films (English, subtitles burned in, 33 to 63 s each, 7 min in total) show how FLE was measured on one
-machine and what did and did not work. Rhea is the name of the model on that machine. Every number in the films comes
-from the measurement database behind the report (6,130 measurements, state of 2026-10-08); where a film and the report
-differ, the report is the reference. GitHub does not play videos from repository files, so the posters link to the
-films on Hugging Face. All eight are also on YouTube as one playlist:
-<https://www.youtube.com/playlist?list=PLMYhpsBSEhIQ>.
-
-<table>
-<tr>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-1.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-1.png" alt="Film 1: The race"></a><br><b>1 · The race</b> (0:33)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-2.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-2.png" alt="Film 2: The bracket"></a><br><b>2 · The bracket</b> (0:34)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-3.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-3.png" alt="Film 3: The staircase"></a><br><b>3 · The staircase</b> (1:03)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-4.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-4.png" alt="Film 4: The expert cache"></a><br><b>4 · The expert cache</b> (0:59)</td>
-</tr>
-<tr>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-5.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-5.png" alt="Film 5: Draft and verify"></a><br><b>5 · Draft and verify</b> (1:00)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-6.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-6.png" alt="Film 6: What did not work"></a><br><b>6 · What did not work</b> (0:56)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-7.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-7.png" alt="Film 7: The rebench"></a><br><b>7 · The rebench</b> (0:58)</td>
-<td width="25%"><a href="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-8.mp4"><img src="https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-8.png" alt="Film 8: Why we do this"></a><br><b>8 · Why we do this</b> (0:58)</td>
-</tr>
-</table>
-
-All eight in one file: [making-rhea-fast-complete.mp4](https://huggingface.co/sirfyyn/Qwen3.8-Flash-Next-FLE-GGUF/resolve/main/media/making-rhea-fast-complete.mp4) (6:59).
 
 ## Project status
 
