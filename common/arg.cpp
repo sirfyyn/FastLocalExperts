@@ -3653,6 +3653,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--status-every"}, "N",
+        string_format("log a one-line status (slots, speed, draft acceptance, MoE cache, KV, VRAM) every N seconds, 0 = off (default: %d)", params.status_every),
+        [](common_params & params, int value) {
+            params.status_every = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_STATUS_EVERY"));
+    add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),
         [](common_params & params) {

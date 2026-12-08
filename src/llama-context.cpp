@@ -4768,6 +4768,16 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+bool llama_moe_cache_get_stats(const struct llama_context * ctx, struct llama_moe_cache_stats * out) {
+    *out = {};
+    const llama_moe_cache * mc = ctx ? ctx->get_moe_cache() : nullptr;
+    if (!mc) {
+        return false;
+    }
+    *out = mc->get_stats();
+    return true;
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;

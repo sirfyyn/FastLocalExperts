@@ -970,6 +970,18 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
+llama_moe_cache_stats llama_moe_cache::get_stats() const {
+    // the counters are written by the thread that decodes, read them from that thread (between two decodes)
+    llama_moe_cache_stats res;
+    res.hits           = pimpl->stats_small.hits   + pimpl->stats_large.hits;
+    res.misses         = pimpl->stats_small.misses + pimpl->stats_large.misses;
+    res.misses_cpu     = pimpl->stats_small.cpu    + pimpl->stats_large.cpu;
+    res.uploaded_bytes = pimpl->stats_small.bytes  + pimpl->stats_large.bytes;
+    res.copied_experts = pimpl->stats_copy.hits;
+    res.copied_bytes   = pimpl->stats_copy.bytes;
+    return res;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {

@@ -2,7 +2,10 @@
 #include "log.h"
 #include "json.h"
 
+#include <atomic>
 #include <chrono>
+#include <ctime>
+#include <deque>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -22,6 +25,39 @@ int common_log_get_verbosity_thold(void) {
 
 void common_log_set_verbosity_thold(int verbosity) {
     common_log_verbosity_thold = verbosity;
+}
+
+// counters and ring buffer of the warnings and errors, see common_log_recent()
+static std::atomic<uint64_t> common_log_cnt_warn{0};
+static std::atomic<uint64_t> common_log_cnt_error{0};
+static std::mutex            common_log_recent_mtx;
+static std::deque<common_log_event> common_log_recent_buf;
+static constexpr size_t      common_log_recent_max = 64;
+
+static void common_log_note(enum ggml_log_level level, const char * msg) {
+    (level == GGML_LOG_LEVEL_ERROR ? common_log_cnt_error : common_log_cnt_warn).fetch_add(1, std::memory_order_relaxed);
+
+    std::string text = msg;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+    }
+    if (text.size() > 400) {
+        text.resize(400);
+    }
+    std::lock_guard<std::mutex> lock(common_log_recent_mtx);
+    if (common_log_recent_buf.size() >= common_log_recent_max) {
+        common_log_recent_buf.pop_front();
+    }
+    common_log_recent_buf.push_back({ (int64_t) time(nullptr), (int) level, std::move(text) });
+}
+
+uint64_t common_log_n_warn(void)  { return common_log_cnt_warn.load(std::memory_order_relaxed); }
+uint64_t common_log_n_error(void) { return common_log_cnt_error.load(std::memory_order_relaxed); }
+
+std::vector<common_log_event> common_log_recent(size_t max) {
+    std::lock_guard<std::mutex> lock(common_log_recent_mtx);
+    const size_t n = std::min(max, common_log_recent_buf.size());
+    return std::vector<common_log_event>(common_log_recent_buf.end() - n, common_log_recent_buf.end());
 }
 
 static bool common_log_jsonl = false;
@@ -280,6 +316,10 @@ public:
             }
 #endif
             va_end(args_copy);
+        }
+
+        if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR) {
+            common_log_note(level, entry.msg.data());
         }
 
         entry.is_end    = false;

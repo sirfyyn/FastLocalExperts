@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <clocale>
+#include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <signal.h>
@@ -175,6 +177,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+    ctx_http.get ("/fle/log",                  ex_wrapper(routes.get_fle_log));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -518,6 +521,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     // proxy handlers
     // note: routes.get_health stays the same
     routes.get_metrics                 = models_routes->proxy_get;
+    routes.get_fle_log                 = models_routes->proxy_get;
     routes.post_props                  = models_routes->proxy_post;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;
@@ -631,6 +635,49 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 //
 // instance
 //
+
+// --status-every: log one status line every every_s seconds (see docs/fle/STATUS.md)
+// the thread asks the main loop for the metrics like a /metrics scrape does (without resetting the throughput buckets)
+// and only formats and logs the difference to the last sample; it is not started when the option is off
+static void server_status_loop(server_context & ctx_server, int every_s, std::atomic<bool> & stop, std::mutex & mtx, std::condition_variable & cv) {
+    server_fle_sample prev; // zero: the first line covers the time since start
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            if (cv.wait_for(lock, std::chrono::seconds(every_s), [&] { return stop.load(); })) {
+                return;
+            }
+        }
+
+        auto rd = ctx_server.get_response_reader();
+        if (rd.queue_tasks.is_sleeping()) {
+            LOG_INF("%s\n", "status: sleeping");
+            continue;
+        }
+
+        server_task task(SERVER_TASK_TYPE_METRICS);
+        task.id = rd.get_new_id();
+        task.metrics_reset_bucket = false;
+        rd.post_task(std::move(task), true); // high-priority task
+
+        auto result = rd.next([&] { return stop.load() || rd.queue_tasks.is_sleeping(); });
+        if (!result) {
+            continue;
+        }
+        auto * res = dynamic_cast<server_task_result_metrics *>(result.get());
+        if (res == nullptr || result->is_error()) {
+            continue;
+        }
+
+        server_fle_sample cur;
+        cur.t_us   = ggml_time_us();
+        cur.m      = res->metrics;
+        cur.f      = res->fle;
+        cur.n_busy = res->n_processing_slots;
+        LOG_INF("%s\n", server_fle_status_line(prev, cur).c_str());
+        prev = std::move(cur);
+    }
+}
 
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
@@ -799,8 +846,27 @@ static int server_run_instance(common_params & params, server_role & role, commo
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
     }
 
+    // --status-every: the status line thread, joined when the main loop ends
+    std::atomic<bool>       status_stop = false;
+    std::mutex              status_mtx;
+    std::condition_variable status_cv;
+    std::thread             status_thread;
+    if (params.status_every > 0) {
+        status_thread = std::thread(server_status_loop, std::ref(ctx_server), params.status_every,
+                                    std::ref(status_stop), std::ref(status_mtx), std::ref(status_cv));
+    }
+
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
+
+    if (status_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(status_mtx);
+            status_stop.store(true);
+        }
+        status_cv.notify_all();
+        status_thread.join();
+    }
 
     clean_up();
     ctx_http.join();

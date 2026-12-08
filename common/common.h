@@ -710,6 +710,7 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+    int  status_every     = 0;     // FLE: log a status line every N seconds, 0 = off (--status-every)
 
     // enable built-in tools
     std::vector<std::string> server_tools;

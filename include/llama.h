@@ -593,6 +593,20 @@ extern "C" {
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
+    // counters of the MoE cache since the context was created (the ones that are logged on exit)
+    // not thread-safe: call it from the thread that decodes, between two decodes
+    struct llama_moe_cache_stats {
+        uint64_t hits;           // expert lookups served from the device cache
+        uint64_t misses;         // expert lookups not in the cache (uploaded or computed on the CPU)
+        uint64_t misses_cpu;     // of the misses, computed on the CPU
+        uint64_t uploaded_bytes; // host to device bytes uploaded for misses
+        uint64_t copied_experts; // experts copied from the cache for large batches
+        uint64_t copied_bytes;
+    };
+
+    // returns false (and zeroes out) if the context has no MoE cache
+    LLAMA_API bool llama_moe_cache_get_stats(const struct llama_context * ctx, struct llama_moe_cache_stats * out);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 

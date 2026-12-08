@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-fle-status.h"
 #include "mtmd-helper.h"
 
 
@@ -622,6 +623,9 @@ struct server_task_result_metrics : server_task_result {
     int n_tasks_deferred = 0;
 
     server_metrics metrics;
+
+    // FLE: the state of the MoE cache, KV cache and devices, see server-fle-status.h
+    server_fle_status fle;
 
     virtual json to_json() override;
 

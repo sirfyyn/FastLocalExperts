@@ -25,6 +25,10 @@
 #include "mtmd-helper.h"
 #include "base64.hpp"
 
+#ifdef __linux__
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
@@ -1100,6 +1104,62 @@ public:
 
     server_metrics get_metrics() const {
         return metrics;
+    }
+
+    // FLE status: MoE cache, KV cache and device memory, for /metrics and --status-every
+    // runs in the task of the main loop, when a scrape asks for it, so it costs nothing otherwise
+    server_fle_status collect_fle_status() const {
+        server_fle_status f;
+        if (ctx_tgt == nullptr) {
+            return f; // sleeping
+        }
+        f.valid   = true;
+        f.n_slots = (int) slots.size();
+
+        f.has_moe_tgt = llama_moe_cache_get_stats(ctx_tgt, &f.moe_tgt);
+        f.has_moe_dft = ctx_dft != nullptr && llama_moe_cache_get_stats(ctx_dft, &f.moe_dft);
+
+        f.kv_total = llama_n_ctx(ctx_tgt);
+        for (const auto & slot : slots) {
+            const int n = slot.prompt.n_tokens();
+            f.kv_used += n > 0 ? (uint64_t) n : 0;
+        }
+        f.kv_used = std::min(f.kv_used, f.kv_total);
+
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(dev);
+            server_fle_device d;
+            switch (type) {
+                case GGML_BACKEND_DEVICE_TYPE_GPU:
+                case GGML_BACKEND_DEVICE_TYPE_IGPU: d.type = "gpu"; break;
+                case GGML_BACKEND_DEVICE_TYPE_CPU:  d.type = "cpu"; break;
+                default: continue;
+            }
+            d.name = ggml_backend_dev_name(dev);
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            if (total == 0) {
+                continue;
+            }
+            d.free  = free;
+            d.total = total;
+            f.devices.push_back(std::move(d));
+        }
+
+#ifdef __linux__
+        if (FILE * fp = fopen("/proc/self/statm", "r")) {
+            unsigned long long pages = 0, rss = 0;
+            if (fscanf(fp, "%llu %llu", &pages, &rss) == 2) {
+                f.rss_bytes = rss * (unsigned long long) sysconf(_SC_PAGESIZE);
+            }
+            fclose(fp);
+        }
+#endif
+
+        f.n_warn  = common_log_n_warn();
+        f.n_error = common_log_n_error();
+        return f;
     }
 
     void reset_metrics_bucket() {
@@ -2798,6 +2858,7 @@ private:
         }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
+        metrics.n_ckpt_created++;
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3201,6 +3262,7 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    res->fle                 = collect_fle_status();
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -4291,6 +4353,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        metrics.n_ckpt_restored++;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -5824,6 +5887,9 @@ void server_routes::init_routes() {
             return res;
         }
 
+        // FLE: ?keep_buckets=1 (fle-status) reads the metrics without resetting the throughput buckets of the other scrapers
+        const bool keep_buckets = req.get_param("keep_buckets") == "1";
+
         // render response using cached_metrics
         auto use_cached_metrics = [&]() {
             std::unique_lock<std::mutex> lock(mutex_cache);
@@ -5834,8 +5900,10 @@ void server_routes::init_routes() {
             res->status = 200;
             res->data = tmp.to_metrics();
             // the gauges are averaged over the window between two scrapes
-            cached_metrics.reset_bucket();
-            should_reset_buckets = true;
+            if (!keep_buckets) {
+                cached_metrics.reset_bucket();
+                should_reset_buckets = true;
+            }
         };
 
         if (queue_tasks.is_sleeping()) {
@@ -5847,7 +5915,7 @@ void server_routes::init_routes() {
                 server_task task(SERVER_TASK_TYPE_METRICS);
                 task.id = res->rd.get_new_id();
                 // the gauges are averaged over the window between two scrapes
-                task.metrics_reset_bucket = true;
+                task.metrics_reset_bucket = !keep_buckets;
                 res->rd.post_task(std::move(task), true); // high-priority task
             }
 
@@ -5876,6 +5944,29 @@ void server_routes::init_routes() {
             res->data = res_task->to_metrics();
         }
 
+        return res;
+    };
+
+    // FLE: the last warnings and errors of the log, read by fle-status (served with --metrics, like /metrics)
+    this->get_fle_log = [this](const server_http_req &) {
+        auto res = create_response(true);
+        if (!params.endpoint_metrics) {
+            res->error(format_error_response("This server does not support the log endpoint. Start it with `--metrics`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        json lines = json::array();
+        for (const auto & ev : common_log_recent(64)) {
+            lines.push_back({
+                { "t",     ev.t_unix },
+                { "level", ev.level == GGML_LOG_LEVEL_ERROR ? "error" : "warn" },
+                { "msg",   ev.msg },
+            });
+        }
+        res->ok({
+            { "warnings", common_log_n_warn() },
+            { "errors",   common_log_n_error() },
+            { "lines",    lines },
+        });
         return res;
     };
 
