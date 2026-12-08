@@ -4281,12 +4281,18 @@ ggml_tensor * llm_graph_context::build_rs(
         const char * d = getenv("FLE_DEFAULTS");
         return !(d != nullptr && atoi(d) == 0);
     }();
-    if (fle_sicht && fle_rs_sicht && !get_state_rows && n_seqs == 1 && kv_state->get_size() == 1 &&
+    // v1.5.2: only for small batches (decode, draft verification); in prefill the view cost 1.9 % (A-B-B-A 08.12.2026)
+    static const uint32_t fle_rs_sicht_max = [] {
+        const char * v = getenv("FLE_RS_VIEW_MAX_TOKENS");
+        return v ? (uint32_t) atoi(v) : 16u;
+    }();
+    if (fle_sicht && fle_rs_sicht && ubatch.n_tokens <= fle_rs_sicht_max && !get_state_rows && n_seqs == 1 &&
+        kv_state->get_size() == 1 &&
         kv_state->get_n_rs() == 1 && kv_state->get_head() == 0 && kv_state->get_rs_z() < 0) {
         static bool fle_sicht_gemeldet = false;
         if (!fle_sicht_gemeldet) {
             fle_sicht_gemeldet = true;
-            LLAMA_LOG_INFO("%s: FLE_RS_VIEW: recurrent state read through a view (single cell)\n", __func__);
+            LLAMA_LOG_INFO("%s: FLE_RS_VIEW: recurrent state read through a view (single cell, batches up to %u tokens)\n", __func__, fle_rs_sicht_max);
         }
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         return ggml_view_2d(ctx0, states, state_size, 1, states->nb[1], 0);
