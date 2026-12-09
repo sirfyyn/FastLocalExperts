@@ -3433,6 +3433,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
+        // [TAG_NORM_Q8_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
+        if (const ggml_tensor * scratch = ggml_cuda_norm_q8_scratch(cgraph->nodes[i])) {
+            prop.extra_data = scratch->data;
+        }
+
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
@@ -5567,6 +5572,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
+                // [TAG_NORM_Q8_SCRATCH]
+                ggml_cuda_norm_q8_reset(node);
+
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
                 }
@@ -5755,8 +5763,110 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// [TAG_NORM_Q8_SCRATCH] port of llama.cpp PR 34122 (MIT). FLE_NORM_Q8=1 switches it on (default off).
+// same resolution as ggml_cuda_norm_q8_lookup
+static const ggml_tensor * ggml_cuda_norm_q8_producer(const ggml_tensor * src1) {
+    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
+        return src1->view_src;
+    }
+    return src1;
+}
+
+// A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
+// Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
+static int ggml_cuda_norm_q8_chain_end(const ggml_cgraph * cgraph, int j) {
+    constexpr int horizon = 8;
+
+    const ggml_tensor * chain[horizon + 1] = { cgraph->nodes[j] };
+    int n_chain = 1;
+    int end     = j;
+
+    for (int k = j + 1; k < cgraph->n_nodes && k <= j + horizon; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        bool depends = false;
+        for (int s = 0; s < GGML_MAX_SRC && !depends; ++s) {
+            for (int c = 0; c < n_chain && !depends; ++c) {
+                depends = node->src[s] != nullptr && (node->src[s] == chain[c] || node->src[s]->view_src == chain[c]);
+            }
+        }
+        if (depends) {
+            chain[n_chain++] = node;
+            end = k;
+        }
+    }
+
+    return end;
+}
+
+static void ggml_cuda_norm_q8_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] {
+        const char * env = getenv("FLE_NORM_Q8");
+        return env != nullptr && atoi(env) != 0;
+    }();
+
+    struct producer_info {
+        int norm; // the RMS_NORM of the fused RMS_NORM -> MUL pair, the MUL is norm + 1
+        int last; // the last node that may read the q8_1 rows, -1 if none
+    };
+    std::unordered_map<const ggml_tensor *, producer_info> producers;
+
+    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        ggml_tensor * mul  = cgraph->nodes[i + 1];
+        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+            continue;
+        }
+        // a link left from an earlier split of the same graph
+        mul->extra = nullptr;
+
+        // only checks that do not depend on the batch size, the norm kernel checks the rest
+        const int64_t ne0 = mul->ne[0];
+        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+            continue;
+        }
+        producers[mul] = { i, -1 };
+    }
+
+    if (producers.empty()) {
+        return;
+    }
+
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+            continue;
+        }
+        auto it = producers.find(ggml_cuda_norm_q8_producer(src1));
+        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+            it->second.last = std::max(it->second.last, ggml_cuda_norm_q8_chain_end(cgraph, j));
+        }
+    }
+
+    for (auto & [producer, info] : producers) {
+        if (info.last < 0) {
+            continue;
+        }
+        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        const_cast<ggml_tensor *>(producer)->extra = scratch;
+        scratch->extra = const_cast<ggml_tensor *>(producer);
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    static bool enable_graph_optimization = [] {
+        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr && atoi(env) == 1;
+    }();
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
@@ -5906,6 +6016,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
         }
+
+        // [TAG_NORM_Q8_SCRATCH] the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
+        if (!enable_graph_optimization) {
+            ggml_cuda_norm_q8_add_scratch(cgraph, params);
+        }
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -5916,11 +6031,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
-
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
 
     if (!enable_graph_optimization) {
         return;
