@@ -1183,7 +1183,11 @@ static __global__ void mul_mat_vec_q_short_rows(
 static bool fle_mmvq_short_enabled() {
     static const bool on = [] {
         const char * e = getenv("FLE_MMVQ_SHORT");
-        return e != nullptr && atoi(e) != 0;
+        const bool a = e != nullptr && atoi(e) != 0;
+        if (a) {
+            GGML_LOG_INFO("[fle-mmvq-short] enabled (FLE_MMVQ_SHORT=%s)\n", e);
+        }
+        return a;
     }();
     return on;
 }
