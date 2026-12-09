@@ -1377,6 +1377,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
             fusion.x_scale == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr &&
             warp_size == 32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ncols_dst >= 1 && ncols_dst <= 8 &&
             ncols_x <= mmvq_short_blocks_per_warp<type>()*qk) {
+        {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("[fle-mmvq-short] one warp per short row in use (type %s, ncols_x %d, nrows_x %d, ncols_dst %d)\n",
+                              ggml_type_name(type), (int) ncols_x, (int) nrows_x, (int) ncols_dst);
+            }
+        }
 #define FLE_MMVQ_SHORT_CASE(N) \
         case N: \
             mul_mat_vec_q_short_launch<type, N>(vx, vy, dst, ncols_x, nrows_x, channel_ratio_fd, stride_row_x, stride_col_y, stride_col_dst, \

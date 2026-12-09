@@ -4694,6 +4694,13 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     args.store_ss = store->nb[2]/sizeof(float);
     args.n_dst    = n_dst;
 
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("[fle-gdn-prologue] conv-hist fusion in use (n_tokens %d)\n", (int) silu->ne[1]);
+        }
+    }
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
 }
@@ -4792,6 +4799,13 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.store_ss = store->nb[1]/sizeof(float);
     args.n_dst    = n_conv;
 
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("[fle-gdn-prologue] conv-state fusion in use (n_tokens %d)\n", (int) silu->ne[1]);
+        }
+    }
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
 }
@@ -5059,6 +5073,13 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     pro.dt       = (const float *) dt->data;
     pro.a        = (const float *) a->data;
 
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("[fle-gdn-prologue] prologue fusion in use (n_tokens %d)\n", (int) v->ne[2]);
+        }
+    }
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
     return n - 1 + skip;
 }
@@ -6397,6 +6418,13 @@ static void ggml_cuda_norm_q8_add_scratch(ggml_cgraph * cgraph, ggml_backend_gra
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("[fle-norm-q8] q8_1 scratch added after RMS_NORM*w (ne0 %d, %zu bytes)\n", (int) producer->ne[0], nbytes);
+            }
+        }
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
