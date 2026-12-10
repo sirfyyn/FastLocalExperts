@@ -602,16 +602,62 @@ void ffn_part(Shadow& c, const Layer& L, bool combine) {
     if (combine) K::native_moe_combine_multi(c.parts, c.wts, c.shared, c.moe_out, N, KT, T, cs);
 }
 
+// FLE (Basalt-Port S4b, 10.12.2026): Diagnose FLE_BASALT_DIAG_TAP=PFAD (Standard aus; nur mit FLE_BASALT_GRAPH=0, sonst ausgeschaltet).  Schreibt fuer die ersten
+// FLE_BASALT_DIAG_CALLS (Standard 3) Aufrufe von run_step je Schicht Zwischenwerte der ZEILE 0 (rohe Bytes) nach PFAD: Satz = int32 call, T, il, nbytes, namelen; name; Daten.
+// Zweck: den Rechenweg T = 1 und das Fenster T >= 2 mit gleichem Zustand (erster Aufruf nach der Uebergabe) Bit fuer Bit vergleichen und die erste abweichende Stelle finden.
+struct DiagTap {
+    bool init = false, on = false;
+    FILE* f = nullptr;
+    int n_call = -1, max_calls = 3;
+};
+DiagTap g_tap;
+
+void tap_begin(const Shadow& c) {
+    if (!g_tap.init) {
+        g_tap.init = true;
+        const char* p = std::getenv("FLE_BASALT_DIAG_TAP");
+        if (p != nullptr && *p != 0) {
+            if (c.use_graph) {
+                std::fprintf(stderr, "fle-basalt: FLE_BASALT_DIAG_TAP needs FLE_BASALT_GRAPH=0; tap off\n");
+            } else {
+                g_tap.f = std::fopen(p, "wb");
+                g_tap.on = g_tap.f != nullptr;
+                if (std::getenv("FLE_BASALT_DIAG_CALLS") != nullptr) g_tap.max_calls = std::atoi(std::getenv("FLE_BASALT_DIAG_CALLS"));
+            }
+        }
+    }
+    ++g_tap.n_call;
+}
+
+void tap(const Shadow& c, int il, const char* name, const void* p, size_t bytes) {
+    if (!g_tap.on || g_tap.n_call >= g_tap.max_calls) return;
+    CK(cudaStreamSynchronize(c.cs));
+    CK(cudaStreamSynchronize(c.side));
+    for (cudaStream_t q : c.qs) CK(cudaStreamSynchronize(q));
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+    const int32_t head[5] = {g_tap.n_call, c.T, il, (int32_t) bytes, (int32_t) std::strlen(name)};
+    std::fwrite(head, 4, 5, g_tap.f);
+    std::fwrite(name, 1, head[4], g_tap.f);
+    std::fwrite(h.data(), 1, bytes, g_tap.f);
+    std::fflush(g_tap.f);
+}
+
 void run_step(Shadow& c) {
     const Weights& W = *c.W;
     cudaStream_t cs = c.cs;
     const int T = c.T;
+    tap_begin(c);
+    // FLE (Basalt-Port S4b, 10.12.2026): Diagnose FLE_BASALT_DIAG_T1WIN=MASKE (Standard 0 = aus): T = 1 rechnet Teile des Fensterwegs.  Bit 1: PLE ueber die Fensterkerne (native_ple_window mit einer Zeile)
+    // statt apply_pending + ple_block; Bit 2: der Combine der Experten getrennt (native_moe_combine_multi) statt im naechsten hc_fused_read.
+    static const int dg = std::getenv("FLE_BASALT_DIAG_T1WIN") != nullptr ? std::atoi(std::getenv("FLE_BASALT_DIAG_T1WIN")) : 0;
     const bool expl = c.explicit_apply && T == 1;   // the explicit apply is a T = 1 check form; windows always use the fused form
     K::broadcast_streams(c.emb, c.R, N, HC, T, cs);
+    tap(c, -1, "R0", c.R, (size_t) D * 4);
     bool pending = false;
     for (int il = 0; il < NL; ++il) {
         const Layer& L = W.layers[il];
-        if (il == 1 && T == 1) {   // PLE on R after layer 0 (explicit apply), the result replaces R
+        if (il == 1 && T == 1 && !(dg & 1)) {   // PLE on R after layer 0 (explicit apply), the result replaces R
             if (pending) { apply_pending(c, W.layers[0].attn); pending = false; }
             K::PleOut po;
             po.gate = c.ple_gate; po.gated = c.ple_gated; po.normalized = c.ple_norm; po.conv = c.ple_conv; po.result = c.R;
@@ -621,17 +667,33 @@ void run_step(Shadow& c) {
         } else if (il == 1) {   // PLE window (T rows): layer 0's pending write is applied inside native_ple_window; the history advances over all rows, hist_snap keeps the state after each
             K::ple_key_rows(c.ple_emb, T, W.ple1, c.ple_key, c.ple_scratch, cs);
             K::bf16_gemv_fp32_mmvf_multi(c.ple_emb, N, W.ple1.value_bf16, c.ple_value, N, N, N, T, cs);
-            K::PleWindowArgs pa;
-            pa.R = c.R; pa.block_out = c.moe_out; pa.inject = c.inj2; pa.key = c.ple_key; pa.value = c.ple_value;
-            pa.history = c.ple_hist; pa.hist_snap = c.ple_snap; pa.scratch = c.ple_win; pa.T = T;
-            K::native_ple_window(pa, W.ple1, cs);
+            static const bool win_old = std::getenv("FLE_BASALT_WINPLE") != nullptr && std::strcmp(std::getenv("FLE_BASALT_WINPLE"), "1") == 0;
+            if (T == 1 || win_old) {
+                K::PleWindowArgs pa;
+                pa.R = c.R; pa.block_out = c.moe_out; pa.inject = c.inj2; pa.key = c.ple_key; pa.value = c.ple_value;
+                pa.history = c.ple_hist; pa.hist_snap = c.ple_snap; pa.scratch = c.ple_win; pa.T = T;
+                K::native_ple_window(pa, W.ple1, cs);
+            } else {
+                // FLE (Basalt-Port S4b, 10.12.2026): the rows' PLE on the T = 1 arithmetic.  native_ple_window (pending write and postops in its own two launches) differs from the T = 1 step
+                // (apply_pending, then ple_block = the same projections and native_ple_postops) in the last bits of every window row, which the 40 layers amplify (S4b: the layer-by-layer taps of a T = 1
+                // step and of window row 0 are bit-identical everywhere else).  So: the pending write of all rows as apply_pending does it (one hc_fused launch, per row the T = 1 arithmetic), the projections
+                // batched (bitwise per row as in ple_block, see ple_key_rows), then per row native_ple_postops (ple_block_projected) on that row, the history advance and the copy of the advanced history.
+                apply_pending(c, W.layers[0].attn);
+                for (int t = 0; t < T; ++t) {
+                    K::PleOut po;
+                    po.gate = c.ple_gate; po.gated = c.ple_gated; po.normalized = c.ple_norm; po.conv = c.ple_conv; po.result = c.R + (size_t) t * D;
+                    K::ple_block_projected(c.ple_key + (size_t) t * D, c.ple_value + (size_t) t * N, c.R + (size_t) t * D, c.ple_hist, W.ple1, po, c.ple_scratch, cs);
+                    K::ple_history_advance(c.ple_hist, c.ple_norm, cs);
+                    CK(cudaMemcpyAsync(c.ple_snap + (size_t) t * PLE_HIST_FLOATS, c.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, cs));
+                }
+            }
             pending = false;
         }
         {
             K::HcFusedArgs h;
             h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending;
             h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
-            if (pending && !expl && T == 1) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+            if (pending && !expl && T == 1 && !(dg & 2)) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
             h.w_norm = L.attn.norm;
             h.w_down = (const uint16_t*) L.attn.down.key; h.w_up = (const uint16_t*) L.attn.up.key; h.w_inject = (const uint16_t*) L.attn.inject.key;
             h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj; h.mixed = c.mixed; h.xn = c.xn; h.xq = c.xq;
@@ -639,17 +701,25 @@ void run_step(Shadow& c) {
             K::hc_fused_read(h, cs);
         }
         pending = false;
+        tap(c, il, "mixed", c.mixed, (size_t) N * 4);
         if (L.qsa) qsa_mid(c, L, il);
         else gdn_mid(c, L, il);
-        const bool combine = expl || il == 0 || T > 1;   // T = 1: the next read forms the combine from the parts (c_parts); windows combine in the layer
+        tap(c, il, "bo", c.bo, (size_t) N * 4);
+        const bool combine = expl || il == 0 || T > 1 || (dg & 2) != 0;   // T = 1: the next read forms the combine from the parts (c_parts); windows combine in the layer
         ffn_part(c, L, combine);
+        tap(c, il, "mixed2", c.mixed2, (size_t) N * 4);
+        tap(c, il, "router", c.logits, (size_t) NE * 4);
+        tap(c, il, "ids", c.ids, (size_t) KT * 4);
+        tap(c, il, "wts", c.wts, (size_t) KT * 4);
+        tap(c, il, "shared", c.shared, (size_t) N * 4);
+        tap(c, il, "parts", c.parts, (size_t) KT * N * 4);
         pending = true;
         if (expl) { apply_pending(c, L.attn); pending = false; }
     }
     {
         K::HcFusedArgs h;
         h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
-        if (pending && T == 1) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+        if (pending && T == 1 && !(dg & 2)) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
         h.w_norm = W.head.hc.norm;
         h.w_down = (const uint16_t*) W.head.hc.down.key; h.w_up = (const uint16_t*) W.head.hc.up.key;
         h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.mixed = c.head_mixed; h.xn = c.xn;
@@ -657,6 +727,8 @@ void run_step(Shadow& c) {
     }
     K::native_quantize_q8_1(c.head_mixed, c.xq, N, T, cs);
     K::native_mmvq(kQ8_0, W.head.w, c.xq, c.head_logits, N, VOCAB, T, cs);
+    tap(c, NL, "head_mixed", c.head_mixed, (size_t) N * 4);
+    tap(c, NL, "head_logits", c.head_logits, (size_t) VOCAB * 4);
 }
 
 double now_ms() {
