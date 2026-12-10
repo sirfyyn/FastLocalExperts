@@ -1,4 +1,6 @@
 // Adapted from Basalt include/basalt/kernels/iq_kernels.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes (M2d S1, patch b1): NativeExpertLayout gets g_base, g_stride, d_delta, so that the grouped kernels also read FLE's three
+// stacked expert tensors in place (no blob copy); see the field comments.
 // include/basalt/kernels/iq_kernels.hpp - the i-quant formats (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
 // IQ4_NL) and Q2_0 on the GPU for the IQ2_XS / IQ3_XXS model files, and Q4_K / Q5_K / Q5_1 / Q8_0 for Unsloth's
 // UD-Q4_K_XL (gate/up Q4_K or Q5_K, down Q5_1 or Q8_0, a Q8_0 embedding).
@@ -68,6 +70,14 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    /// FLE (M2d S1, b1): the experts as FLE keeps them, three stacked tensors per layer instead of one blob per expert.
+    /// Then the group pointer grp_ptr[g] is the GATE rows of expert e (g_base + e * g_stride), `up_off` is the constant byte
+    /// distance from the gate tensor to the up tensor and `down_off` the one to the down tensor (both modulo 2^64: the other
+    /// tensor may lie below), and expert e's down rows start `e * d_delta` further (d_delta = down bytes per expert - gate bytes
+    /// per expert; 0 in layers whose three types have the same size).  d_delta == 0 (always the case for blob layouts): the
+    /// kernels use `down_off` alone, as before.
+    uint64_t g_base = 0, g_stride = 0;
+    size_t d_delta = 0;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.

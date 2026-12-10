@@ -1,5 +1,7 @@
 // Adapted from Basalt src/kernels/cuda/iq_kernels.cu @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
 // FLE changes: removed the include of nvfp4_grouped_mma.cuh (Apache-2.0) and the NVFP4/MXFP8 persistent-grid expert kernels and their dispatch branches.
+// FLE changes (M2d S1, patch b1): the down kernels add dn_extra(L, grp_ptr[g]) = e * L.d_delta to the down rows' address, so the
+// experts can be read from FLE's stacked tensors (NativeExpertLayout::g_base / g_stride / d_delta).
 // src/kernels/cuda/iq_kernels.cu - see include/basalt/kernels/iq_kernels.hpp.
 //
 // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
@@ -2347,6 +2349,14 @@ __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const floa
     h[i] = (g / (1.0f + __expf(-g))) * up[i];
 }
 
+// FLE (M2d S1, b1): the extra bytes of expert e's down rows beyond `down_off` when the experts are FLE's stacked tensors.
+// grp_ptr[g] = g_base + e * g_stride there, so e = (ptr - g_base) / g_stride; 0 (and no division) for a blob layout or a layer whose
+// gate and down tensors have the same bytes per expert.
+__device__ __forceinline__ size_t dn_extra(const NativeExpertLayout& L, unsigned long long gptr) {
+    if (L.d_delta == 0) return 0;
+    return (size_t) ((gptr - L.g_base) / L.g_stride) * L.d_delta;
+}
+
 template<int TD>
 __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
@@ -2361,7 +2371,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
     const int ng = *n_groups;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // as native_gu_kernel
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + off;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + off + dn_extra(L, grp_ptr[g]);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] float sc = 1.0f;
         if constexpr (TD == 40) sc = nvfp4_tail((const void*) grp_ptr[g], L)[2];
@@ -2393,7 +2403,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         if (L.n_ff == 640) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
             if (r < L.n_embd) {
-                const uint8_t* wr = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r * L.d_row;
+                const uint8_t* wr = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r * L.d_row + dn_extra(L, grp_ptr[blockIdx.y]);
                 using F = Fmt<TD>;
                 constexpr int ks[5] = { 0, 32, 16, 8, 24 };
 #pragma unroll
@@ -2408,7 +2418,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     if constexpr (DEP) {
         const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
-        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row + dn_extra(L, grp_ptr[blockIdx.y]);
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
         pdl_wait();
@@ -2424,7 +2434,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
             for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off + dn_extra(L, grp_ptr[g]);
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
                 for (int e = e0; e < e1; e += GRP_NC) {
@@ -2481,7 +2491,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
             for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+                const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off + dn_extra(L, grp_ptr[g]);
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
@@ -2522,7 +2532,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     const bool valid_r = (r < L.n_embd);
     const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off + dn_extra(L, grp_ptr[g]);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
         if (hb == 20) {
@@ -2647,7 +2657,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     if (blockIdx.y >= ng) return;
     if constexpr (DEP) {
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
-        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+        const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row + dn_extra(L, grp_ptr[blockIdx.y]);
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
         pdl_wait();
@@ -2659,7 +2669,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     constexpr int kSub8Kc = KC;
     const size_t w_off = L.down_off + (size_t) r * L.d_row;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off + dn_extra(L, grp_ptr[g]);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
         for (int e = e0; e < e1; e += GRP_NC) {

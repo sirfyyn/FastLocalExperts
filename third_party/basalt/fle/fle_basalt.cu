@@ -1,6 +1,8 @@
 // fle_basalt.cu - C interface of libfle-basalt.so (FLE code, MIT like the rest of FLE; calls Basalt's kernels).
 // Step S0: version, init (shape), real self-test; window/commit/handover are stubs (FLE_BASALT_E_NOT_IMPL).
+// Step S1: init builds the weights from FLE's tensors when it gets a tensor table (fle_weights.{h,cu}); checks in fle_check.cu.
 #include "fle_basalt.h"
+#include "fle_weights.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -18,12 +20,6 @@
 #include <vector>
 
 #define FLE_BASALT_EXPORT extern "C" __attribute__((visibility("default")))
-
-struct fle_basalt_ctx {
-    int     gpu       = 0;
-    int64_t n_cells   = 0;
-    int     shape_ref = -1;   // the value written to active_shape_index_ref()
-};
 
 namespace {
 
@@ -138,7 +134,6 @@ FLE_BASALT_EXPORT int fle_basalt_selftest(int gpu, char* msg, size_t msg_len) {
 
 FLE_BASALT_EXPORT int fle_basalt_init(const fle_basalt_hparams* hp, const fle_basalt_model_ptrs* mp, int64_t n_cells, int gpu,
                                       fle_basalt_ctx** out) {
-    (void) mp;   // S1
     if (hp == nullptr || out == nullptr || n_cells < 0 || gpu < 0) return FLE_BASALT_E_ARG;
     *out = nullptr;
     const q4::Shape want{hp->n_embd, hp->n_head, hp->n_gdn_v_head, hp->n_idx_dim, hp->n_ff_exp, hp->n_hc_lowrank};
@@ -151,11 +146,25 @@ FLE_BASALT_EXPORT int fle_basalt_init(const fle_basalt_hparams* hp, const fle_ba
     c->gpu = gpu;
     c->n_cells = n_cells;
     c->shape_ref = q4::kA3bShape;
+    if (mp != nullptr && mp->n_tensors > 0) {   // S1: Basalt's weights from FLE's tensors
+        try {
+            c->w = new fle_basalt::Weights(gpu, *mp);
+            c->w->build();
+        } catch (const std::exception& e) {
+            fle_basalt::set_last_error(e.what());
+            delete c->w;
+            delete c;
+            return FLE_BASALT_E_CUDA;
+        }
+    }
     *out = c;
     return FLE_BASALT_OK;
 }
 
-FLE_BASALT_EXPORT void fle_basalt_shutdown(fle_basalt_ctx* ctx) { delete ctx; }
+FLE_BASALT_EXPORT void fle_basalt_shutdown(fle_basalt_ctx* ctx) {
+    if (ctx != nullptr) delete ctx->w;
+    delete ctx;
+}
 
 FLE_BASALT_EXPORT int fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args) {
     (void) ctx; (void) args;

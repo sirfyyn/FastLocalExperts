@@ -63,6 +63,8 @@ set(FLE_BASALT_SOURCES
     # FLE's own
     fle/fle_stubs.cu                                   # dense_sk, exl3_*: sources not built, see the file
     fle/fle_basalt.cu                                  # the C interface
+    fle/fle_weights.cu                                 # S1: weights from FLE's tensors
+    fle/fle_check.cu                                   # S1: checks (layer 0 chain, expert parity)
 )
 
 # --use_fast_math only for the files Basalt builds with it (Basalt CMakeLists.txt:918-940)
@@ -122,3 +124,10 @@ target_include_directories(test-fle-basalt PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(test-fle-basalt PRIVATE ${CMAKE_DL_LIBS})
 add_dependencies(test-fle-basalt fle-basalt)
 set_target_properties(test-fle-basalt PROPERTIES CXX_STANDARD 17)
+
+# S1: loads the model through FLE's llama_model, builds Basalt's weights from its device tensors, runs the parity and layer-0 checks
+add_executable(test-fle-basalt-weights ${CMAKE_SOURCE_DIR}/tests/test-fle-basalt-weights.cpp)
+target_include_directories(test-fle-basalt-weights PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test-fle-basalt-weights PRIVATE llama-common llama ggml ${CMAKE_DL_LIBS})
+add_dependencies(test-fle-basalt-weights fle-basalt)
+set_target_properties(test-fle-basalt-weights PROPERTIES CXX_STANDARD 17)

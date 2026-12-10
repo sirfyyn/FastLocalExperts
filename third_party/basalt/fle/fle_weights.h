@@ -1,0 +1,140 @@
+// fle_weights.h - FLE code (MIT like the rest of FLE), M2d step S1: Basalt's decode weights built from FLE's loaded tensors.
+//
+// Input is a table of device pointers + shapes (FLE's tensors, Tess names as in the GGUF), no file.  Dense Q8_0 / F32 / BF16 tensors are used in
+// place; only these are converted into new device memory:
+//   hc8 (int8 + f16 scales) from the F16 hyper-connection matrices (down/inject: 32 values per scale, up: 16),
+//   router and shared-expert gate F32 -> BF16, ssm_beta_alpha Q8_0 -> BF16 (beta = rows 0..31, alpha = rows 32..63),
+//   ple_key / ple_value Q8_0 -> BF16, a few small tables (expert residence, q8_1 scratch).
+// The routed experts are NOT copied: NativeExpertLayout (patch b1) points the kernels at FLE's three stacked tensors.
+//
+// Layouts follow the M1/M2 loaders of the Basalt port (_dropzone/qwen4-35b/bolt/M1-LADER.md): that code read the GGUF file; this reads FLE's tensors.
+// Uses Basalt types (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "fle_basalt.h"
+
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+
+namespace fle_basalt {
+
+constexpr int kEmbd = 2048, kHc = 4, kLr = 256, kHcDim = kHc * kEmbd, kHv = 32, kExperts = 256, kFf = 512, kLayers = 40;
+constexpr int kQ8_0 = 8, kQ4K = 12, kQ5K = 13, kF32 = 0, kF16 = 1, kBF16 = 30;   // ggml types
+
+void set_last_error(const std::string& s);   ///< text for fle_basalt_last_error() (thread-local)
+
+/// Where the extra device memory went (MiB in the report).
+enum MemCat { kMemHc8 = 0, kMemRouter, kMemShexpGate, kMemBetaAlpha, kMemPle, kMemExpertTables, kMemScratch, kMemCats };
+const char* mem_cat_name(int c);
+
+struct HcMat {
+    const void* key = nullptr;         ///< what HcFusedArgs::w_down / w_up / w_inject must hold (the copy's own address)
+    const int8_t* q = nullptr;
+    const uint16_t* s = nullptr;
+    int rows = 0, cols = 0, srow = 0, g = 32;
+    size_t bytes = 0;
+};
+struct HcHalf {
+    const float* norm = nullptr;       ///< F32 [8192], FLE's tensor in place
+    HcMat down, inject, up;
+};
+
+/// The routed experts of one layer as FLE keeps them.
+struct Experts {
+    basalt::kernels::NativeExpertLayout L;   ///< stacked layout (g_base, g_stride, d_delta; up_off, down_off = distances to the gate tensor)
+    int gu_type = -1, up_type = -1, d_type = -1;
+    const uint8_t* gate = nullptr;            ///< FLE's ffn_gate_exps (expert e at gate + e * g_stride) = ResidentPlanArgs::cache_base
+    const uint8_t *up = nullptr, *down = nullptr;
+    uint64_t g_stride = 0, u_stride = 0, d_stride = 0;
+    int32_t* res = nullptr;                   ///< device [256], res[e] = e
+    unsigned long long* slot_off = nullptr;   ///< device [256], e * g_stride
+};
+
+struct Layer {
+    int il = -1;
+    bool qsa = false;
+    HcHalf attn, ffn;
+    // GDN
+    const void *wq = nullptr, *wz = nullptr, *wo = nullptr;   ///< Q8_0 (QSA: wq = attn_q, wk, wv; wo = attn_output)
+    const void *wk = nullptr, *wv = nullptr;
+    const uint16_t *w_beta = nullptr, *w_alpha = nullptr;     ///< BF16 [32][2048] each (own copy)
+    const float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *gamma = nullptr;
+    // QSA
+    const float *q_norm = nullptr, *k_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
+    const uint16_t *iq_proj = nullptr, *ik_proj = nullptr;    ///< BF16, FLE's tensors in place
+    // MoE
+    const uint16_t* router = nullptr;                          ///< BF16 [256][2048] (own copy)
+    const uint16_t* shexp_gate = nullptr;                      ///< BF16 [2048] (own copy)
+    basalt::kernels::NativeSharedWeights shexp;                ///< Q8_0 gate/up/down in place, .q8_1 = own scratch
+    Experts experts;
+    uint64_t router_inexact = 0, shexp_gate_inexact = 0;       ///< F32 values whose low 16 bits were not zero (0 = BF16 conversion lossless)
+};
+
+struct Head {
+    HcHalf hc;                                                 ///< output_hc_{norm,down,up}; inject unused
+    const void* w = nullptr;                                   ///< output.weight Q8_0 in place
+    const void* embd = nullptr;                                ///< token_embd.weight Q8_0 [2048][248320] in place, if FLE keeps it on the device
+    const void* embd_host = nullptr;                           ///< else FLE's host copy (not read by the weight builder)
+    size_t embd_row_bytes = 2176;
+    int64_t n_vocab = 248320;
+};
+
+struct TensorRef {
+    const void* data = nullptr;
+    int type = -1;
+    int64_t ne[4] = {1, 1, 1, 1};
+    uint64_t nbytes = 0;
+};
+
+class Weights {
+public:
+    Weights(int gpu, const fle_basalt_model_ptrs& mp);
+    ~Weights();
+    Weights(const Weights&) = delete;
+    Weights& operator=(const Weights&) = delete;
+
+    /// Builds layers [il0, il1) (default all 40), the head and the PLE block of layer 1.  Throws std::runtime_error with the reason.
+    void build(int il0 = 0, int il1 = kLayers, bool head = true, bool ple = true);
+
+    std::vector<Layer> layers;
+    Head head;
+    basalt::kernels::PleWeights ple1;
+    uint64_t mem[kMemCats] = {};
+    uint64_t hc8_bytes_total = 0;
+    int gpu;
+
+    std::string report() const;
+
+private:
+    std::map<std::string, TensorRef> t_;
+    std::vector<void*> allocs_;
+
+    const TensorRef& tensor(const std::string& name, int type, std::initializer_list<int64_t> ne) const;
+    const TensorRef& tensor_any(const std::string& name) const;
+    void* dalloc(size_t bytes, MemCat c, const char* what);
+    HcMat make_hc8(const void* f16_dev, int rows, int cols, int g, const char* what);
+    void build_layer(int il);
+    void build_hc_half(int il, bool attn, HcHalf& H);
+    void build_moe(int il, Layer& L);
+    void build_experts(int il, Experts& E);
+    void build_head();
+    void build_ple(int il);
+    const uint16_t* f32_to_bf16(const TensorRef& t, int64_t n, MemCat c, uint64_t& inexact, const char* what);
+    const uint16_t* q8_0_to_bf16(const TensorRef& t, int rows, int n, MemCat c, const char* what);
+};
+
+}  // namespace fle_basalt
+
+struct fle_basalt_ctx {
+    int     gpu       = 0;
+    int64_t n_cells   = 0;
+    int     shape_ref = -1;   // the value written to active_shape_index_ref()
+    fle_basalt::Weights* w = nullptr;
+};
