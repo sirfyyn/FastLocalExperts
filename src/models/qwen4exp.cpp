@@ -15,6 +15,10 @@
 #include <map>
 #include <mutex>
 #include <vector>
+#ifdef FLE_BASALT_DECODE
+#include "../fle-basalt.h"
+#endif
+#line 18
 
 // FLE_HC_LR=1 computes the low-rank projection of the hyper-connection (down, SiLU, up, gating, mean, inject) as two kernels
 // (ggml_fle_hc_lr_a, ggml_fle_hc_lr_b) for small batches (n_tokens <= 8) with Q8_0 or BF16 weights; F32 activations, not bit-identical to the mul_mat chain.
@@ -1789,6 +1793,10 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_note_ple_rows(idx.data(), idx.size()); }   // S2a: the shadow rebuilds the PLE row from these rows
+#endif
+#line 1792
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 

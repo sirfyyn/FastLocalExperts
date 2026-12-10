@@ -45,7 +45,7 @@ set(LLAMA_CORE_SOURCES
 )
 
 if (FLE_BASALT_DECODE)
-    list(APPEND LLAMA_CORE_SOURCES fle-basalt.cpp fle-basalt.h)
+    list(APPEND LLAMA_CORE_SOURCES fle-basalt.cpp fle-basalt.h fle-basalt-shadow.cpp)
 endif()
 
 add_library(llama

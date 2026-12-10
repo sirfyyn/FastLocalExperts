@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 1
+#define FLE_BASALT_API_VERSION 2   // 2: S2a shadow functions
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -98,6 +98,42 @@ int         fle_basalt_mem_info(int gpu, uint64_t* free_bytes, uint64_t* total_b
 int         fle_basalt_check_layer0(fle_basalt_ctx* ctx, int32_t token, const char* out_dir, char* msg, size_t msg_len);
 int         fle_basalt_check_expert_parity(fle_basalt_ctx* ctx, int il, char* msg, size_t msg_len);
 
+// Step S2a (shadow mode, FLE_BASALT=schatten): Basalt computes every decode step T = 1 from FLE's cell state and FLE's embedding / PLE rows and returns its
+// logits; FLE compares them with its own and never uses them.  Device pointers below belong to FLE and are only READ (and only between the calls).
+//
+// fle_basalt_cells: the state of ONE sequence as FLE holds it before the step (rs_replay off: cache_s is the current state), cell index = position.
+typedef struct fle_basalt_cells {
+    int32_t     pos;               // tokens already in the cache = position of the next token
+    int32_t     reserved;
+    const void* s[40];             // GDN layers: cache_s row of the sequence, F32 [32][128][128] = [h][c][r]; NULL for QSA layers
+    const void* r[40];             // GDN layers: cache_r row, F32 [8192][3]
+    const void* k[40];             // QSA layers: cache_k_l<il>, f16, cell 0 first; NULL for GDN layers
+    const void* v[40];             // QSA layers: cache_v_l<il>, f16 (not transposed)
+    const void* idx[40];           // QSA layers: cache_idx_k_l<il>, f16 [raw 128 | pooled 128] per cell
+    int64_t     kv_row_bytes;      // byte stride of a K/V cell row (must be 1024)
+    int64_t     idx_row_bytes;     // byte stride of an indexer cell row (512)
+    const void* ple_hist;          // cache_ple_r_l1 row, F32 [73728] = 9 rows x 8192
+} fle_basalt_cells;
+
+typedef struct fle_basalt_step_args {
+    int32_t      pos;              // position of the token (= cells.pos of the hand-over)
+    int32_t      token;
+    const float* embd;             // host F32 [2048]: FLE's embedding row of the token
+    const float* ple_embd;         // host F32 [2048]: FLE's PLE row (n-gram heads gathered and scaled)
+    float*       logits;           // host F32 [n_vocab]: Basalt's logits (output)
+    int32_t      n_vocab;          // 248320
+    int32_t      plan_err;         // output: expert-plan error word of the last layer (0 = ok)
+    double       ms_step;          // output: wall time of the step
+} fle_basalt_step_args;
+
+// Copies FLE's state into Basalt's arena (arena is created on the first call, `n_cells` of fle_basalt_init cells) and waits for it.
+int         fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_basalt_cells* cells);
+// One decode step T = 1 on the arena of the last hand-over (which it consumes: the next step needs a new hand-over).
+int         fle_basalt_shadow_step(fle_basalt_ctx* ctx, fle_basalt_step_args* args);
+int         fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, size_t n);
+// The hand-over kernels against host references, bit for bit (no model needed).
+int         fle_basalt_check_handover(int gpu, char* msg, size_t msg_len);
+
 // Stubs of S0 (FLE_BASALT_E_NOT_IMPL):
 int         fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args);
 int         fle_basalt_commit(fle_basalt_ctx* ctx, int32_t n_keep);
@@ -115,6 +151,11 @@ typedef int         (*fle_basalt_window_t)(fle_basalt_ctx*, const fle_basalt_win
 typedef int         (*fle_basalt_commit_t)(fle_basalt_ctx*, int32_t);
 typedef int         (*fle_basalt_handover_t)(fle_basalt_ctx*, int32_t, int32_t);
 typedef int         (*fle_basalt_invalidate_t)(fle_basalt_ctx*, int32_t);
+typedef int         (*fle_basalt_shadow_handover_t)(fle_basalt_ctx*, const fle_basalt_cells*);
+typedef int         (*fle_basalt_shadow_step_t)(fle_basalt_ctx*, fle_basalt_step_args*);
+typedef int         (*fle_basalt_shadow_stats_t)(fle_basalt_ctx*, char*, size_t);
+typedef int         (*fle_basalt_check_handover_t)(int, char*, size_t);
+typedef const char* (*fle_basalt_last_error_t)(void);
 
 #ifdef __cplusplus
 }

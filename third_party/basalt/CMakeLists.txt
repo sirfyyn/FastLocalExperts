@@ -65,6 +65,7 @@ set(FLE_BASALT_SOURCES
     fle/fle_basalt.cu                                  # the C interface
     fle/fle_weights.cu                                 # S1: weights from FLE's tensors
     fle/fle_check.cu                                   # S1: checks (layer 0 chain, expert parity)
+    fle/fle_shadow.cu                                  # S2a: shadow mode (hand-over kernels, step T = 1)
 )
 
 # --use_fast_math only for the files Basalt builds with it (Basalt CMakeLists.txt:918-940)

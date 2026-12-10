@@ -132,9 +132,15 @@ private:
 
 }  // namespace fle_basalt
 
+namespace fle_basalt {
+struct Shadow;                    // S2a, fle_shadow.cu
+void shadow_free(Shadow* s);
+}  // namespace fle_basalt
+
 struct fle_basalt_ctx {
     int     gpu       = 0;
     int64_t n_cells   = 0;
     int     shape_ref = -1;   // the value written to active_shape_index_ref()
     fle_basalt::Weights* w = nullptr;
+    fle_basalt::Shadow* sh = nullptr;   // S2a: arena + buffers of the shadow mode, made at the first hand-over
 };

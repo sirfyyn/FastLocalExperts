@@ -22,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#ifdef FLE_BASALT_DECODE
+#include "fle-basalt.h"
+#endif
+#line 25
 
 //
 // llama_context
@@ -1825,6 +1829,10 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied
+#endif
+#line 1828
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1887,6 +1895,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_shadow_post(*this, ubatch, res); }   // S2a: Basalt recomputes the step and is compared (FLE_BASALT=schatten)
+#endif
+#line 1890
     ret = GGML_STATUS_SUCCESS;
 
     return res;

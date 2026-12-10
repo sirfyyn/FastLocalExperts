@@ -85,6 +85,13 @@ void load_once() {
         dlclose(h);
         return;
     }
+    // S2a: the shadow functions (the library of step S1 has none: API version 1 is refused below)
+    resolve(h, "fle_basalt_shadow_handover", a.shadow_handover);
+    resolve(h, "fle_basalt_shadow_step", a.shadow_step);
+    resolve(h, "fle_basalt_shadow_stats", a.shadow_stats);
+    resolve(h, "fle_basalt_check_handover", a.check_handover);
+    resolve(h, "fle_basalt_mem_info", a.mem_info);
+    resolve(h, "fle_basalt_last_error", a.last_error);
     if (a.api_version() != FLE_BASALT_API_VERSION) {
         std::fprintf(stderr, "fle-basalt: %s has API version %d, FLE expects %d; keeping the ggml decode path\n", used.c_str(),
                      a.api_version(), FLE_BASALT_API_VERSION);
@@ -102,7 +109,8 @@ void load_once() {
         return;
     }
     a.selftest_ok = true;
-    std::fprintf(stderr, "fle-basalt: loaded %s: %s; %s (no hook in the graph yet, decode stays on ggml)\n", used.c_str(), a.version(), msg);
+    std::fprintf(stderr, "fle-basalt: loaded %s: %s; %s (decode stays on ggml%s)\n", used.c_str(), a.version(), msg,
+                 std::strcmp(std::getenv("FLE_BASALT"), "schatten") == 0 ? "; shadow mode: Basalt recomputes every T = 1 step and is compared with FLE" : "");
     g_api = a;
     g_ptr = &g_api;
 }

@@ -23,11 +23,33 @@ struct fle_basalt_api {
     fle_basalt_handover_t     handover_in  = nullptr;
     fle_basalt_handover_t     handover_out = nullptr;
     fle_basalt_invalidate_t   invalidate = nullptr;
+    // S2a (shadow mode); mem_info / last_error are optional
+    fle_basalt_shadow_handover_t shadow_handover = nullptr;
+    fle_basalt_shadow_step_t     shadow_step     = nullptr;
+    fle_basalt_shadow_stats_t    shadow_stats    = nullptr;
+    fle_basalt_check_handover_t  check_handover  = nullptr;
+    int                       (*mem_info)(int, uint64_t *, uint64_t *) = nullptr;
+    fle_basalt_last_error_t      last_error      = nullptr;
     bool                      selftest_ok = false;
 };
 
 // Loads once (thread-safe) when FLE_BASALT=1; returns nullptr when the switch is off, the library is missing or the
 // self-test failed.  FLE_BASALT_LIB names the library file, FLE_BASALT_GPU the device of the self-test (default 0).
 const fle_basalt_api * fle_basalt_get();
+
+// S2a shadow mode (FLE_BASALT=schatten), src/fle-basalt-shadow.cpp.  The hooks in llama_context::process_ubatch and in the PLE input are
+// `if (fle_basalt_shadow_on())`: one static bool test when the shadow is off.
+struct llama_context;
+struct llama_ubatch;
+class  llm_graph_result;
+
+bool fle_basalt_shadow_requested();   // FLE_BASALT=schatten
+inline bool fle_basalt_shadow_on() {
+    static const bool on = fle_basalt_shadow_requested();
+    return on;
+}
+void fle_basalt_shadow_pre (llama_context & lctx, const llama_ubatch & ubatch);                         // before the memory is applied: hand-over
+void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);  // after FLE's graph: Basalt's step and the comparison
+void fle_basalt_note_ple_rows(const int32_t * idx, size_t n);                                           // the PLE rows set_input gathered for this ubatch
 
 #endif // FLE_BASALT_DECODE
