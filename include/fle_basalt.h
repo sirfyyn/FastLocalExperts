@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 3   // 2: S2a shadow functions, 3: S2b replace functions
+#define FLE_BASALT_API_VERSION 4   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells)
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -113,6 +113,8 @@ typedef struct fle_basalt_cells {
     int64_t     kv_row_bytes;      // byte stride of a K/V cell row (must be 1024)
     int64_t     idx_row_bytes;     // byte stride of an indexer cell row (512)
     const void* ple_hist;          // cache_ple_r_l1 row, F32 [73728] = 9 rows x 8192
+    int32_t     replay;            // S4: 1 = rs_replay layout: r[il] is [column][8192] with 3 + n_pend columns and ple_hist [column][8192] with 9 + n_pend columns, the committed window in the first columns
+    int32_t     reserved2;
 } fle_basalt_cells;
 
 typedef struct fle_basalt_step_args {
@@ -145,6 +147,29 @@ int         fle_basalt_check_handover(int gpu, char* msg, size_t msg_len);
 int         fle_basalt_replace_step(fle_basalt_ctx* ctx, fle_basalt_step_args* args);
 int         fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fle_basalt_cells* cells);
 
+// Step S4 (windows).  One call computes n_rows = 1..8 rows of one sequence from the arena's valid position `pos`:
+//   n_rows = 1: the in-place step of S2b (valid position + 1);
+//   n_rows > 1: a window.  GDN state, conv and PLE history are NOT advanced, K/V pools, the indexer (with its tail snapshot) and FLE's f16 cells are written for every row.  The window stays
+//               open until fle_basalt_window_commit(n_keep) replays the first n_keep rows (0..n_rows) into the state.  valid position = pos + n_keep afterwards.
+// Logits and h rows (the hyper-connection residual rows [4 * 2048] = FLE's h_nextn rows, after the last layer) come out for the rows n_out0 .. n_rows-1 (the rows before it are rows FLE left pending).
+typedef struct fle_basalt_window_step_args {
+    int32_t      pos;               // position of the first row (must equal the arena's valid position)
+    int32_t      n_rows;            // 1..8
+    int32_t      n_out0;            // first output row
+    int32_t      n_vocab;           // 248320
+    const float* embd;              // host F32 [n_rows][2048]: FLE's embedding rows
+    const float* ple_embd;          // host F32 [n_rows][2048]: FLE's PLE rows
+    float*       logits_dev;        // device F32 [n_rows - n_out0][n_vocab] (FLE's logits tensor)
+    float*       h_rows[2][8];      // optional device destinations of the h rows (F32 [8192] each, output row j in h_rows[d][j]); NULL = not written
+    int32_t      plan_err;          // out
+    int32_t      reserved;
+    double       ms_step;           // out
+} fle_basalt_window_step_args;
+int         fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_window_step_args* args);
+int         fle_basalt_window_commit(fle_basalt_ctx* ctx, int32_t n_keep);
+// test aid: the indexer state (tail, dead, pooled rows 0..n_pos/4+1, block_pos) of the QSA layers, GDN state + conv per GDN layer, PLE history, as host floats; returns the count or an error
+int64_t     fle_basalt_state_digest(fle_basalt_ctx* ctx, float* out, int64_t cap, int32_t n_pos);
+
 // Stubs of S0 (FLE_BASALT_E_NOT_IMPL):
 int         fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args);
 int         fle_basalt_commit(fle_basalt_ctx* ctx, int32_t n_keep);
@@ -169,6 +194,9 @@ typedef int         (*fle_basalt_check_handover_t)(int, char*, size_t);
 typedef int         (*fle_basalt_replace_step_t)(fle_basalt_ctx*, fle_basalt_step_args*);
 typedef int         (*fle_basalt_replace_writeback_t)(fle_basalt_ctx*, const fle_basalt_cells*);
 typedef const char* (*fle_basalt_last_error_t)(void);
+typedef int         (*fle_basalt_window_run_t)(fle_basalt_ctx*, fle_basalt_window_step_args*);
+typedef int         (*fle_basalt_window_commit_t)(fle_basalt_ctx*, int32_t);
+typedef int64_t     (*fle_basalt_state_digest_t)(fle_basalt_ctx*, float*, int64_t, int32_t);
 
 #ifdef __cplusplus
 }

@@ -10,6 +10,7 @@
 // Aufruf wie llama-perplexity:  kld-decode -m MODELL --ple PLE -ngl 99 -fa on -c 2048 -t 8 -ctk f16 -ctv f16 -f TEXT --kl-divergence-base BEZUG.kld [--chunks N]
 //   (--kl-divergence wird nicht gebraucht; es wird ignoriert).
 // Umgebung:
+//   KLD_DECODE_WIN=W       S4: der Decode-Teil in Fenstern zu W Token (alle Zeilen Ausgabe; teacher-forced, also alle angenommen)
 //   KLD_DECODE_PREFILL=1   Kontrolle: Stueck als EIN Prefill-Block (wie llama-perplexity), nur andere Auswertungsschleife
 //   KLD_DECODE_TSV=DATEI   je Position eine Zeile: Stueck Position KLD Top-1-gleich nll p_diff (zum Vergleich zweier Laeufe)
 //   KLD_DECODE_LOGITS=DATEI schreibt die Logits der ersten N=KLD_DECODE_LOGITS_N Positionen je Stueck nicht - nicht implementiert
@@ -170,6 +171,7 @@ int main(int argc, char ** argv) {
     params.n_batch = std::min(params.n_batch, params.n_ctx);
 
     const bool prefill_only = std::getenv("KLD_DECODE_PREFILL") != nullptr;
+    const int win = std::getenv("KLD_DECODE_WIN") != nullptr ? std::max(1, std::min(8, std::atoi(std::getenv("KLD_DECODE_WIN")))) : 1;
     const char * tsv_path = std::getenv("KLD_DECODE_TSV");
 
     llama_backend_init();
@@ -313,15 +315,21 @@ int main(int argc, char ** argv) {
             const auto t1 = std::chrono::high_resolution_clock::now();
             t_prefill += std::chrono::duration<double>(t1 - t0).count();
             // Decode first .. n_ctx-2, je ein Token
-            for (int pos = first; pos < (int) n_ctx - 1; ++pos) {
+            // S4: KLD_DECODE_WIN=W: Fenster zu W Token (alle Zeilen Ausgabe, alle angenommen), das Muster der MTP-Pruefung; W = 1: ein Token je Schritt
+            for (int pos = first; pos < (int) n_ctx - 1; pos += win) {
+                const int nb = std::min(win, (int) n_ctx - 1 - pos);
                 batch.clear();
-                batch.add(tokens[start + pos], pos, 0, true);
+                for (int kk = 0; kk < nb; ++kk) {
+                    batch.add(tokens[start + pos + kk], pos + kk, 0, true);
+                }
                 if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                     LOG_ERR("%s: decode fehlgeschlagen bei %d\n", __func__, pos);
                     return 1;
                 }
-                const float * lg = llama_get_logits_ith(ctx, -1);
-                std::copy(lg, lg + n_vocab, logits.begin() + size_t(pos - first) * n_vocab);
+                for (int kk = 0; kk < nb; ++kk) {
+                    const float * lg = llama_get_logits_ith(ctx, nb == 1 ? -1 : kk);
+                    std::copy(lg, lg + n_vocab, logits.begin() + size_t(pos + kk - first) * n_vocab);
+                }
             }
             const auto t2 = std::chrono::high_resolution_clock::now();
             t_decode += std::chrono::duration<double>(t2 - t1).count();

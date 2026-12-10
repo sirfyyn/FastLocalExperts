@@ -30,6 +30,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
@@ -153,6 +154,59 @@ __global__ void idx_cell_write_kernel(const float* __restrict__ raw, const float
     if (pooled != nullptr) dst[ID + e] = __float2half_rn(pooled[e]);
 }
 
+// S4, rs_replay rows: FLE keeps the conv / PLE history as [column][channel] (channel fastest), the committed window in columns 0..ncol-1 and the pending columns behind it;
+// Basalt keeps [channel][ncol] (time fastest).  The two copies convert in each direction (only the window columns; the pending columns are not touched).
+__global__ void hist_from_replay_kernel(const float* __restrict__ src, float* __restrict__ dst, int channels, int ncol) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= channels * ncol) return;
+    const int ch = i / ncol, t = i % ncol;
+    dst[i] = src[(size_t) t * channels + ch];
+}
+__global__ void hist_to_replay_kernel(const float* __restrict__ src, float* __restrict__ dst, int channels, int ncol) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= channels * ncol) return;
+    const int ch = i / ncol, t = i % ncol;
+    dst[(size_t) t * channels + ch] = src[i];
+}
+void k_hist_from_replay(const void* src, float* dst, int channels, int ncol, cudaStream_t s) {
+    hist_from_replay_kernel<<<(unsigned) ((channels * ncol + 255) / 256), 256, 0, s>>>((const float*) src, dst, channels, ncol);
+}
+void k_hist_to_replay(const float* src, void* dst, int channels, int ncol, cudaStream_t s) {
+    hist_to_replay_kernel<<<(unsigned) ((channels * ncol + 255) / 256), 256, 0, s>>>(src, (float*) dst, channels, ncol);
+}
+
+// S4: the same two writes with the position read from device memory (*d_pos + t): the chain of a window can then be captured once per row count and launched as a CUDA graph
+__global__ void kv_cell_write_dev_kernel(const float* __restrict__ kcur, const float* __restrict__ vcur, char* __restrict__ k_base, char* __restrict__ v_base, long long row_bytes,
+                                         const int32_t* __restrict__ d_pos, int t) {
+    if (t < d_pos[1]) return;   // rows FLE left pending were computed by FLE: their cells stay as FLE wrote them
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < NKV * HD) {
+        const long long pos = (long long) *d_pos + t;
+        ((__half*) (k_base + pos * row_bytes))[i] = __float2half_rn(kcur[i]);
+        ((__half*) (v_base + pos * row_bytes))[i] = __float2half_rn(vcur[i]);
+    }
+}
+__global__ void idx_cell_write_dev_kernel(const float* __restrict__ raw, const float* __restrict__ pooled_base, char* __restrict__ dst_base, long long row_bytes, const int32_t* __restrict__ d_pos, int t) {
+    if (t < d_pos[1]) return;
+    const int e = threadIdx.x;
+    const long long pos = (long long) *d_pos + t;
+    __half* dst = (__half*) (dst_base + pos * row_bytes);
+    dst[e] = __float2half_rn(raw[e]);
+    if (pos % 4 == 3) dst[ID + e] = __float2half_rn(pooled_base[(pos / 4) * (long long) ID + e]);
+}
+
+// S4 test aid (FLE_BASALT_TEST_HOG=<ms>): a kernel that holds `n_blocks` SMs completely for the given time, launched right before the first window.  mid_chain / hc_fused then cannot get all their CTAs
+// resident; their bounded waits must give up with the sticky word (wait_abort) and the host must fail the window instead of hanging.
+__global__ void hog_kernel(unsigned long long ns) {
+    extern __shared__ unsigned char dyn[];
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (t - t0 < ns);
+    if (threadIdx.x == 1023 && ns == 0) dyn[0] = 1;
+}
+
 void k_gdn_transpose(const float* src, float* dst, cudaStream_t s) {
     gdn_state_transpose_kernel<<<dim3(4, 4, HV), dim3(32, 8), 0, s>>>(src, dst);
 }
@@ -179,6 +233,7 @@ struct Qst {
     int32_t* page_table = nullptr;
     float *idx_tail = nullptr, *idx_dead = nullptr, *idx_pooled = nullptr;
     int32_t* idx_block_pos = nullptr;
+    float *w_raw = nullptr, *w_snap = nullptr;   // S4 window: raw indexer keys of the window rows [MT][128] and the tail snapshot [3][128] (the commit reads them)
 };
 
 struct Shadow {
@@ -188,6 +243,16 @@ struct Shadow {
     K::QsaShapes S;
     cudaStream_t cs = nullptr, qs[3] = {}, side = nullptr;
     cudaEvent_t qev[5] = {}, ev_pair = nullptr, ev_join = nullptr;
+    cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr;   // S4: GPU time of the chain of a window
+    double ms_launch = 0, ms_gpu = 0;
+    int32_t* d_pos0 = nullptr;                      // S4: device word, position of the first row of the running step (read by the double-write kernels)
+    std::vector<int32_t> h_pos0;                    // host staging of it
+    // S4: the chain of a window of T rows as a CUDA graph (FLE_BASALT_GRAPH=0: off).  gstate: 0 never run, 1 run once (warm: lazy module loads are done), 2 graph ready, -1 capture failed
+    cudaGraphExec_t gexec[MT + 1] = {};
+    int gstate[MT + 1] = {};
+    bool use_graph = true;
+    const void* gsig[6] = {};                       // FLE cache pointers the graphs were captured with
+    uint64_t n_graph_launch = 0, n_graph_capture = 0;
     bool explicit_apply = false;   // FLE_BASALT_EXPLICIT=1: the explicit apply after every layer (M2c check form) instead of the fused form
 
     // arena
@@ -224,11 +289,27 @@ struct Shadow {
     const void* dev_checked = nullptr;   // the last logits_dev pointer that was checked to be device memory of this GPU
     std::vector<int32_t> hs, hp;   // step rows (host, reused)
 
+    // S4: windows of 2..8 rows (the verification window of the MTP draft, plus the rows FLE left pending)
+    int T = 1;                     // rows of the running step (1: in place as in S2b, 2..8: window, state written only by the commit)
+    float *wg_qkv = nullptr, *wg_hh = nullptr, *wg_gate = nullptr, *wg_beta = nullptr;   // per GDN layer: [MT][C], [MT][C], [MT][HV], [MT][HV]
+    int32_t *d_nkeep = nullptr, *d_cpos = nullptr;
+    float* ple_hist0 = nullptr;    // PLE history before the window (a commit with n_keep = 0 restores it)
+    int n_gdn = 0, n_qsa = 0;
+    int win_rows = 0;              // rows of the uncommitted window: GDN / conv / PLE state is the one BEFORE them, K/V and the indexer already hold them
+    int win_pos0 = 0;
+    K::GdnCommitLayers cga;
+    K::QsaCommitLayers cqa;
+    std::vector<int32_t> hcp, hnk;
+    uint64_t n_window = 0, n_commit = 0, n_commit_partial = 0;
+    double ms_window = 0, ms_commit = 0;
+
     ~Shadow() {
         cudaSetDevice(gpu);
         auto fr = [](void* p) { if (p) cudaFree(p); };
         fr(gdn); fr(raw32); fr(dummy);
-        for (auto& x : q) { fr(x.k_q); fr(x.v_q); fr(x.k_scale); fr(x.v_scale); fr(x.page_table); fr(x.idx_tail); fr(x.idx_dead); fr(x.idx_pooled); fr(x.idx_block_pos); }
+        fr(wg_qkv); fr(wg_hh); fr(wg_gate); fr(wg_beta); fr(d_nkeep); fr(d_cpos); fr(ple_hist0); fr(d_pos0);
+        for (auto& g : gexec) if (g) cudaGraphExecDestroy(g);
+        for (auto& x : q) { fr(x.k_q); fr(x.v_q); fr(x.k_scale); fr(x.v_scale); fr(x.page_table); fr(x.idx_tail); fr(x.idx_dead); fr(x.idx_pooled); fr(x.idx_block_pos); fr(x.w_raw); fr(x.w_snap); }
         for (void* p : {(void*) R, (void*) inj, (void*) inj2, (void*) inj3, (void*) mixed, (void*) mixed2, (void*) mixed3, (void*) lo, (void*) rs, (void*) xn, (void*) bo,
                         (void*) z, (void*) logits, (void*) sh_g, (void*) wts, (void*) parts, (void*) shared, (void*) moe_out, (void*) sh_gate, (void*) sh_up, (void*) qkv,
                         (void*) hh, (void*) gate, (void*) beta, xq, nat_xq, scratch, (void*) ids, (void*) plan, (void*) plan_err, (void*) qfull, (void*) qcur, (void*) kcur,
@@ -237,7 +318,7 @@ struct Shadow {
                         (void*) ple_norm, (void*) ple_conv, ple_scratch, (void*) head_mixed, (void*) head_logits, (void*) zero, (void*) ple_snap, (void*) ple_win})
             fr(p);
         for (cudaStream_t s : {cs, qs[0], qs[1], qs[2], side}) if (s) cudaStreamDestroy(s);
-        for (cudaEvent_t e : {qev[0], qev[1], qev[2], qev[3], qev[4], ev_pair, ev_join}) if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : {qev[0], qev[1], qev[2], qev[3], qev[4], ev_pair, ev_join, ev_t0, ev_t1}) if (e) cudaEventDestroy(e);
     }
 };
 
@@ -276,6 +357,8 @@ Shadow* make_shadow(fle_basalt_ctx* ctx) {
     for (auto& e : s.qev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&s.ev_pair, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&s.ev_join, cudaEventDisableTiming));
+    CK(cudaEventCreate(&s.ev_t0));
+    CK(cudaEventCreate(&s.ev_t1));
 
     s.max_cells = ((ctx->n_cells + 7) / 4) * 4 + 8;
     s.n_pages = s.max_cells / 4;
@@ -338,6 +421,33 @@ Shadow* make_shadow(fle_basalt_ctx* ctx) {
         CK(cudaMemcpy(st.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice));
         st.idx_tail = dalloc_zero<float>(3 * ID); st.idx_dead = dalloc_zero<float>(ID);
         st.idx_pooled = dalloc_zero<float>((size_t) (s.max_cells / 4 + 2) * ID); st.idx_block_pos = dalloc_zero<int32_t>(4);
+        st.w_raw = dalloc_zero<float>((size_t) ID * MT); st.w_snap = dalloc_zero<float>(3 * ID);
+    }
+    // S4: window buffers per GDN layer (the commit replays them), commit arguments
+    s.n_gdn = n_gdn; s.n_qsa = n_qsa;
+    s.wg_qkv = dalloc_zero<float>((size_t) MT * C * std::max(n_gdn, 1)); s.wg_hh = dalloc_zero<float>((size_t) MT * C * std::max(n_gdn, 1));
+    s.wg_gate = dalloc_zero<float>((size_t) MT * HV * std::max(n_gdn, 1)); s.wg_beta = dalloc_zero<float>((size_t) MT * HV * std::max(n_gdn, 1));
+    s.d_nkeep = dalloc_zero<int32_t>(4); s.d_cpos = dalloc_zero<int32_t>(MT);
+    s.ple_hist0 = dalloc_zero<float>(PLE_HIST_FLOATS);
+    s.d_pos0 = dalloc_zero<int32_t>(4);
+    s.h_pos0.assign(4, 0);
+    s.use_graph = std::getenv("FLE_BASALT_GRAPH") == nullptr || std::strcmp(std::getenv("FLE_BASALT_GRAPH"), "0") != 0;
+    s.hcp.assign(MT, -1); s.hnk.assign(1, 0);
+    {
+        K::GdnCommitLayers& g = s.cga;
+        g.state = s.gdn; g.h = s.wg_hh; g.qkv = s.wg_qkv; g.gate = s.wg_gate; g.beta = s.wg_beta;
+        g.state_stride = GDN_FLOATS; g.h_stride = (size_t) MT * C; g.gb_stride = (size_t) MT * HV;
+        g.C = C; g.h_k = HK; g.h_v = HV; g.n_layers = n_gdn; g.n_keep = s.d_nkeep;
+        K::QsaCommitLayers& a = s.cqa;
+        a.pos = s.d_cpos; a.rope_pos = nullptr; a.rope_stride = 0; a.epsilon = EPS; a.n_tok = 0; a.n_layers = n_qsa;
+        for (int il = 0; il < NL; ++il) {
+            if (!W.layers[il].qsa) continue;
+            const Qst& st = s.q[il];
+            K::QsaCommitLayer& q = a.layer[s.qi[il]];
+            q.raw = st.w_raw; q.tail_snap = st.w_snap; q.gamma = W.layers[il].ik_norm;
+            q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
+            q.max_cells = (int) s.max_cells; q.pooled_stride = ID;
+        }
     }
     CK(cudaDeviceSynchronize());
     return up.release();
@@ -352,7 +462,7 @@ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int 
 
 void apply_pending(Shadow& c, const HcHalf& W) {
     K::HcFusedArgs h;
-    h.n_embd = N; h.T = 1; h.R = c.R; h.R_out = c.R; h.apply = true; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
+    h.n_embd = N; h.T = c.T; h.R = c.R; h.R_out = c.R; h.apply = true; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
     h.w_norm = W.norm;
     h.w_down = (const uint16_t*) W.down.key; h.w_up = (const uint16_t*) W.up.key; h.w_inject = (const uint16_t*) W.inject.key;
     h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj3; h.mixed = c.mixed3; h.xn = c.xn;
@@ -360,28 +470,35 @@ void apply_pending(Shadow& c, const HcHalf& W) {
 }
 
 void gdn_mid(Shadow& c, const Layer& L, int il) {
+    const int T = c.T;
     K::MidChainArgs ma;
-    ma.T = 1; ma.xq = c.xq; ma.wq = L.wq; ma.wz = L.wz; ma.wo = L.wo;
+    ma.T = T; ma.xq = c.xq; ma.wq = L.wq; ma.wz = L.wz; ma.wo = L.wo;
     ma.type_q = ma.type_z = ma.type_o = kQ8_0;
     K::DecRecArgs& ra = ma.rec;
-    ra.state = c.gdn + GDN_FLOATS * c.gi[il]; ra.qkv = c.qkv; ra.conv_w = L.conv_w; ra.x = c.mixed;
+    // T = 1: in place (state and conv history are written by the step).  T > 1: a window with its own rows per layer, the commit replays them over the first n_keep rows
+    ra.state = c.gdn + GDN_FLOATS * c.gi[il]; ra.qkv = T > 1 ? c.wg_qkv + (size_t) MT * C * c.gi[il] : c.qkv; ra.conv_w = L.conv_w; ra.x = c.mixed;
     ra.w_alpha = L.w_alpha; ra.w_beta = L.w_beta; ra.dt = L.dt; ra.ssm_a = L.ssm_a; ra.z = c.z; ra.gamma = L.gamma;
-    ra.h = c.hh; ra.gate = c.gate; ra.beta = c.beta; ra.yq = c.xq;
+    ra.h = T > 1 ? c.wg_hh + (size_t) MT * C * c.gi[il] : c.hh;
+    ra.gate = T > 1 ? c.wg_gate + (size_t) MT * HV * c.gi[il] : c.gate;
+    ra.beta = T > 1 ? c.wg_beta + (size_t) MT * HV * c.gi[il] : c.beta;
+    ra.yq = c.xq;
     ra.C = C; ra.n_embd = N; ra.h_k = HK; ra.h_v = HV; ra.eps = EPS; ra.gate_act = K::GdnGate::Sigmoid;
-    ma.bo = c.bo; ma.out = K::mid_chain_out_exact(kQ8_0, L.wo, ZV, N); ma.in_place = true; ma.ord = 0;
+    ma.bo = c.bo; ma.out = K::mid_chain_out_exact(kQ8_0, L.wo, ZV, N); ma.in_place = (T == 1); ma.ord = 0;
     K::mid_chain(ma, c.cs);
     if (!ma.out) {
-        if (K::dense_tc_supported(kQ8_0, ZV, N, L.wo)) K::dense_tc(kQ8_0, L.wo, c.xq, c.bo, ZV, N, 1, c.cs);
-        else K::native_mmvq(kQ8_0, L.wo, c.xq, c.bo, ZV, N, 1, c.cs);
+        if (K::dense_tc_supported(kQ8_0, ZV, N, L.wo)) K::dense_tc(kQ8_0, L.wo, c.xq, c.bo, ZV, N, T, c.cs);
+        else K::native_mmvq(kQ8_0, L.wo, c.xq, c.bo, ZV, N, T, c.cs);
     }
 }
 
 void qsa_mid(Shadow& c, const Layer& QA, int il) {
-    const int T = 1;
+    const int T = c.T;
     const K::QsaShapes& S = c.S;
     const K::RopeScaling& rs_ = K::rope_scaling();
     const Qst& st = c.q[il];
     cudaStream_t cs = c.cs;
+    float* const raw = T > 1 ? st.w_raw : c.idx_raw;           // the indexer's raw keys of the window rows (the commit re-appends the kept ones)
+    float* const snap = T > 1 ? st.w_snap : c.tail_snap;
     CK(cudaEventRecord(c.qev[0], cs));
     for (cudaStream_t q : c.qs) CK(cudaStreamWaitEvent(q, c.qev[0], 0));
     K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, QA.iq_proj, c.qidx, IQ * ID, N, IQ * ID, T, c.qs[1]);
@@ -398,13 +515,13 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
         K::QsaDecKvPost kp;
         kp.kcur = c.kcur; kp.vcur = c.vcur; kp.pos_k = c.pos + MT * NH; kp.k_norm = QA.k_norm; kp.steps = c.step;
         kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale; kp.page_table = st.page_table;
-        kp.idx_raw = c.idx_raw; kp.idx_k_norm = QA.ik_norm;
+        kp.idx_raw = raw; kp.idx_k_norm = QA.ik_norm;
         kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = ID;
-        kp.block_pos = st.idx_block_pos; kp.tail_snap = c.tail_snap;
+        kp.block_pos = st.idx_block_pos; kp.tail_snap = snap;
         kp.max_cells = (int) c.max_cells; kp.eps = EPS;
         return kp;
     };
-    K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, QA.ik_proj, c.idx_raw, ID, N, ID, T, c.qs[2]);
+    K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, QA.ik_proj, raw, ID, N, ID, T, c.qs[2]);
     {
         K::QsaDecKvPost ia = kv_args();
         ia.part = 2;
@@ -431,12 +548,12 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     }
     CK(cudaStreamWaitEvent(cs, c.qev[3], 0));
     CK(cudaStreamWaitEvent(cs, c.qev[2], 0));
-    if (c.dbl) {   // S2b: FLE's cells at the cell index = position get this token's f16 K/V, raw indexer key and (block closes) pooled key
-        const size_t pos = (size_t) c.cur_pos;
-        kv_cell_write_kernel<<<2, 256, 0, cs>>>(c.kcur, c.vcur, (__half*) ((char*) c.fc.k[il] + pos * (size_t) c.fc.kv_row_bytes),
-                                                (__half*) ((char*) c.fc.v[il] + pos * (size_t) c.fc.kv_row_bytes));
-        const float* pooled = (pos % 4 == 3) ? st.idx_pooled + (pos / 4) * (size_t) ID : nullptr;
-        idx_cell_write_kernel<<<1, ID, 0, cs>>>(c.idx_raw, pooled, (__half*) ((char*) c.fc.idx[il] + pos * (size_t) c.fc.idx_row_bytes));
+    if (c.dbl) {   // S2b: FLE's cells at the cell index = position get this token's f16 K/V, raw indexer key and (block closes) pooled key (S4: every row of the window).  The position is read
+                   // from the device word d_pos0, so the chain can be captured in a CUDA graph (only FLE's cache base pointers are baked in)
+        for (int t = 0; t < T; ++t) {
+            kv_cell_write_dev_kernel<<<2, 256, 0, cs>>>(c.kcur + (size_t) t * NKV * HD, c.vcur + (size_t) t * NKV * HD, (char*) c.fc.k[il], (char*) c.fc.v[il], (long long) c.fc.kv_row_bytes, c.d_pos0, t);
+            idx_cell_write_dev_kernel<<<1, ID, 0, cs>>>(raw + (size_t) t * ID, st.idx_pooled, (char*) c.fc.idx[il], (long long) c.fc.idx_row_bytes, c.d_pos0, t);
+        }
         CK(cudaGetLastError());
     }
     {
@@ -450,9 +567,10 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
 
 void ffn_part(Shadow& c, const Layer& L, bool combine) {
     cudaStream_t cs = c.cs;
+    const int T = c.T;
     {
         K::HcFusedArgs h;
-        h.n_embd = N; h.T = 1; h.R = c.R; h.R_out = c.R; h.apply = true;
+        h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = true;
         h.bo_prev = c.bo; h.inj_prev = c.inj;
         h.w_norm = L.ffn.norm;
         h.w_down = (const uint16_t*) L.ffn.down.key; h.w_up = (const uint16_t*) L.ffn.up.key; h.w_inject = (const uint16_t*) L.ffn.inject.key;
@@ -460,50 +578,60 @@ void ffn_part(Shadow& c, const Layer& L, bool combine) {
         h.next_early = false;
         K::hc_fused_read(h, cs);
     }
-    K::bf16_gemv_fp32_mmvf_pair(c.mixed2, N, L.router, c.logits, NE, NE, L.shexp_gate, c.sh_g, 1, 1, N, 1, cs);
+    K::bf16_gemv_fp32_mmvf_pair(c.mixed2, N, L.router, c.logits, NE, NE, L.shexp_gate, c.sh_g, 1, 1, N, T, cs);
     CK(cudaEventRecord(c.ev_pair, cs));
     {
         K::ResidentPlanArgs pa;
         pa.res = L.experts.res; pa.n_expert = NE; pa.cache_base = L.experts.gate; pa.slot_off = L.experts.slot_off;
         pa.blob = (long long) L.experts.g_stride; pa.plan = c.plan; pa.capx = c.capx; pa.plan_err = c.plan_err;
-        K::native_router_plan(c.logits, c.ids, c.wts, 1, NE, KT, true, pa, cs);
+        K::native_router_plan(c.logits, c.ids, c.wts, T, NE, KT, true, pa, cs);
     }
     CK(cudaStreamWaitEvent(c.side, c.ev_pair, 0));
-    K::shared_expert_multi(1, c.mixed2, L.shexp, nullptr, c.sh_gate, c.sh_up, c.sh_g, c.shared, N, 512, c.side, nullptr);
+    K::shared_expert_multi(T, c.mixed2, L.shexp, nullptr, c.sh_gate, c.sh_up, c.sh_g, c.shared, N, 512, c.side, nullptr);
     CK(cudaEventRecord(c.ev_join, c.side));
-    K::quantize_q8_1_rows(c.mixed2, 1, N, c.nat_xq, cs);
+    K::quantize_q8_1_rows(c.mixed2, T, N, c.nat_xq, cs);
     {
         const int32_t* p_counts = c.plan;
         const int32_t* p_start = c.plan + 4;
         const int32_t* p_dst = p_start + c.capx + 1;
         const int32_t* p_tok = p_dst + c.capx;
         const unsigned long long* p_ptr = (const unsigned long long*) (c.plan + c.ptr_off);
-        K::native_expert_grouped(L.experts.L, p_ptr, p_start, p_counts, p_dst, p_tok, KT, KT, c.nat_xq, c.scratch, c.parts, cs, 0);
+        K::native_expert_grouped(L.experts.L, p_ptr, p_start, p_counts, p_dst, p_tok, KT * T, KT * T, c.nat_xq, c.scratch, c.parts, cs, 0);
     }
     CK(cudaStreamWaitEvent(cs, c.ev_join, 0));
-    if (combine) K::native_moe_combine_multi(c.parts, c.wts, c.shared, c.moe_out, N, KT, 1, cs);
+    if (combine) K::native_moe_combine_multi(c.parts, c.wts, c.shared, c.moe_out, N, KT, T, cs);
 }
 
 void run_step(Shadow& c) {
     const Weights& W = *c.W;
     cudaStream_t cs = c.cs;
-    K::broadcast_streams(c.emb, c.R, N, HC, 1, cs);
+    const int T = c.T;
+    const bool expl = c.explicit_apply && T == 1;   // the explicit apply is a T = 1 check form; windows always use the fused form
+    K::broadcast_streams(c.emb, c.R, N, HC, T, cs);
     bool pending = false;
     for (int il = 0; il < NL; ++il) {
         const Layer& L = W.layers[il];
-        if (il == 1) {   // PLE on R after layer 0 (explicit apply), the result replaces R
+        if (il == 1 && T == 1) {   // PLE on R after layer 0 (explicit apply), the result replaces R
             if (pending) { apply_pending(c, W.layers[0].attn); pending = false; }
             K::PleOut po;
             po.gate = c.ple_gate; po.gated = c.ple_gated; po.normalized = c.ple_norm; po.conv = c.ple_conv; po.result = c.R;
             po.key = c.ple_key; po.value = c.ple_value;
             K::ple_block(c.ple_emb, c.R, c.ple_hist, W.ple1, po, c.ple_scratch, cs);
             K::ple_history_advance(c.ple_hist, c.ple_norm, cs);
+        } else if (il == 1) {   // PLE window (T rows): layer 0's pending write is applied inside native_ple_window; the history advances over all rows, hist_snap keeps the state after each
+            K::ple_key_rows(c.ple_emb, T, W.ple1, c.ple_key, c.ple_scratch, cs);
+            K::bf16_gemv_fp32_mmvf_multi(c.ple_emb, N, W.ple1.value_bf16, c.ple_value, N, N, N, T, cs);
+            K::PleWindowArgs pa;
+            pa.R = c.R; pa.block_out = c.moe_out; pa.inject = c.inj2; pa.key = c.ple_key; pa.value = c.ple_value;
+            pa.history = c.ple_hist; pa.hist_snap = c.ple_snap; pa.scratch = c.ple_win; pa.T = T;
+            K::native_ple_window(pa, W.ple1, cs);
+            pending = false;
         }
         {
             K::HcFusedArgs h;
-            h.n_embd = N; h.T = 1; h.R = c.R; h.R_out = c.R; h.apply = pending;
+            h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending;
             h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
-            if (pending && !c.explicit_apply) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+            if (pending && !expl && T == 1) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
             h.w_norm = L.attn.norm;
             h.w_down = (const uint16_t*) L.attn.down.key; h.w_up = (const uint16_t*) L.attn.up.key; h.w_inject = (const uint16_t*) L.attn.inject.key;
             h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj; h.mixed = c.mixed; h.xn = c.xn; h.xq = c.xq;
@@ -513,22 +641,22 @@ void run_step(Shadow& c) {
         pending = false;
         if (L.qsa) qsa_mid(c, L, il);
         else gdn_mid(c, L, il);
-        const bool combine = c.explicit_apply || il == 0;   // T = 1: the next read forms the combine from the parts (c_parts)
+        const bool combine = expl || il == 0 || T > 1;   // T = 1: the next read forms the combine from the parts (c_parts); windows combine in the layer
         ffn_part(c, L, combine);
         pending = true;
-        if (c.explicit_apply) { apply_pending(c, L.attn); pending = false; }
+        if (expl) { apply_pending(c, L.attn); pending = false; }
     }
     {
         K::HcFusedArgs h;
-        h.n_embd = N; h.T = 1; h.R = c.R; h.R_out = c.R; h.apply = pending; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
-        if (pending) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+        h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
+        if (pending && T == 1) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
         h.w_norm = W.head.hc.norm;
         h.w_down = (const uint16_t*) W.head.hc.down.key; h.w_up = (const uint16_t*) W.head.hc.up.key;
         h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.mixed = c.head_mixed; h.xn = c.xn;
         K::hc_fused_read(h, cs);
     }
-    K::native_quantize_q8_1(c.head_mixed, c.xq, N, 1, cs);
-    K::native_mmvq(kQ8_0, W.head.w, c.xq, c.head_logits, N, VOCAB, 1, cs);
+    K::native_quantize_q8_1(c.head_mixed, c.xq, N, T, cs);
+    K::native_mmvq(kQ8_0, W.head.w, c.xq, c.head_logits, N, VOCAB, T, cs);
 }
 
 double now_ms() {
@@ -593,7 +721,8 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_
                 if (cells->s[il] == nullptr || cells->r[il] == nullptr) return fail("handover: GDN row missing, layer " + std::to_string(il));
                 float* st = s.gdn + GDN_FLOATS * s.gi[il];
                 k_gdn_transpose((const float*) cells->s[il], st, s.cs);
-                CK(cudaMemcpyAsync(st + GDN_S_FLOATS, cells->r[il], (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
+                if (cells->replay) k_hist_from_replay(cells->r[il], st + GDN_S_FLOATS, C, 3, s.cs);
+                else CK(cudaMemcpyAsync(st + GDN_S_FLOATS, cells->r[il], (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
             } else {
                 if (cells->k[il] == nullptr || cells->v[il] == nullptr || cells->idx[il] == nullptr) return fail("handover: QSA cells missing, layer " + std::to_string(il));
                 Qst& q = s.q[il];
@@ -611,10 +740,12 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_
             }
         }
         if (cells->ple_hist == nullptr) return fail("handover: PLE history missing");
-        CK(cudaMemcpyAsync(s.ple_hist, cells->ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        if (cells->replay) k_hist_from_replay(cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS / 9, 9, s.cs);
+        else CK(cudaMemcpyAsync(s.ple_hist, cells->ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
         CK(cudaStreamSynchronize(s.cs));
         CK(cudaGetLastError());
         s.valid_pos = pos;
+        s.win_rows = 0;
         s.fc = *cells;
         ++s.n_handover;
         s.ms_handover += now_ms() - t0;
@@ -657,8 +788,13 @@ int do_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a, bool replace) {
         CK(cudaMemcpyAsync(s.emb, a->embd, N * 4, cudaMemcpyHostToDevice, s.cs));
         CK(cudaMemcpyAsync(s.ple_emb, a->ple_embd, N * 4, cudaMemcpyHostToDevice, s.cs));
         CK(cudaStreamSynchronize(s.cs));   // the host rows (embd, ple_embd) belong to the caller: pinned or not, they are free after this call
+        if (s.win_rows != 0) return fail("step: an uncommitted window is open");
         s.dbl = replace;
         s.cur_pos = a->pos;
+        s.T = 1;
+        s.h_pos0[0] = a->pos;
+        s.h_pos0[1] = 0;
+        CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, s.cs));
         run_step(s);
         s.dbl = false;
         if (replace && a->logits_dev != nullptr) CK(cudaMemcpyAsync(a->logits_dev, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, s.cs));
@@ -720,6 +856,7 @@ FLE_BASALT_EXPORT int fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fl
         Shadow& s = *ctx->sh;
         CK(cudaSetDevice(s.gpu));
         if (s.valid_pos < 0) return fail("write-back: the arena holds no state");
+        if (s.win_rows != 0) return fail("write-back: an uncommitted window is open (commit first)");
         const double t0 = now_ms();
         const Weights& W = *s.W;
         for (int il = 0; il < NL; ++il) {
@@ -727,10 +864,12 @@ FLE_BASALT_EXPORT int fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fl
             if (cells->s[il] == nullptr || cells->r[il] == nullptr) return fail("write-back: GDN row missing, layer " + std::to_string(il));
             const float* st = s.gdn + GDN_FLOATS * s.gi[il];
             k_gdn_untranspose(st, (float*) cells->s[il], s.cs);
-            CK(cudaMemcpyAsync((void*) cells->r[il], st + GDN_S_FLOATS, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
+            if (cells->replay) k_hist_to_replay(st + GDN_S_FLOATS, (void*) cells->r[il], C, 3, s.cs);
+            else CK(cudaMemcpyAsync((void*) cells->r[il], st + GDN_S_FLOATS, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
         }
         if (cells->ple_hist == nullptr) return fail("write-back: PLE history missing");
-        CK(cudaMemcpyAsync((void*) cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        if (cells->replay) k_hist_to_replay(s.ple_hist, (void*) cells->ple_hist, PLE_HIST_FLOATS / 9, 9, s.cs);
+        else CK(cudaMemcpyAsync((void*) cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
         CK(cudaStreamSynchronize(s.cs));
         CK(cudaGetLastError());
         s.valid_pos = -1;
@@ -742,14 +881,231 @@ FLE_BASALT_EXPORT int fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fl
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------- S4: windows (the verification window of the MTP draft)
+// fle_basalt_window_run: n_rows = 1..8 rows of ONE sequence from the arena's valid position.  n_rows = 1 is the in-place step of S2b.  n_rows > 1 is a window:
+// GDN state / conv history / PLE history are NOT advanced (the window rows are kept per layer), K/V pools, the indexer (with its tail snapshot) and FLE's f16 cells are written
+// for every row, logits and h rows come out for the rows n_out0 .. n_rows-1.  The window stays open until fle_basalt_window_commit(n_keep) replays the first n_keep rows into the state.
+FLE_BASALT_EXPORT int fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_window_step_args* a) {
+    if (ctx == nullptr || ctx->sh == nullptr || a == nullptr || a->embd == nullptr || a->ple_embd == nullptr || a->logits_dev == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        const int T = a->n_rows;
+        if (T < 1 || T > MT || a->n_out0 < 0 || a->n_out0 >= T) return FLE_BASALT_E_ARG;
+        if (a->pos != s.valid_pos) return fail("window: the arena holds the state for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
+        if (s.win_rows != 0) return fail("window: the previous window is not committed");
+        if (a->n_vocab != VOCAB) return fail("window: n_vocab " + std::to_string(a->n_vocab) + " != 248320");
+        if (a->pos + T > s.max_cells) return fail("window: position " + std::to_string(a->pos) + " + " + std::to_string(T) + " exceeds the arena");
+        if (a->logits_dev != s.dev_checked) {
+            cudaPointerAttributes at{};
+            CK(cudaPointerGetAttributes(&at, a->logits_dev));
+            if (at.type != cudaMemoryTypeDevice || at.device != s.gpu) return fail("window: logits_dev is not device memory of the library's GPU");
+            s.dev_checked = a->logits_dev;
+        }
+        const double t0 = now_ms();
+        // every earlier kernel of the process (FLE's contexts, the draft) is done: mid_chain / hc_fused need all CTAs resident at once
+        CK(cudaDeviceSynchronize());
+        std::fill(s.hs.begin(), s.hs.end(), 0);
+        std::fill(s.hp.begin(), s.hp.end(), 0);
+        for (int t = 0; t < T; ++t) {
+            K::qsa_step_fill(s.hs.data() + (size_t) t * K::kStepCount, a->pos + t, s.S);
+            for (int h = 0; h < NH; ++h) s.hp[(size_t) t * NH + h] = a->pos + t;
+            for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + (size_t) t * NKV + h] = a->pos + t;
+            for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + (size_t) t * IQ + h] = a->pos + t;
+        }
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.emb, a->embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.ple_emb, a->ple_embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, s.cs));
+        if (T > 1) CK(cudaMemcpyAsync(s.ple_hist0, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        s.dbl = true;
+        s.cur_pos = a->pos;
+        s.T = T;
+        if (T > 1 && std::getenv("FLE_BASALT_TEST_HOG") != nullptr && (int) s.n_window == (std::getenv("FLE_BASALT_TEST_HOG_AT") != nullptr ? std::atoi(std::getenv("FLE_BASALT_TEST_HOG_AT")) : 0)) {
+            const double hog_ms = std::atof(std::getenv("FLE_BASALT_TEST_HOG"));
+            const int n_hog = std::getenv("FLE_BASALT_TEST_HOG_SMS") != nullptr ? std::atoi(std::getenv("FLE_BASALT_TEST_HOG_SMS")) : 20;
+            cudaStream_t hs_ = nullptr;
+            CK(cudaStreamCreateWithFlags(&hs_, cudaStreamNonBlocking));
+            CK(cudaFuncSetAttribute(hog_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+            hog_kernel<<<n_hog, 1024, 98304, hs_>>>((unsigned long long) (hog_ms * 1.0e6));
+            CK(cudaGetLastError());
+            std::fprintf(stderr, "fle-basalt: TEST: a kernel holds %d SMs for %.0f ms, the first window starts now\n", n_hog, hog_ms);
+        }
+        const double t_launch0 = now_ms();
+        s.h_pos0[0] = a->pos;
+        s.h_pos0[1] = a->n_out0;   // the double write skips the rows before it (FLE's own cells of the pending rows stay)
+        CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaEventRecord(s.ev_t0, s.cs));
+        {
+            // the chain as a CUDA graph per row count: the first window of a row count runs plain (lazy module loads), the second one is captured and launched, later ones launch the graph.  The pointers
+            // of FLE's caches are baked into the graph: a change of them drops all graphs.  A failed capture switches that row count back to the plain launch for good.
+            const void* sig[6] = {s.fc.k[3], s.fc.v[3], s.fc.idx[3], s.fc.k[39], s.fc.idx[39], (const void*) (intptr_t) s.fc.kv_row_bytes};
+            if (std::memcmp(sig, s.gsig, sizeof(sig)) != 0) {
+                for (auto& g : s.gexec) { if (g) cudaGraphExecDestroy(g); g = nullptr; }
+                for (int& st : s.gstate) st = st < 0 ? st : 0;
+                std::memcpy(s.gsig, sig, sizeof(sig));
+            }
+            if (s.use_graph && s.gstate[T] == 2) {
+                CK(cudaGraphLaunch(s.gexec[T], s.cs));
+                ++s.n_graph_launch;
+            } else if (s.use_graph && s.gstate[T] == 1) {
+                bool ok = false;
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(s.cs, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    bool run_ok = true;
+                    try {
+                        run_step(s);
+                    } catch (const std::exception&) {
+                        run_ok = false;
+                    }
+                    const cudaError_t e = cudaStreamEndCapture(s.cs, &g);
+                    if (run_ok && e == cudaSuccess && g != nullptr && cudaGraphInstantiateWithFlags(&s.gexec[T], g, cudaGraphInstantiateFlagUseNodePriority) == cudaSuccess) ok = true;
+                    if (g != nullptr) cudaGraphDestroy(g);
+                }
+                cudaGetLastError();   // clear a failed capture
+                if (ok) {
+                    s.gstate[T] = 2;
+                    ++s.n_graph_capture;
+                    CK(cudaGraphLaunch(s.gexec[T], s.cs));
+                } else {
+                    std::fprintf(stderr, "fle-basalt: CUDA graph capture of the %d-row chain failed; this row count runs plain\n", T);
+                    s.gstate[T] = -1;
+                    CK(cudaStreamSynchronize(s.cs));
+                    run_step(s);
+                }
+            } else {
+                run_step(s);
+                if (s.use_graph && s.gstate[T] == 0) s.gstate[T] = 1;
+            }
+        }
+        CK(cudaEventRecord(s.ev_t1, s.cs));
+        s.ms_launch += now_ms() - t_launch0;   // host time to enqueue the whole chain
+        s.dbl = false;
+        s.T = 1;
+        const int n_out = T - a->n_out0;
+        CK(cudaMemcpyAsync(a->logits_dev, s.head_logits + (size_t) a->n_out0 * VOCAB, (size_t) n_out * VOCAB * 4, cudaMemcpyDeviceToDevice, s.cs));
+        for (int j = 0; j < n_out; ++j)
+            for (int d = 0; d < 2; ++d)
+                if (a->h_rows[d][j] != nullptr) CK(cudaMemcpyAsync(a->h_rows[d][j], s.R + (size_t) (a->n_out0 + j) * D, (size_t) D * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        {
+            float ems = 0;
+            if (cudaEventElapsedTime(&ems, s.ev_t0, s.ev_t1) == cudaSuccess) s.ms_gpu += ems;
+        }
+        // a cross-block wait of mid_chain / hc_fused that ran out of its bound (a CTA could not become resident: another kernel held the SMs) sets the sticky word: never go on with it
+        if (const unsigned long long wa = K::wait_abort_code()) {
+            const std::string why = K::wait_abort_text(wa);
+            K::wait_abort_clear();
+            throw std::runtime_error("wait_abort: " + why);
+        }
+        uint32_t perr = 0;
+        CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
+        a->plan_err = (int32_t) perr;
+        if (T == 1) {
+            s.valid_pos = a->pos + 1;
+            ++s.n_step;
+        } else {
+            s.win_rows = T;
+            s.win_pos0 = a->pos;
+            ++s.n_window;
+        }
+        a->ms_step = now_ms() - t0;
+        if (T == 1) s.ms_step += a->ms_step; else s.ms_window += a->ms_step;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->valid_pos = -1; ctx->sh->win_rows = 0; ctx->sh->dbl = false; ctx->sh->T = 1; }
+        return fail(std::string("window: ") + e.what());
+    }
+}
+
+// Commit of the open window with n_keep rows (0..n_rows): GDN state and conv history replayed over the first n_keep rows (all 30 layers in one launch), the indexer restored from
+// its tail snapshot and re-appended with the kept rows (one launch), the PLE history of the last kept row.  n_keep = 0 leaves the state as it was before the window.
+FLE_BASALT_EXPORT int fle_basalt_window_commit(fle_basalt_ctx* ctx, int32_t n_keep) {
+    if (ctx == nullptr || ctx->sh == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        if (s.win_rows == 0) return fail("commit: no open window");
+        if (n_keep < 0 || n_keep > s.win_rows) return fail("commit: n_keep " + std::to_string(n_keep) + " outside 0.." + std::to_string(s.win_rows));
+        const double t0 = now_ms();
+        s.hnk[0] = n_keep;
+        for (int t = 0; t < MT; ++t) s.hcp[(size_t) t] = t < n_keep ? s.win_pos0 + t : -1;
+        CK(cudaMemcpyAsync(s.d_nkeep, s.hnk.data(), 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.d_cpos, s.hcp.data(), (size_t) MT * 4, cudaMemcpyHostToDevice, s.cs));
+        s.cqa.n_tok = s.win_rows;
+        K::gdn_commit_layers(s.cga, s.cs, 32);
+        K::native_qsa_indexer_commit_layers(s.cqa, s.S, K::rope_scaling(), s.cs);
+        if (n_keep > 0) CK(cudaMemcpyAsync(s.ple_hist, s.ple_snap + (size_t) (n_keep - 1) * PLE_HIST_FLOATS, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        else CK(cudaMemcpyAsync(s.ple_hist, s.ple_hist0, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        // no host wait: everything that follows (the next window, the write-back, the digest) runs on the same stream or synchronizes the device; a failure shows at the next synchronization
+        CK(cudaGetLastError());
+        s.valid_pos = s.win_pos0 + n_keep;
+        if (n_keep < s.win_rows) ++s.n_commit_partial;
+        s.win_rows = 0;
+        ++s.n_commit;
+        s.ms_commit += now_ms() - t0;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->valid_pos = -1; ctx->sh->win_rows = 0; }
+        return fail(std::string("commit: ") + e.what());
+    }
+}
+
+// Test aid (FLE_BASALT_DEBUG_STATE): the indexer state of the QSA layers (tail, dead, block_pos, pooled rows 0..nb+1) and the GDN state / conv history / PLE history, as floats, for
+// an equality check between "window + commit(n_keep)" and "n_keep single steps".  Host buffer `out` receives the concatenation; returns the number of floats, or a negative error.
+FLE_BASALT_EXPORT int64_t fle_basalt_state_digest(fle_basalt_ctx* ctx, float* out, int64_t cap, int32_t n_pos) {
+    if (ctx == nullptr || ctx->sh == nullptr || out == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        CK(cudaDeviceSynchronize());
+        const int nb = n_pos / 4 + 2;
+        int64_t o = 0;
+        auto get = [&](const float* d, int64_t n) {
+            if (o + n > cap) throw std::runtime_error("digest buffer too small");
+            CK(cudaMemcpy(out + o, d, (size_t) n * 4, cudaMemcpyDeviceToHost));
+            o += n;
+        };
+        for (int il = 0; il < NL; ++il) {
+            if (s.W->layers[il].qsa) {
+                const Qst& q = s.q[il];
+                get(q.idx_tail, 3 * ID);
+                get(q.idx_dead, ID);
+                get(q.idx_pooled, (int64_t) nb * ID);
+                std::vector<int32_t> bp(4);
+                CK(cudaMemcpy(bp.data(), q.idx_block_pos, 16, cudaMemcpyDeviceToHost));
+                if (o + 4 > cap) throw std::runtime_error("digest buffer too small");
+                for (int i = 0; i < 4; ++i) out[o++] = (float) bp[(size_t) i];
+            } else {
+                get(s.gdn + GDN_FLOATS * s.gi[il], (int64_t) GDN_FLOATS);
+            }
+        }
+        get(s.ple_hist, PLE_HIST_FLOATS);
+        return o;
+    } catch (const std::exception& e) {
+        return fail(std::string("digest: ") + e.what());
+    }
+}
+
 FLE_BASALT_EXPORT int fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, size_t n) {
     if (ctx == nullptr || buf == nullptr || n == 0) return FLE_BASALT_E_ARG;
     if (ctx->sh == nullptr) { std::snprintf(buf, n, "shadow: no handover yet"); return FLE_BASALT_OK; }
     const Shadow& s = *ctx->sh;
-    std::snprintf(buf, n, "arena: %lld cells, %llu handovers (mean %.2f ms), %llu steps (mean %.2f ms), %llu write-backs (mean %.2f ms), %s apply", (long long) s.max_cells,
+    std::snprintf(buf, n, "arena: %lld cells, %llu handovers (mean %.2f ms), %llu steps (mean %.2f ms), %llu write-backs (mean %.2f ms), %llu windows (mean %.2f ms), %llu commits (%llu partial, mean %.2f ms), %s apply",
+                  (long long) s.max_cells,
                   (unsigned long long) s.n_handover, s.n_handover ? s.ms_handover / s.n_handover : 0.0, (unsigned long long) s.n_step,
                   s.n_step ? s.ms_step / s.n_step : 0.0, (unsigned long long) s.n_writeback, s.n_writeback ? s.ms_writeback / s.n_writeback : 0.0,
-                  s.explicit_apply ? "explicit" : "fused");
+                  (unsigned long long) s.n_window, s.n_window ? s.ms_window / s.n_window : 0.0, (unsigned long long) s.n_commit, (unsigned long long) s.n_commit_partial,
+                  s.n_commit ? s.ms_commit / s.n_commit : 0.0, s.explicit_apply ? "explicit" : "fused");
+    {
+        const size_t l = std::strlen(buf);
+        const double nw = (double) (s.n_window + s.n_step);
+        if (l + 240 < n && nw > 0)
+            std::snprintf(buf + l, n - l, "; GPU time of the chain %.3f ms, host time to enqueue it %.3f ms (per call, mean); CUDA graphs: %llu captured, %llu launches", s.ms_gpu / nw, s.ms_launch / nw,
+                          (unsigned long long) s.n_graph_capture, (unsigned long long) s.n_graph_launch);
+    }
     return FLE_BASALT_OK;
 }
 

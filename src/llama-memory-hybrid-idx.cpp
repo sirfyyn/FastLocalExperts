@@ -190,7 +190,7 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 #ifdef FLE_BASALT_DECODE
-    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_SEQ_RM, (int) seq_id, (int) p0, (int) p1); }   // S2b/S4: lazy write-back of Basalt's state before FLE touches its memory (a cut inside an open window keeps it)
 #endif
 #line 184
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
