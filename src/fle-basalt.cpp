@@ -90,6 +90,8 @@ void load_once() {
     resolve(h, "fle_basalt_shadow_step", a.shadow_step);
     resolve(h, "fle_basalt_shadow_stats", a.shadow_stats);
     resolve(h, "fle_basalt_check_handover", a.check_handover);
+    resolve(h, "fle_basalt_replace_step", a.replace_step);
+    resolve(h, "fle_basalt_replace_writeback", a.replace_writeback);
     resolve(h, "fle_basalt_mem_info", a.mem_info);
     resolve(h, "fle_basalt_last_error", a.last_error);
     if (a.api_version() != FLE_BASALT_API_VERSION) {
@@ -109,8 +111,9 @@ void load_once() {
         return;
     }
     a.selftest_ok = true;
-    std::fprintf(stderr, "fle-basalt: loaded %s: %s; %s (decode stays on ggml%s)\n", used.c_str(), a.version(), msg,
-                 std::strcmp(std::getenv("FLE_BASALT"), "schatten") == 0 ? "; shadow mode: Basalt recomputes every T = 1 step and is compared with FLE" : "");
+    std::fprintf(stderr, "fle-basalt: loaded %s: %s; %s (%s)\n", used.c_str(), a.version(), msg,
+                 std::strcmp(std::getenv("FLE_BASALT"), "schatten") == 0 ? "shadow mode: Basalt recomputes every T = 1 step and is compared with FLE, decode stays on ggml" :
+                                                                         "replace mode: Basalt computes the decode steps with T = 1 instead of FLE's graph");
     g_api = a;
     g_ptr = &g_api;
 }

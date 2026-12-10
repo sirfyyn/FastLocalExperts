@@ -125,8 +125,39 @@ __global__ void idx_raw_f16_to_f32_kernel(const __half* __restrict__ src, long l
     dst[i] = __half2float(src[cell * ld + e]);
 }
 
+// the way back (S2b write-back): Basalt [r][h][c] (flat r*4096 + h*128 + c) -> FLE cache_s row [h][c][r] (flat h*16384 + c*128 + r)
+__global__ void gdn_state_untranspose_kernel(const float* __restrict__ src, float* __restrict__ dst) {
+    __shared__ float tile[32][33];
+    const int h = blockIdx.z, c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 32 x 8
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) tile[ty + j][tx] = src[(size_t) (r0 + ty + j) * 4096 + (size_t) h * 128 + (c0 + tx)];   // tile[r][c]
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) dst[(size_t) h * 16384 + (size_t) (c0 + ty + j) * 128 + (r0 + tx)] = tile[tx][ty + j];    // c = c0+ty+j, r = r0+tx
+}
+
+// S2b double write: the new token's K (normed and rotated, in place in kcur) and V as f16 into FLE's cell row [kv_head][256]
+__global__ void kv_cell_write_kernel(const float* __restrict__ kcur, const float* __restrict__ vcur, __half* __restrict__ k_dst, __half* __restrict__ v_dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < NKV * HD) {
+        k_dst[i] = __float2half_rn(kcur[i]);
+        v_dst[i] = __float2half_rn(vcur[i]);
+    }
+}
+
+// S2b double write: the indexer raw key (first half of FLE's cell row), and the pooled key of a block that closes (second half of the block's last cell)
+__global__ void idx_cell_write_kernel(const float* __restrict__ raw, const float* __restrict__ pooled, __half* __restrict__ dst) {
+    const int e = threadIdx.x;
+    dst[e] = __float2half_rn(raw[e]);
+    if (pooled != nullptr) dst[ID + e] = __float2half_rn(pooled[e]);
+}
+
 void k_gdn_transpose(const float* src, float* dst, cudaStream_t s) {
     gdn_state_transpose_kernel<<<dim3(4, 4, HV), dim3(32, 8), 0, s>>>(src, dst);
+}
+void k_gdn_untranspose(const float* src, float* dst, cudaStream_t s) {
+    gdn_state_untranspose_kernel<<<dim3(4, 4, HV), dim3(32, 8), 0, s>>>(src, dst);
 }
 void k_kv_to_q8(const void* k, const void* v, int ncell, int8_t* kq, int8_t* vq, uint16_t* ks, uint16_t* vs, const int32_t* table, cudaStream_t s) {
     if (ncell <= 0) return;
@@ -182,9 +213,16 @@ struct Shadow {
     float* ple_snap;               // [MT][73728]
     float* ple_win;                // 2*MT*D
 
-    int valid_pos = -1;            // position the arena was handed over for
-    uint64_t n_handover = 0, n_step = 0;
-    double ms_handover = 0, ms_step = 0;
+    int valid_pos = -1;            // position the arena is valid for (= number of tokens whose state it holds)
+    uint64_t n_handover = 0, n_step = 0, n_writeback = 0;
+    double ms_handover = 0, ms_step = 0, ms_writeback = 0;
+
+    // S2b
+    fle_basalt_cells fc{};         // FLE's cell pointers of the last hand-over (K/V/indexer rows are written there by the double write)
+    bool dbl = false;              // the running step writes the f16 cells of FLE as well
+    int cur_pos = 0;               // position of the running step
+    const void* dev_checked = nullptr;   // the last logits_dev pointer that was checked to be device memory of this GPU
+    std::vector<int32_t> hs, hp;   // step rows (host, reused)
 
     ~Shadow() {
         cudaSetDevice(gpu);
@@ -280,6 +318,8 @@ Shadow* make_shadow(fle_basalt_ctx* ctx) {
     s.gate = dalloc_zero<float>((size_t) MT * HV); s.beta = dalloc_zero<float>((size_t) MT * HV);
     s.idx_raw = dalloc_zero<float>((size_t) ID * MT); s.tail_snap = dalloc_zero<float>(3 * ID);
     s.raw32 = dalloc_zero<float>((size_t) s.max_cells * ID);
+    s.hs.assign((size_t) MT * K::kStepCount, 0);
+    s.hp.assign((size_t) MT * (NH + NKV + IQ), 0);
 
     int n_gdn = 0, n_qsa = 0;
     for (int il = 0; il < NL; ++il) {
@@ -391,6 +431,14 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     }
     CK(cudaStreamWaitEvent(cs, c.qev[3], 0));
     CK(cudaStreamWaitEvent(cs, c.qev[2], 0));
+    if (c.dbl) {   // S2b: FLE's cells at the cell index = position get this token's f16 K/V, raw indexer key and (block closes) pooled key
+        const size_t pos = (size_t) c.cur_pos;
+        kv_cell_write_kernel<<<2, 256, 0, cs>>>(c.kcur, c.vcur, (__half*) ((char*) c.fc.k[il] + pos * (size_t) c.fc.kv_row_bytes),
+                                                (__half*) ((char*) c.fc.v[il] + pos * (size_t) c.fc.kv_row_bytes));
+        const float* pooled = (pos % 4 == 3) ? st.idx_pooled + (pos / 4) * (size_t) ID : nullptr;
+        idx_cell_write_kernel<<<1, ID, 0, cs>>>(c.idx_raw, pooled, (__half*) ((char*) c.fc.idx[il] + pos * (size_t) c.fc.idx_row_bytes));
+        CK(cudaGetLastError());
+    }
     {
         K::QsaAttnPools pools;
         pools.page_table = st.page_table;
@@ -497,10 +545,42 @@ int fail(const std::string& s) {
 
 }  // namespace
 
+namespace {
+// Diagnostic (FLE_BASALT_CHECKPOOL=1): Basalt's pooled keys of the closed blocks (built from the raw keys at the hand-over) against the pooled keys FLE's own graph wrote
+// (second half of the last cell of each block, f16).  S2b writes Basalt's pooled key into that place when a block closes, so the two must be the same quantity.
+void pool_diag(Shadow& s, const fle_basalt_cells& cells, int pos) {
+    const int nb = pos / 4;
+    double worst_abs = 0, worst_ref = 0, sum_d2 = 0, sum_r2 = 0;
+    for (int il = 0; il < NL; ++il) {
+        if (!s.W->layers[il].qsa) continue;
+        std::vector<float> bp((size_t) nb * ID);
+        CK(cudaMemcpy(bp.data(), s.q[il].idx_pooled, bp.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<__half> fp((size_t) nb * ID);
+        CK(cudaMemcpy2D(fp.data(), ID * 2, (const char*) cells.idx[il] + 3 * (size_t) cells.idx_row_bytes + ID * 2, 4 * (size_t) cells.idx_row_bytes, ID * 2, (size_t) nb, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < bp.size(); ++i) {
+            const double f = __half2float(fp[i]), b = bp[i];
+            worst_abs = std::max(worst_abs, std::fabs(f - b));
+            worst_ref = std::max(worst_ref, std::fabs(f));
+            sum_d2 += (f - b) * (f - b);
+            sum_r2 += f * f;
+        }
+    }
+    std::fprintf(stderr, "fle-basalt: pooled-key check at position %d (%d blocks x 10 layers): max |FLE - Basalt| = %.5f (max |FLE| = %.3f), relative L2 = %.3e\n", pos, nb, worst_abs, worst_ref,
+                 std::sqrt(sum_d2 / std::max(sum_r2, 1e-30)));
+}
+}  // namespace
+
 FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_basalt_cells* cells) {
     if (ctx == nullptr || ctx->w == nullptr || cells == nullptr || cells->pos < 0) return FLE_BASALT_E_ARG;
     try {
-        if (ctx->sh == nullptr) ctx->sh = make_shadow(ctx);
+        if (ctx->sh == nullptr) {
+            size_t f0 = 0, f1 = 0, tot = 0;
+            CK(cudaSetDevice(ctx->gpu));
+            cudaMemGetInfo(&f0, &tot);
+            ctx->sh = make_shadow(ctx);
+            cudaMemGetInfo(&f1, &tot);
+            std::fprintf(stderr, "fle-basalt: arena and window buffers for %lld cells: %.1f MiB device memory\n", (long long) ctx->n_cells, ((double) f0 - (double) f1) / 1048576.0);
+        }
         Shadow& s = *ctx->sh;
         CK(cudaSetDevice(s.gpu));
         if (cells->pos + 1 > s.max_cells) return fail("handover: position " + std::to_string(cells->pos) + " exceeds the arena (" + std::to_string(s.max_cells) + " cells)");
@@ -535,50 +615,130 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_
         CK(cudaStreamSynchronize(s.cs));
         CK(cudaGetLastError());
         s.valid_pos = pos;
+        s.fc = *cells;
         ++s.n_handover;
         s.ms_handover += now_ms() - t0;
+        if (pos >= 8 && std::getenv("FLE_BASALT_CHECKPOOL") != nullptr && s.n_handover <= 3) pool_diag(s, *cells, pos);
         return FLE_BASALT_OK;
     } catch (const std::exception& e) {
         return fail(std::string("handover: ") + e.what());
     }
 }
 
-FLE_BASALT_EXPORT int fle_basalt_shadow_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a) {
-    if (ctx == nullptr || ctx->sh == nullptr || a == nullptr || a->embd == nullptr || a->ple_embd == nullptr || a->logits == nullptr) return FLE_BASALT_E_ARG;
+namespace {
+
+// One decode step T = 1.  replace == false: S2a shadow (logits to the host buffer, the arena is spent afterwards).  replace == true: S2b (the arena stays valid for pos + 1,
+// the logits go to a device pointer when given, FLE's f16 cells are written as well).
+int do_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a, bool replace) {
+    if (ctx == nullptr || ctx->sh == nullptr || a == nullptr || a->embd == nullptr || a->ple_embd == nullptr) return FLE_BASALT_E_ARG;
+    if (a->logits == nullptr && a->logits_dev == nullptr && !replace) return FLE_BASALT_E_ARG;
     try {
         Shadow& s = *ctx->sh;
         CK(cudaSetDevice(s.gpu));
-        if (a->pos != s.valid_pos) return fail("step: the arena was handed over for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
+        if (a->pos != s.valid_pos) return fail("step: the arena holds the state for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
         if (a->n_vocab != VOCAB) return fail("step: n_vocab " + std::to_string(a->n_vocab) + " != 248320");
-        const double t0 = now_ms();
-        // step rows (T = 1): the position of the token
-        {
-            std::vector<int32_t> hs((size_t) MT * K::kStepCount, 0), hp((size_t) MT * (NH + NKV + IQ), 0);
-            K::qsa_step_fill(hs.data(), a->pos, s.S);
-            for (int h = 0; h < NH; ++h) hp[(size_t) h] = a->pos;
-            for (int h = 0; h < NKV; ++h) hp[(size_t) MT * NH + h] = a->pos;
-            for (int h = 0; h < IQ; ++h) hp[(size_t) MT * (NH + NKV) + h] = a->pos;
-            CK(cudaMemcpyAsync(s.step, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, s.cs));
-            CK(cudaMemcpyAsync(s.pos, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice, s.cs));
-            CK(cudaStreamSynchronize(s.cs));   // the host vectors die here
+        if (replace && (a->pos + 1 > s.max_cells)) return fail("step: position " + std::to_string(a->pos) + " exceeds the arena");
+        if (replace && a->logits_dev != nullptr && a->logits_dev != s.dev_checked) {
+            cudaPointerAttributes at{};
+            CK(cudaPointerGetAttributes(&at, a->logits_dev));
+            if (at.type != cudaMemoryTypeDevice || at.device != s.gpu) return fail("step: logits_dev is not device memory of the library's GPU");
+            s.dev_checked = a->logits_dev;
         }
+        const double t0 = now_ms();
+        // step rows (T = 1): the position of the token (host vectors are members, the copies from pageable memory are staged before the call returns)
+        std::fill(s.hs.begin(), s.hs.end(), 0);
+        std::fill(s.hp.begin(), s.hp.end(), 0);
+        K::qsa_step_fill(s.hs.data(), a->pos, s.S);
+        for (int h = 0; h < NH; ++h) s.hp[(size_t) h] = a->pos;
+        for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + h] = a->pos;
+        for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + h] = a->pos;
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, s.cs));
         CK(cudaMemcpyAsync(s.emb, a->embd, N * 4, cudaMemcpyHostToDevice, s.cs));
         CK(cudaMemcpyAsync(s.ple_emb, a->ple_embd, N * 4, cudaMemcpyHostToDevice, s.cs));
-        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaStreamSynchronize(s.cs));   // the host rows (embd, ple_embd) belong to the caller: pinned or not, they are free after this call
+        s.dbl = replace;
+        s.cur_pos = a->pos;
         run_step(s);
-        CK(cudaMemcpyAsync(a->logits, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost, s.cs));
+        s.dbl = false;
+        if (replace && a->logits_dev != nullptr) CK(cudaMemcpyAsync(a->logits_dev, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, s.cs));
+        else if (a->logits != nullptr) CK(cudaMemcpyAsync(a->logits, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost, s.cs));
         CK(cudaStreamSynchronize(s.cs));
         CK(cudaGetLastError());
         uint32_t perr = 0;
         CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
         a->plan_err = (int32_t) perr;
-        s.valid_pos = -1;   // the arena now holds Basalt's own step: the next step needs a new handover
+        if (replace && s.n_step < 3 && std::getenv("FLE_BASALT_CHECKKV") != nullptr) {
+            // the double write against Basalt's own int8 row of the same position: FLE's f16 cell must equal the dequantized pool row up to the int8 rounding (< 1 %)
+            for (int il : {3, 39}) {
+                const Qst& q = s.q[il];
+                const int pg = a->pos / 4, ps = a->pos % 4;
+                std::vector<__half> fk(512), fv(512);
+                CK(cudaMemcpy(fk.data(), (const char*) s.fc.k[il] + (size_t) a->pos * (size_t) s.fc.kv_row_bytes, 1024, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(fv.data(), (const char*) s.fc.v[il] + (size_t) a->pos * (size_t) s.fc.kv_row_bytes, 1024, cudaMemcpyDeviceToHost));
+                double dk = 0, nk = 0, dv = 0, nv = 0;
+                for (int h = 0; h < NKV; ++h) {
+                    const size_t row = ((size_t) pg * NKV + h) * 4 + ps;
+                    std::vector<int8_t> kq(256), vq(256);
+                    uint16_t ksc[4], vsc[4];
+                    CK(cudaMemcpy(kq.data(), q.k_q + row * 256, 256, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(vq.data(), q.v_q + row * 256, 256, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(ksc, q.k_scale + row * 4, 8, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(vsc, q.v_scale + row * 4, 8, cudaMemcpyDeviceToHost));
+                    for (int e = 0; e < 256; ++e) {
+                        const float kd = (float) kq[e] * __half2float(__ushort_as_half(ksc[e / 64])), vd = (float) vq[e] * __half2float(__ushort_as_half(vsc[e / 64]));
+                        const float kf = __half2float(fk[h * 256 + e]), vf = __half2float(fv[h * 256 + e]);
+                        dk += (double) (kd - kf) * (kd - kf); nk += (double) kf * kf;
+                        dv += (double) (vd - vf) * (vd - vf); nv += (double) vf * vf;
+                    }
+                }
+                std::fprintf(stderr, "fle-basalt: double-write check at position %d, layer %d: FLE f16 cell vs Basalt int8 row: K rel. L2 %.3e, V rel. L2 %.3e\n", a->pos, il,
+                             std::sqrt(dk / std::max(nk, 1e-30)), std::sqrt(dv / std::max(nv, 1e-30)));
+            }
+        }
+        s.valid_pos = replace ? a->pos + 1 : -1;   // replace: the arena holds the state after this token; shadow: it holds Basalt's own step, the next one needs a new hand-over
         ++s.n_step;
         a->ms_step = now_ms() - t0;
         s.ms_step += a->ms_step;
         return FLE_BASALT_OK;
     } catch (const std::exception& e) {
+        if (ctx->sh) ctx->sh->valid_pos = -1;
         return fail(std::string("step: ") + e.what());
+    }
+}
+
+}  // namespace
+
+FLE_BASALT_EXPORT int fle_basalt_shadow_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a) { return do_step(ctx, a, false); }
+FLE_BASALT_EXPORT int fle_basalt_replace_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a) { return do_step(ctx, a, true); }
+
+// S2b write-back: Basalt's arena -> FLE's recurrent row (GDN state transposed back, conv history, PLE history of layer 1).  K/V and the indexer need nothing:
+// FLE's f16 cells were written at every step.  Afterwards FLE owns the state again and the arena is no longer valid.
+FLE_BASALT_EXPORT int fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fle_basalt_cells* cells) {
+    if (ctx == nullptr || ctx->sh == nullptr || cells == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        if (s.valid_pos < 0) return fail("write-back: the arena holds no state");
+        const double t0 = now_ms();
+        const Weights& W = *s.W;
+        for (int il = 0; il < NL; ++il) {
+            if (W.layers[il].qsa) continue;
+            if (cells->s[il] == nullptr || cells->r[il] == nullptr) return fail("write-back: GDN row missing, layer " + std::to_string(il));
+            const float* st = s.gdn + GDN_FLOATS * s.gi[il];
+            k_gdn_untranspose(st, (float*) cells->s[il], s.cs);
+            CK(cudaMemcpyAsync((void*) cells->r[il], st + GDN_S_FLOATS, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
+        }
+        if (cells->ple_hist == nullptr) return fail("write-back: PLE history missing");
+        CK(cudaMemcpyAsync((void*) cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        s.valid_pos = -1;
+        ++s.n_writeback;
+        s.ms_writeback += now_ms() - t0;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        return fail(std::string("write-back: ") + e.what());
     }
 }
 
@@ -586,9 +746,10 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, si
     if (ctx == nullptr || buf == nullptr || n == 0) return FLE_BASALT_E_ARG;
     if (ctx->sh == nullptr) { std::snprintf(buf, n, "shadow: no handover yet"); return FLE_BASALT_OK; }
     const Shadow& s = *ctx->sh;
-    std::snprintf(buf, n, "shadow arena: %lld cells, %llu handovers (mean %.2f ms), %llu steps (mean %.2f ms), %s apply", (long long) s.max_cells,
+    std::snprintf(buf, n, "arena: %lld cells, %llu handovers (mean %.2f ms), %llu steps (mean %.2f ms), %llu write-backs (mean %.2f ms), %s apply", (long long) s.max_cells,
                   (unsigned long long) s.n_handover, s.n_handover ? s.ms_handover / s.n_handover : 0.0, (unsigned long long) s.n_step,
-                  s.n_step ? s.ms_step / s.n_step : 0.0, s.explicit_apply ? "explicit" : "fused");
+                  s.n_step ? s.ms_step / s.n_step : 0.0, (unsigned long long) s.n_writeback, s.n_writeback ? s.ms_writeback / s.n_writeback : 0.0,
+                  s.explicit_apply ? "explicit" : "fused");
     return FLE_BASALT_OK;
 }
 
@@ -614,6 +775,13 @@ FLE_BASALT_EXPORT int fle_basalt_check_handover(int gpu, char* msg, size_t msg_l
             CK(cudaStreamSynchronize(st));
             CK(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost));
             if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) ++bad;
+            // 1b. the way back (S2b write-back): untranspose(transpose(x)) == x, bit for bit
+            float* d_back = dalloc_zero<float>(GDN_S_FLOATS);
+            k_gdn_untranspose(d_out, d_back, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(got.data(), d_back, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), in.data(), got.size() * 4) != 0) ++bad;
+            cudaFree(d_back);
             cudaFree(d_in); cudaFree(d_out);
         }
         // 2. K/V f16 -> int8-64 (identity page table, 37 cells), the rule of kv_append_q8
@@ -687,7 +855,7 @@ FLE_BASALT_EXPORT int fle_basalt_check_handover(int gpu, char* msg, size_t msg_l
         }
         CK(cudaGetLastError());
         cudaStreamDestroy(st);
-        say("handover kernels (GDN transposition, K/V f16->int8-64, indexer raw keys): %s", bad ? "FAILED" : "bit-exact against the host references");
+        say("handover kernels (GDN transposition and back, K/V f16->int8-64, indexer raw keys): %s", bad ? "FAILED" : "bit-exact against the host references");
         return bad ? FLE_BASALT_E_SELFTEST : FLE_BASALT_OK;
     } catch (const std::exception& e) {
         say("check_handover: %s", e.what());

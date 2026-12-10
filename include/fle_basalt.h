@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 2   // 2: S2a shadow functions
+#define FLE_BASALT_API_VERSION 3   // 2: S2a shadow functions, 3: S2b replace functions
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -124,6 +124,7 @@ typedef struct fle_basalt_step_args {
     int32_t      n_vocab;          // 248320
     int32_t      plan_err;         // output: expert-plan error word of the last layer (0 = ok)
     double       ms_step;          // output: wall time of the step
+    float*       logits_dev;       // S2b: device F32 [n_vocab] on the library's GPU: the logits are copied there (and `logits` is not used when it is set); NULL: host `logits`
 } fle_basalt_step_args;
 
 // Copies FLE's state into Basalt's arena (arena is created on the first call, `n_cells` of fle_basalt_init cells) and waits for it.
@@ -133,6 +134,16 @@ int         fle_basalt_shadow_step(fle_basalt_ctx* ctx, fle_basalt_step_args* ar
 int         fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, size_t n);
 // The hand-over kernels against host references, bit for bit (no model needed).
 int         fle_basalt_check_handover(int gpu, char* msg, size_t msg_len);
+
+// Step S2b (FLE_BASALT=1, replace mode): Basalt computes the decode step INSTEAD of FLE's graph and owns the sequence state (GDN, conv, PLE history; K/V and indexer in its own pools).
+//   fle_basalt_shadow_handover   as above: FLE -> Basalt (the arena then holds the state for `cells->pos` tokens);
+//   fle_basalt_replace_step      the step as fle_basalt_shadow_step, but the arena stays valid (next position = pos + 1), the logits can go to a device pointer and
+//                                the new K/V rows, the indexer raw key and (when a block closes) the pooled key are also written into FLE's f16 cells (the pointers
+//                                of the last hand-over, cell index = position), so FLE's KV / indexer stay current;
+//   fle_basalt_replace_writeback Basalt -> FLE: GDN state (transposed back), conv history and PLE history of layer 1 into the rows `cells` points to (must be writable
+//                                device memory); afterwards the arena is no longer valid (the next step needs a hand-over).
+int         fle_basalt_replace_step(fle_basalt_ctx* ctx, fle_basalt_step_args* args);
+int         fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fle_basalt_cells* cells);
 
 // Stubs of S0 (FLE_BASALT_E_NOT_IMPL):
 int         fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args);
@@ -155,6 +166,8 @@ typedef int         (*fle_basalt_shadow_handover_t)(fle_basalt_ctx*, const fle_b
 typedef int         (*fle_basalt_shadow_step_t)(fle_basalt_ctx*, fle_basalt_step_args*);
 typedef int         (*fle_basalt_shadow_stats_t)(fle_basalt_ctx*, char*, size_t);
 typedef int         (*fle_basalt_check_handover_t)(int, char*, size_t);
+typedef int         (*fle_basalt_replace_step_t)(fle_basalt_ctx*, fle_basalt_step_args*);
+typedef int         (*fle_basalt_replace_writeback_t)(fle_basalt_ctx*, const fle_basalt_cells*);
 typedef const char* (*fle_basalt_last_error_t)(void);
 
 #ifdef __cplusplus

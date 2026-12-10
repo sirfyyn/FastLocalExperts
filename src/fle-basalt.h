@@ -28,6 +28,9 @@ struct fle_basalt_api {
     fle_basalt_shadow_step_t     shadow_step     = nullptr;
     fle_basalt_shadow_stats_t    shadow_stats    = nullptr;
     fle_basalt_check_handover_t  check_handover  = nullptr;
+    // S2b (replace mode)
+    fle_basalt_replace_step_t      replace_step      = nullptr;
+    fle_basalt_replace_writeback_t replace_writeback = nullptr;
     int                       (*mem_info)(int, uint64_t *, uint64_t *) = nullptr;
     fle_basalt_last_error_t      last_error      = nullptr;
     bool                      selftest_ok = false;
@@ -42,13 +45,22 @@ const fle_basalt_api * fle_basalt_get();
 struct llama_context;
 struct llama_ubatch;
 class  llm_graph_result;
+class  llama_memory_hybrid_idx;
 
-bool fle_basalt_shadow_requested();   // FLE_BASALT=schatten
-inline bool fle_basalt_shadow_on() {
-    static const bool on = fle_basalt_shadow_requested();
+// Modes: FLE_BASALT=schatten (S2a: Basalt recomputes and is compared), FLE_BASALT=1 (S2b: Basalt replaces FLE's graph for T = 1 decode steps), or only
+// FLE_BASALT_DUMP_STATE=prefix (no Basalt: dumps the recurrent cells at every state_write, for the comparison of the write-back).
+bool fle_basalt_hooks_requested();
+inline bool fle_basalt_shadow_on() {   // "the hooks are active" (name kept from S2a)
+    static const bool on = fle_basalt_hooks_requested();
     return on;
 }
-void fle_basalt_shadow_pre (llama_context & lctx, const llama_ubatch & ubatch);                         // before the memory is applied: hand-over
+// before the memory is applied: S2a hand-over (shadow) / S2b hand-over or write-back; returns true when Basalt replaces this ubatch (replace mode, n_tokens == 1)
+bool fle_basalt_shadow_pre (llama_context & lctx, const llama_ubatch & ubatch);
+// after the graph is built and its inputs are set, instead of graph_compute: true = Basalt computed the step (the logits are in the graph's logits tensor)
+bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);
+// before FLE's memory is changed or read as a whole (seq_rm, clear, seq_cp, seq_keep, seq_add, seq_div, state_read, state_write): lazy write-back, ownership back to FLE
+void fle_basalt_memory_event(const llama_memory_hybrid_idx * mem, int kind);
+enum { FLE_BASALT_EV_CHANGE = 0, FLE_BASALT_EV_STATE_WRITE = 1 };
 void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);  // after FLE's graph: Basalt's step and the comparison
 void fle_basalt_note_ple_rows(const int32_t * idx, size_t n);                                           // the PLE rows set_input gathered for this ubatch
 

@@ -41,7 +41,7 @@ float half_bits_to_float(uint16_t u) { return __half2float(__ushort_as_half(u));
 FLE_BASALT_EXPORT int fle_basalt_api_version(void) { return FLE_BASALT_API_VERSION; }
 
 FLE_BASALT_EXPORT const char* fle_basalt_version(void) {
-    return "fle-basalt 0.1.0-s2a (Basalt 07bf510c, shape kA3b, CUDA_CC " "120" ")";
+    return "fle-basalt 0.1.0-s2b (Basalt 07bf510c, shape kA3b, CUDA_CC " "120" ")";
 }
 
 // One real Basalt kernel: native_quantize_q8_1 on 4 blocks of 32 floats, compared with a host reference.

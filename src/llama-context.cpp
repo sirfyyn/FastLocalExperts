@@ -1830,7 +1830,8 @@ bool llama_context::set_adapter_cvec(
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
 #ifdef FLE_BASALT_DECODE
-    if (fle_basalt_shadow_on()) { fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied
+    bool fle_basalt_replaced = false;
+    if (fle_basalt_shadow_on()) { fle_basalt_replaced = fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied; S2b: true = Basalt replaces this ubatch
 #endif
 #line 1828
     if (mctx && !mctx->apply()) {
@@ -1888,7 +1889,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_replaced) { fle_basalt_replaced = fle_basalt_replace_run(*this, ubatch, res); }   // S2b: Basalt computes this step (true) instead of graph_compute
+    const auto status = fle_basalt_replaced ? GGML_STATUS_SUCCESS : graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#else
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#endif
+#line 1884
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
