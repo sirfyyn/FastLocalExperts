@@ -1,0 +1,7 @@
+/* libfle-basalt.so exports only the C interface fle_basalt_*; everything else is local. */
+{
+    global:
+        fle_basalt_*;
+    local:
+        *;
+};

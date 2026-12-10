@@ -1,0 +1,124 @@
+#include "fle-basalt.h"
+
+#ifdef FLE_BASALT_DECODE
+
+#include <dlfcn.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+namespace {
+
+fle_basalt_api g_api;
+const fle_basalt_api * g_ptr = nullptr;
+std::once_flag g_once;
+
+bool env_on(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// the directory of the library this code lives in (libllama.so), where libfle-basalt.so sits next to it
+std::string own_dir() {
+    Dl_info info;
+    if (dladdr((void *) &fle_basalt_get, &info) == 0 || info.dli_fname == nullptr) {
+        return std::string();
+    }
+    std::string p = info.dli_fname;
+    const size_t slash = p.rfind('/');
+    return slash == std::string::npos ? std::string() : p.substr(0, slash + 1);
+}
+
+template <typename F> bool resolve(void * h, const char * name, F & out) {
+    out = (F) dlsym(h, name);
+    if (out == nullptr) {
+        std::fprintf(stderr, "fle-basalt: symbol %s missing in the library\n", name);
+        return false;
+    }
+    return true;
+}
+
+void load_once() {
+    if (!env_on("FLE_BASALT")) {
+        return;
+    }
+    const char * from_env = std::getenv("FLE_BASALT_LIB");
+    const std::string dir = own_dir();
+    const std::string candidates[3] = {
+        from_env != nullptr ? std::string(from_env) : std::string(),
+        dir.empty() ? std::string() : dir + "libfle-basalt.so",
+        "libfle-basalt.so",
+    };
+    void * h = nullptr;
+    std::string used;
+    std::string last_err;
+    for (const std::string & c : candidates) {
+        if (c.empty()) {
+            continue;
+        }
+        h = dlopen(c.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (h != nullptr) {
+            used = c;
+            break;
+        }
+        const char * e = dlerror();
+        last_err = e != nullptr ? e : "";
+    }
+    if (h == nullptr) {
+        std::fprintf(stderr, "fle-basalt: FLE_BASALT=1 but libfle-basalt.so cannot be loaded (%s); keeping the ggml decode path\n",
+                     last_err.c_str());
+        return;
+    }
+
+    fle_basalt_api a;
+    a.handle = h;
+    const bool ok = resolve(h, "fle_basalt_api_version", a.api_version) && resolve(h, "fle_basalt_version", a.version) &&
+                    resolve(h, "fle_basalt_selftest", a.selftest) && resolve(h, "fle_basalt_init", a.init) &&
+                    resolve(h, "fle_basalt_shutdown", a.shutdown) && resolve(h, "fle_basalt_window", a.window) &&
+                    resolve(h, "fle_basalt_commit", a.commit) && resolve(h, "fle_basalt_handover_in", a.handover_in) &&
+                    resolve(h, "fle_basalt_handover_out", a.handover_out) && resolve(h, "fle_basalt_invalidate", a.invalidate);
+    if (!ok) {
+        std::fprintf(stderr, "fle-basalt: %s does not match the interface; keeping the ggml decode path\n", used.c_str());
+        dlclose(h);
+        return;
+    }
+    if (a.api_version() != FLE_BASALT_API_VERSION) {
+        std::fprintf(stderr, "fle-basalt: %s has API version %d, FLE expects %d; keeping the ggml decode path\n", used.c_str(),
+                     a.api_version(), FLE_BASALT_API_VERSION);
+        dlclose(h);
+        return;
+    }
+
+    const char * gpu_env = std::getenv("FLE_BASALT_GPU");
+    const int gpu = gpu_env != nullptr ? std::atoi(gpu_env) : 0;
+    char msg[256] = {0};
+    const int rc = a.selftest(gpu, msg, sizeof(msg));
+    if (rc != FLE_BASALT_OK) {
+        std::fprintf(stderr, "fle-basalt: self-test failed (%d): %s; keeping the ggml decode path\n", rc, msg);
+        dlclose(h);
+        return;
+    }
+    a.selftest_ok = true;
+    std::fprintf(stderr, "fle-basalt: loaded %s: %s; %s (no hook in the graph yet, decode stays on ggml)\n", used.c_str(), a.version(), msg);
+    g_api = a;
+    g_ptr = &g_api;
+}
+
+// FLE_BASALT=1 is acted on once, when libllama is loaded: step S0 has no call site in the model or the context yet
+// (that is S2).  Nothing runs when the switch is off.
+struct fle_basalt_autoload {
+    fle_basalt_autoload() { (void) fle_basalt_get(); }
+};
+const fle_basalt_autoload g_autoload;
+
+} // namespace
+
+const fle_basalt_api * fle_basalt_get() {
+    std::call_once(g_once, load_once);
+    return g_ptr;
+}
+
+#endif // FLE_BASALT_DECODE
