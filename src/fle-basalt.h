@@ -38,6 +38,9 @@ struct fle_basalt_api {
     // V2 (Marble): the MTP draft layer
     int (*mtp_init)(fle_basalt_ctx *, const fle_basalt_model_ptrs *) = nullptr;
     int (*mtp_shadow_step)(fle_basalt_ctx *, fle_basalt_mtp_shadow_args *) = nullptr;
+    int (*mtp_vocab)(fle_basalt_ctx *, const void *, const int32_t *, int32_t) = nullptr;            // V2c
+    int (*mtp_catchup)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
+    int (*mtp_step)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
     int                       (*mem_info)(int, uint64_t *, uint64_t *) = nullptr;
     fle_basalt_last_error_t      last_error      = nullptr;
     bool                      selftest_ok = false;
@@ -73,5 +76,14 @@ void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, l
 void fle_basalt_note_ple_rows(const int32_t * idx, size_t n);                                           // the PLE rows set_input gathered for this ubatch
 // V2b (Marble): MTP draft shadow (FLE_BASALT_MTP=schatten with FLE_BASALT=1): graph_mtp names its input h rows "fle_mtp_h_in" and keeps them as an output
 bool fle_basalt_mtp_shadow_on();
+// V2c (Marble): FLE_BASALT_MTP=1 (with FLE_BASALT=1, -ctkd q8_0 -ctvd q8_0): the draft context's decode ubatches on Basalt's kernels (catch-up rows and draft steps)
+bool fle_basalt_mtp_on();
+// graph_mtp names its input h rows "fle_mtp_h_in" (shadow or V2c)
+bool fle_basalt_mtp_name_h();
+// V2c-B (FLE_BASALT_MTP_KETTE=1): the greedy draft chain on the device (llama_fle_mtp_chain_request / _get in llama.h)
+void    fle_basalt_mtp_chain_request(const llama_context * ctx_dft, int32_t n);
+int32_t fle_basalt_mtp_chain_get(const llama_context * ctx_dft, int32_t * tokens, int32_t n_max);
+// qwen4exp.cpp: FLE's draft shortlist head on the device (fle_mtp_vocab_w, fle_mtp_vocab_ids); false without a shortlist
+bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n);
 
 #endif // FLE_BASALT_DECODE

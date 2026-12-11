@@ -2521,6 +2521,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): one drafting sequence on the greedy path without effective penalties: Basalt computes the
+        // whole chain in the first draft step on the device (same argmax rule); the loop takes it after that step if its first draft matches (else drafts as usual).
+        int32_t fle_chain_n = 0;
+        if (n_drafting == 1 && !chain_heads && !is_mem_shared && params.n_max > 1 && params.n_max <= 8 && fle_mtp_argmax_enabled() && params.p_min <= 0.0f) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!drafting[seq_id]) {
+                    continue;
+                }
+                const auto & dp = dparams[seq_id];
+                const bool neutral = !fle_mtp_penalties_enabled() || dp.sampling == nullptr || dp.sampling->penalty_last_n == 0 ||
+                        (dp.sampling->penalty_repeat == 1.0f && dp.sampling->penalty_freq == 0.0f && dp.sampling->penalty_present == 0.0f);
+                if (neutral && backend_chains[seq_id] == nullptr && dp.result_q == nullptr) {
+                    llama_fle_mtp_chain_request(ctx_dft, params.n_max);
+                    fle_chain_n = params.n_max;
+                }
+            }
+        }
+
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
@@ -2591,6 +2609,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     auto & result = *dp.result;
 
                     result.push_back(id);
+
+                    if (fle_chain_n > 0) {   // FLE Marble V2c-B: the rest of the chain from Basalt
+                        int32_t fle_ct[8];
+                        const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
+                        fle_chain_n = 0;
+                        if (fle_nc == params.n_max && fle_ct[0] == id && result.size() == 1) {
+                            for (int32_t k = 1; k < fle_nc; ++k) {
+                                common_sampler_accept(smpl, fle_ct[k], true);
+                                result.push_back(fle_ct[k]);
+                            }
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                    }
 
                     if (params.n_max <= (int) result.size()) {
                         drafting[seq_id] = false;

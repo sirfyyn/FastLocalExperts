@@ -5195,3 +5195,21 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
+
+// FLE Marble V2c-B: the MTP draft chain on Basalt (fle-basalt-shadow.cpp); no-ops without the Basalt build
+void llama_fle_mtp_chain_request(llama_context * ctx_dft, int32_t n) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_mtp_chain_request(ctx_dft, n);
+#else
+    (void) ctx_dft; (void) n;
+#endif
+}
+
+int32_t llama_fle_mtp_chain_get(llama_context * ctx_dft, int32_t * tokens, int32_t n_max) {
+#ifdef FLE_BASALT_DECODE
+    return fle_basalt_mtp_chain_get(ctx_dft, tokens, n_max);
+#else
+    (void) ctx_dft; (void) tokens; (void) n_max;
+    return 0;
+#endif
+}

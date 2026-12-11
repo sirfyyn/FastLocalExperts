@@ -1222,6 +1222,12 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): ask Basalt to compute the whole greedy MTP draft chain of n drafts in the next draft
+    // step of ctx_dft (shortlist argmax on the device), and fetch it afterwards. get returns the number of drafts (0: no chain; the caller drafts as usual).
+    // Without the Basalt build both are no-ops.
+    LLAMA_API void    llama_fle_mtp_chain_request(struct llama_context * ctx_dft, int32_t n);
+    LLAMA_API int32_t llama_fle_mtp_chain_get(struct llama_context * ctx_dft, int32_t * tokens, int32_t n_max);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);

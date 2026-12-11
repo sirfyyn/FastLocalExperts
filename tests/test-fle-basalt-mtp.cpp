@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
     llama_model_params mparams = common_model_params_to_llama(params);
+    mparams.load_mtp = true;   // the draft file: blk.40 (nextn) is loaded only as an MTP draft (common.cpp: --spec-type draft-mtp)
     llama_model* model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     if (model == nullptr) {
         std::fprintf(stderr, "draft model load failed: %s\n", params.model.path.c_str());

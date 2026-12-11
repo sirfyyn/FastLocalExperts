@@ -515,9 +515,12 @@ void record_ubatch(const llama_ubatch & ubatch) {
     }
 }
 
+bool mtp_pre(llama_context & lctx, const llama_ubatch & ubatch);                              // V2c, below
+bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);
+
 bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
     if (g.inited && g.ctx_key != &lctx) {
-        return false;   // a second context (e.g. the MTP draft): not ours
+        return fle_basalt_mtp_on() && mtp_pre(lctx, ubatch);   // a second context (the MTP draft): V2c or not ours
     }
     if (!g.inited) {
         auto * hy0 = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
@@ -814,6 +817,9 @@ bool fle_basalt_shadow_pre(llama_context & lctx, const llama_ubatch & ubatch) {
 
 // S2b / S4: the step (T = 1) or the window (T = 2..4, plus the rows FLE left pending) instead of graph_compute (the graph is built, its inputs are set, the memory is applied)
 bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    if (g.inited && &lctx != g.ctx_key) {
+        return fle_basalt_mtp_on() && mtp_run(lctx, ubatch, res);   // V2c: the draft context
+    }
     if (mode() != 2 || g.own_pos < 0) {
         return false;
     }
@@ -1247,6 +1253,385 @@ void mtp_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_grap
 }
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------------------------- V2c (Marble): the draft rows on Basalt's kernels
+// FLE_BASALT_MTP=1 (with FLE_BASALT=1 and -ctkd q8_0 -ctvd q8_0): the draft context's decode ubatches of sequence 0 run on Basalt's kernels instead of graph_compute, with FLE's
+// memory bookkeeping untouched (the ubatch is applied, the graph built and its inputs set as always): the catch-up after a target window (no outputs, <= 8 rows:
+// fle_basalt_mtp_catchup writes K/V and indexer rows) and the draft steps (1 row with output: fle_basalt_mtp_step writes the logits row and h_nextn into the graph's output
+// tensors).  Anything else (prompt chunks, images, other sequences) and any failure goes to FLE's graph; then the next Basalt call rebuilds the layer's indexer state.
+namespace {
+struct mtp_v2c_state {
+    bool layer_ok = false, vocab_ok = false, off = false;
+    bool pending = false, dirty = true;
+    int mode = 0;                                   // 1 catch-up, 2 step
+    std::vector<fle_basalt_tensor> tv;
+    std::vector<float> embd;
+    // V2c-B: the chain FLE's draft asked for (one draft step), and the one Basalt computed
+    const void * chain_ctx = nullptr;
+    int32_t chain_req = 0, chain_n = 0;
+    int32_t chain_tok[8] = {};
+    uint64_t n_chain_req = 0, n_chain_ran = 0, n_chain_used = 0;
+    uint64_t n_catchup = 0, n_step = 0, n_graph = 0, n_failed = 0, n_rebuild_req = 0;
+    double ms_catchup = 0, ms_step = 0;
+    // check mode (FLE_BASALT_MTP=pruef): Basalt's step output, compared with FLE's after the graph
+    std::vector<float> p_logits, p_h, f_logits, f_h;
+    bool p_pending = false;
+    int32_t p_pos = -1, p_tok = -1;
+    uint64_t p_rows = 0, p_top1 = 0;
+    double p_sum_rel_h = 0, p_max_rel_h = 0, p_sum_rel_l = 0;
+    FILE * p_log = nullptr;
+    ~mtp_v2c_state() {
+        if (p_rows > 0) {
+            std::fprintf(stderr, "fle-basalt mtp check summary (V2c pruef): %llu draft steps compared, top-1 same %.2f %%, h_nextn rel. L2 mean %.3e max %.3e, "
+                         "logits max |diff| / max |logit| mean %.3e\n", (unsigned long long) p_rows, 100.0 * (double) p_top1 / (double) p_rows,
+                         p_sum_rel_h / (double) p_rows, p_max_rel_h, p_sum_rel_l / (double) p_rows);
+        }
+        if (p_log) {
+            std::fclose(p_log);
+        }
+        if (n_catchup + n_step + n_failed > 0) {
+            std::fprintf(stderr, "fle-basalt mtp summary (V2c): %llu catch-ups (mean %.3f ms), %llu draft steps (mean %.3f ms) on Basalt; %llu draft ubatches on FLE's graph "
+                         "(prompt, images, other shapes), %llu failed (then FLE's graph), %llu indexer rebuilds requested; chains: %llu asked, %llu computed, %llu taken\n",
+                         (unsigned long long) n_catchup, n_catchup ? ms_catchup / (double) n_catchup : 0.0, (unsigned long long) n_step,
+                         n_step ? ms_step / (double) n_step : 0.0, (unsigned long long) n_graph, (unsigned long long) n_failed, (unsigned long long) n_rebuild_req,
+                         (unsigned long long) n_chain_req, (unsigned long long) n_chain_ran, (unsigned long long) n_chain_used);
+        }
+    }
+};
+mtp_v2c_state gv;
+
+bool mtp_pruef() {
+    static const bool on = mode() == 2 && env_is("FLE_BASALT_MTP", "pruef");
+    return on;
+}
+
+bool mtp_pre(llama_context & lctx, const llama_ubatch & ubatch) {
+    gv.pending = false;
+    auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    if (lctx.model.arch != LLM_ARCH_QWEN4EXP || hy == nullptr || !hy->get_mem_recr()->is_empty()) {
+        return false;   // not the MTP draft context
+    }
+    const fle_basalt_api * api = fle_basalt_get();
+    const int T = (int) ubatch.n_tokens;
+    int n_out = 0;
+    bool ok = !gv.off && g.bctx != nullptr && api != nullptr && api->mtp_init != nullptr && api->mtp_vocab != nullptr && api->mtp_catchup != nullptr &&
+              api->mtp_step != nullptr && T >= 1 && T <= 8 && ubatch.n_seqs == 1 && ubatch.token != nullptr && ubatch.pos != nullptr && ubatch.seq_id != nullptr &&
+              ubatch.n_seq_id != nullptr;
+    for (int t = 0; ok && t < T; ++t) {
+        ok = ubatch.n_seq_id[t] == 1 && ubatch.seq_id[t][0] == 0 && ubatch.pos[t] == ubatch.pos[0] + t;
+        n_out += ubatch.output != nullptr && ubatch.output[t] != 0;
+    }
+    gv.mode = !ok ? 0 : n_out == 0 ? 1 : (T == 1 && n_out == 1) ? 2 : 0;
+    const bool step_shape = gv.mode == 2;   // a draft step left to FLE's graph writes only cells the next catch-up writes again, and no indexer state of Basalt
+    // a draft step whose token the graph samples itself (backend sampling, --spec-draft-backend-sampling, FLE's default): its outputs are the sampler's tensors, which only
+    // the graph fills (and FLE then reads no logits row): FLE's graph.  V2c steps need --no-spec-draft-backend-sampling (the draft takes FLE's argmax over the logits row)
+    if (gv.mode == 2 && lctx.sampling.samplers.find(0) != lctx.sampling.samplers.end()) {
+        static bool told = false;
+        if (!told && !mtp_pruef()) {
+            told = true;
+            std::fprintf(stderr, "fle-basalt mtp: the draft samples on the backend (--spec-draft-backend-sampling): draft steps stay on FLE's graph, only the catch-up on Basalt; "
+                                 "for Basalt's draft steps start with --no-spec-draft-backend-sampling\n");
+        }
+        if (!mtp_pruef()) {
+            gv.mode = 0;
+        }
+    }
+    // diagnosis: FLE_BASALT_MTP_NACHHOLEN=0 leaves the catch-up to FLE's graph, FLE_BASALT_MTP_SCHRITT=0 the draft steps
+    static const bool nach_on = !env_is("FLE_BASALT_MTP_NACHHOLEN", "0"), schritt_on = !env_is("FLE_BASALT_MTP_SCHRITT", "0");
+    if ((gv.mode == 1 && !nach_on) || (gv.mode == 2 && !schritt_on)) {
+        gv.mode = 0;
+    }
+    if (gv.mode == 0) {
+        ++gv.n_graph;
+        if (!step_shape) {
+            gv.dirty = true;   // FLE's graph writes draft cells (prompt, other shapes): Basalt rebuilds its indexer state next time
+        }
+        return false;
+    }
+    gv.pending = true;
+    return true;
+}
+
+bool mtp_init_once(llama_context & lctx, const fle_basalt_api * api) {
+    if (!gv.layer_ok) {
+        const auto & tmap = llama_internal_get_tensor_map(&lctx.model);
+        gv.tv.clear();
+        for (const auto & kv : tmap) {
+            const ggml_tensor * t = kv.second;
+            if (t == nullptr || t->data == nullptr || t->buffer == nullptr || t->extra != nullptr) {
+                continue;
+            }
+            if (ggml_backend_buffer_is_host(t->buffer) && kv.first != "token_embd.weight") {
+                continue;
+            }
+            fle_basalt_tensor f{};
+            f.name = kv.first.c_str();
+            f.data = t->data;
+            f.type = (int32_t) t->type;
+            for (int k = 0; k < 4; ++k) {
+                f.ne[k] = t->ne[k];
+            }
+            f.nbytes = ggml_nbytes(t);
+            gv.tv.push_back(f);
+        }
+        fle_basalt_model_ptrs mp{};
+        mp.tensors = gv.tv.data();
+        mp.n_tensors = (int64_t) gv.tv.size();
+        const int rc = api->mtp_init(g.bctx, &mp);
+        if (rc != FLE_BASALT_OK) {
+            std::fprintf(stderr, "fle-basalt mtp: draft layer not built (%d): %s; V2c off, FLE's draft graph as before\n", rc, api->last_error ? api->last_error() : "?");
+            gv.off = true;
+            return false;
+        }
+        gv.layer_ok = true;
+    }
+    if (!gv.vocab_ok) {
+        const void * w = nullptr;
+        const int32_t * ids = nullptr;
+        int64_t n = 0;
+        const bool sub = fle_mtp_vocab_device(&w, &ids, &n);
+        const int rc = api->mtp_vocab(g.bctx, sub ? w : nullptr, sub ? ids : nullptr, sub ? (int32_t) n : 0);
+        if (rc != FLE_BASALT_OK) {
+            return false;   // no main arena yet: try again at the next draft ubatch
+        }
+        gv.vocab_ok = true;
+        std::fprintf(stderr, "fle-basalt mtp: draft layer built from %zu tensors of the draft model, head %s; V2c on (catch-up and draft steps on Basalt's kernels)\n",
+                     gv.tv.size(), sub ? "shortlist in place" : "full vocabulary");
+    }
+    return true;
+}
+
+bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    if (!gv.pending) {
+        return false;
+    }
+    gv.pending = false;
+    const double t0 = now_ms();
+    const fle_basalt_api * api = fle_basalt_get();
+    auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    const int T = (int) ubatch.n_tokens;
+    auto to_graph = [&](const char * why) {
+        if (why != nullptr && ++gv.n_failed <= 4) {
+            std::fprintf(stderr, "fle-basalt mtp: %s; FLE's graph computes this draft ubatch\n", why);
+        }
+        gv.dirty = true;
+        return false;
+    };
+    try {
+        if (api == nullptr || hy == nullptr || !mtp_init_once(lctx, api)) {
+            ++gv.n_graph;
+            gv.dirty = true;
+            return false;
+        }
+        ggml_tensor * hin = res != nullptr ? ggml_graph_get_tensor(res->get_gf(), "fle_mtp_h_in") : nullptr;
+        // on the device (catch-up: rows from h_nextn_dev) or in FLE's pinned host compute buffer (draft steps): the library copies them with cudaMemcpyDefault
+        if (hin == nullptr || hin->type != GGML_TYPE_F32 || hin->ne[0] != 8192 || hin->buffer == nullptr || hin->data == nullptr) {
+            return to_graph("the draft graph's input h rows (fle_mtp_h_in) are missing");
+        }
+        const auto * lk = find_layer(hy->get_mem_attn(), 40);
+        const auto * li = hy->get_mem_idx() ? find_layer(hy->get_mem_idx(), 40) : nullptr;
+        if (lk == nullptr || li == nullptr || lk->k->type != GGML_TYPE_Q8_0 || lk->v->type != GGML_TYPE_Q8_0 || li->k->type != GGML_TYPE_Q8_0) {
+            gv.off = true;
+            return to_graph("the draft cells are not q8_0 (-ctkd q8_0 -ctvd q8_0); V2c off");
+        }
+        {
+            const llama_kv_cells & ck = hy->get_mem_attn()->v_cells[0];
+            for (int t = 0; t < T; ++t) {
+                const llama_pos p = ubatch.pos[t];
+                if (ck.is_empty((uint32_t) p) || ck.pos_get((uint32_t) p) != p) {
+                    return to_graph("a draft row's cell is not its position");
+                }
+            }
+        }
+        const ggml_tensor * te = lctx.model.tok_embd;
+        const auto * tr = te != nullptr ? ggml_get_type_traits(te->type) : nullptr;
+        if (te == nullptr || te->data == nullptr || !ggml_backend_buffer_is_host(te->buffer) || tr == nullptr || tr->to_float == nullptr) {
+            gv.off = true;
+            return to_graph("the draft token_embd is not on the host; V2c off");
+        }
+        gv.embd.resize((size_t) T * kEmbd);
+        for (int t = 0; t < T; ++t) {
+            tr->to_float((const char *) te->data + (size_t) ubatch.token[t] * te->nb[1], gv.embd.data() + (size_t) t * kEmbd, kEmbd);
+        }
+        int32_t pos[8];
+        const float * hr[8];
+        // the h rows: with state rows (the catch-up after a target window, rows of the target's h_nextn device buffer) fle_mtp_h_in is a get_rows node that only the
+        // skipped graph would fill: read the source rows themselves; else (draft steps, rows from the host) the graph input fle_mtp_h_in, set by set_inputs
+        llama_context * hsrc = nullptr;
+        const bool state_rows = ubatch.data != nullptr && !ubatch.data->embd_state_row.empty();
+        if (state_rows) {
+            hsrc = lctx.cparams.ctx_state_src;
+            const ggml_tensor * hs = hsrc != nullptr ? hsrc->get_h_nextn_dev() : nullptr;
+            if (hs == nullptr || hs->type != GGML_TYPE_F32 || hs->ne[0] != 8192 || hs->data == nullptr || ubatch.data->embd_state_row.size() != (size_t) T) {
+                return to_graph("the state rows' source (the target's h_nextn device buffer) is not usable");
+            }
+            for (int t = 0; t < T; ++t) {
+                const int32_t r = ubatch.data->embd_state_row[(size_t) t];
+                if (r < 0 || r >= hs->ne[1]) {
+                    return to_graph("a state row is outside the target's h_nextn device buffer");
+                }
+                hr[t] = (const float *) ((const char *) hs->data + (size_t) r * hs->nb[1]);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            pos[t] = (int32_t) ubatch.pos[t];
+            if (!state_rows) {
+                hr[t] = (const float *) ((const char *) hin->data + (size_t) t * hin->nb[1]);
+            }
+        }
+        fle_basalt_mtp_rows_args a{};
+        a.n_rows = T;
+        a.rebuild = gv.dirty ? 1 : 0;
+        a.pos = pos;
+        a.embd = gv.embd.data();
+        a.h_rows = hr;
+        a.cells.k[0] = lk->k->data;
+        a.cells.v[0] = lk->v->data;
+        a.cells.idx[0] = li->k->data;
+        a.cells.kv_row_bytes = (int64_t) lk->k->nb[1];
+        a.cells.idx_row_bytes = (int64_t) li->k->nb[1];
+        a.cells.rot = (lk->k_rot != nullptr ? 1 : 0) | (lk->v_rot != nullptr ? 2 : 0);
+        if (gv.mode == 2) {
+            ggml_tensor * tl = res->get_logits();
+            ggml_tensor * th = res->get_h_nextn();
+            if (tl == nullptr || th == nullptr || tl->type != GGML_TYPE_F32 || th->type != GGML_TYPE_F32 || tl->ne[0] != kVocab || ggml_nelements(tl) != kVocab ||
+                ggml_nelements(th) != 8192 || !ggml_is_contiguous(tl) || !ggml_is_contiguous(th) || tl->buffer == nullptr || th->buffer == nullptr ||
+                tl->data == nullptr || th->data == nullptr) {
+                return to_graph("the draft graph's logits / h_nextn outputs are not one contiguous row each");
+            }
+            a.logits_dev = (float *) tl->data;
+            a.logits_stride = kVocab;
+            a.h_dev = (float *) th->data;
+            if (mtp_pruef()) {   // check mode: Basalt's row into host buffers, FLE's graph computes the ubatch afterwards, the post-hook compares
+                gv.p_logits.resize((size_t) kVocab);
+                gv.p_h.resize(8192);
+                a.logits_dev = gv.p_logits.data();
+                a.h_dev = gv.p_h.data();
+            } else if (gv.chain_req > 1 && gv.chain_ctx == &lctx) {   // V2c-B: the rest of the greedy chain in the same call
+                a.n_chain = gv.chain_req;
+                a.chain_tokens = gv.chain_tok;
+                std::fill(gv.chain_tok, gv.chain_tok + 8, -1);
+            }
+        }
+        gv.chain_req = 0;   // one draft step
+        gv.chain_n = 0;
+        ggml_backend_sched_synchronize(lctx.sched.get());   // set_inputs copied the h rows (possibly async on FLE's stream)
+        if (hsrc != nullptr) {
+            ggml_backend_sched_synchronize(hsrc->sched.get());   // the pending row was written into the target's buffer (llama_set_embeddings_nextn_rows)
+        }
+        gv.n_rebuild_req += a.rebuild;
+        const int rc = gv.mode == 1 ? api->mtp_catchup(g.bctx, &a) : api->mtp_step(g.bctx, &a);
+        if (rc != FLE_BASALT_OK) {
+            const std::string why = std::string(gv.mode == 1 ? "catch-up" : "draft step") + " failed (" + std::to_string(rc) + "): " + (api->last_error ? api->last_error() : "?");
+            return to_graph(why.c_str());
+        }
+        gv.dirty = false;
+        if (gv.mode == 1) {
+            ++gv.n_catchup;
+            gv.ms_catchup += now_ms() - t0;
+        } else {
+            ++gv.n_step;
+            gv.ms_step += now_ms() - t0;
+            if (a.n_chain > 1 && gv.chain_tok[a.n_chain - 1] >= 0) {
+                gv.chain_n = a.n_chain;
+                ++gv.n_chain_ran;
+            }
+        }
+        if (mtp_pruef()) {   // FLE's graph computes this ubatch as well (its cells and outputs win); a step is compared in the post-hook
+            gv.p_pending = gv.mode == 2;
+            gv.p_pos = pos[0];
+            gv.p_tok = ubatch.token[0];
+            return false;
+        }
+        return true;
+    } catch (const std::exception & e) {
+        const std::string why = std::string("exception: ") + e.what();
+        return to_graph(why.c_str());
+    }
+}
+
+// check mode: FLE's graph has computed the draft step Basalt computed before it (with its own K/V and indexer writes, its own indexer state): compare the outputs
+void mtp_pruef_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    if (!gv.p_pending) {
+        return;
+    }
+    gv.p_pending = false;
+    ggml_tensor * tl = res != nullptr ? res->get_logits() : nullptr;
+    ggml_tensor * th = res != nullptr ? res->get_h_nextn() : nullptr;
+    if (tl == nullptr || th == nullptr || ubatch.n_tokens != 1 || ubatch.pos[0] != gv.p_pos || ubatch.token == nullptr || ubatch.token[0] != gv.p_tok) {
+        return;
+    }
+    ggml_backend_sched_synchronize(lctx.sched.get());
+    gv.f_logits.resize((size_t) kVocab);
+    gv.f_h.resize(8192);
+    ggml_backend_tensor_get(tl, gv.f_logits.data(), 0, (size_t) kVocab * sizeof(float));
+    ggml_backend_tensor_get(th, gv.f_h.data(), 0, 8192 * sizeof(float));
+    const float * f = gv.f_logits.data();
+    const float * b = gv.p_logits.data();
+    int af = -1, ab = -1;
+    double dmax = 0, fmax = 0;
+    for (int v = 0; v < kVocab; ++v) {
+        if (!std::isfinite(f[v])) {
+            continue;
+        }
+        if (af < 0 || f[v] > f[af]) af = v;
+        if (ab < 0 || b[v] > b[ab]) ab = v;
+        dmax = std::max(dmax, (double) std::fabs(b[v] - f[v]));
+        fmax = std::max(fmax, (double) std::fabs(f[v]));
+    }
+    double d2 = 0, r2 = 0;
+    for (int k = 0; k < 8192; ++k) {
+        const double fv = gv.f_h[(size_t) k], bv = gv.p_h[(size_t) k];
+        d2 += (bv - fv) * (bv - fv);
+        r2 += fv * fv;
+    }
+    const double rel_h = std::sqrt(d2 / std::max(r2, 1e-30)), rel_l = dmax / std::max(fmax, 1e-30);
+    ++gv.p_rows;
+    gv.p_top1 += af == ab;
+    gv.p_sum_rel_h += rel_h;
+    gv.p_max_rel_h = std::max(gv.p_max_rel_h, rel_h);
+    gv.p_sum_rel_l += rel_l;
+    if (gv.p_log == nullptr && gv.p_rows == 1) {
+        if (const char * p = std::getenv("FLE_BASALT_MTP_LOG")) {
+            gv.p_log = std::fopen(p, "w");
+            if (gv.p_log) {
+                std::fprintf(gv.p_log, "# call\trow\tpos\ttoken\tfle_top1\tbas_top1\tsame\trel_logit\trel_h\n");
+            }
+        }
+    }
+    if (gv.p_log) {
+        std::fprintf(gv.p_log, "%llu\t0\t%d\t%d\t%d\t%d\t%d\t%.4e\t%.4e\n", (unsigned long long) gv.p_rows, gv.p_pos, gv.p_tok, af, ab, af == ab ? 1 : 0, rel_l, rel_h);
+    }
+}
+}  // namespace
+
+bool fle_basalt_mtp_on() {
+    static const bool on = mode() == 2 && (env_is("FLE_BASALT_MTP", "1") || env_is("FLE_BASALT_MTP", "pruef"));
+    return on;
+}
+
+bool fle_basalt_mtp_name_h() {
+    return fle_basalt_mtp_shadow_on() || fle_basalt_mtp_on();
+}
+
+void fle_basalt_mtp_chain_request(const llama_context * ctx_dft, int32_t n) {
+    static const bool on = fle_basalt_mtp_on() && env_is("FLE_BASALT_MTP_KETTE", "1");
+    gv.chain_n = 0;
+    gv.chain_req = on && n > 1 && n <= 8 ? n : 0;
+    gv.chain_ctx = ctx_dft;
+    gv.n_chain_req += gv.chain_req > 0;
+}
+
+int32_t fle_basalt_mtp_chain_get(const llama_context * ctx_dft, int32_t * tokens, int32_t n_max) {
+    const int32_t n = gv.chain_ctx == ctx_dft && gv.chain_n > 0 && gv.chain_n <= n_max ? gv.chain_n : 0;
+    for (int32_t i = 0; i < n; ++i) {
+        tokens[i] = gv.chain_tok[i];
+    }
+    gv.chain_n = 0;
+    gv.chain_req = 0;
+    gv.n_chain_used += n > 0;
+    return n;
+}
+
 void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
     if (fle_basalt_mtp_shadow_on() && &lctx != g.ctx_key) {   // V2b
         try {
@@ -1254,6 +1639,16 @@ void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, l
         } catch (const std::exception & e) {
             std::fprintf(stderr, "fle-basalt mtp: exception in the shadow: %s\n", e.what());
             gm.ready = false;
+        }
+        return;
+    }
+    if (g.inited && &lctx != g.ctx_key) {   // V2c: the draft context (only the check mode looks at it after the graph)
+        if (mtp_pruef()) {
+            try {
+                mtp_pruef_post(lctx, ubatch, res);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "fle-basalt mtp: exception in the check: %s\n", e.what());
+            }
         }
         return;
     }

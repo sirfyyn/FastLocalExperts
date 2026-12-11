@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 7   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer
+#define FLE_BASALT_API_VERSION 8   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer, 8: V2c draft rows (mtp_vocab / mtp_catchup / mtp_step)
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -139,6 +139,27 @@ typedef struct fle_basalt_mtp_shadow_args {
     float*              h_out;        // host [n_rows][8192] out: R after the layer (FLE's h_nextn)
 } fle_basalt_mtp_shadow_args;
 int         fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt_mtp_shadow_args* args);
+
+// V2c (Marble, FLE_BASALT_MTP=1): the draft context's ubatches on Basalt's kernels instead of FLE's ggml graph (memory bookkeeping stays FLE's).  Basalt writes the draft cells
+// (q8_0, layer 40) in place, so FLE's graph can take over any ubatch; the layer's indexer state follows the positions (commit of the catch-up window at the next step, undo of a
+// chain at the next catch-up, else a rebuild from the cells).  Needs the main arena.
+typedef struct fle_basalt_mtp_rows_args {
+    int32_t             n_rows;         // catch-up 1..8, step 1
+    int32_t             rebuild;        // 1: the draft cells changed outside Basalt since its last call (FLE's graph computed a draft ubatch): rebuild the indexer state first
+    const int32_t*      pos;            // host [n_rows]: consecutive positions (cell = position)
+    const float*        embd;           // host [n_rows][2048]: embedding rows of the tokens (the draft file's token_embd)
+    const float* const* h_rows;         // host [n_rows]: device pointers to the input h rows (8192 floats each)
+    fle_basalt_cells    cells;          // the draft context: k[0] / v[0] / idx[0] = layer 40's q8_0 rows, kv_row_bytes, idx_row_bytes, rot
+    float*              logits_dev;     // step: device [n_vocab] out (shortlist values at their token ids, -inf elsewhere; full head without a shortlist); catch-up: NULL
+    int64_t             logits_stride;  // step: floats of the row (>= 248320)
+    float*              h_dev;          // step: device [8192] out: R after the layer (FLE's h_nextn); catch-up: NULL
+    int32_t             n_chain;        // V2c-B, step: > 1 = the whole greedy chain of n_chain drafts on the device (shortlist argmax, smallest id on a tie; token fed back
+                                        // without the host); rows pos[0] + 1 .. pos[0] + n_chain - 1 are computed and their cells written like FLE's later draft steps
+    int32_t*            chain_tokens;   // V2c-B, host [n_chain] out: the drafts (the first = argmax of the logits row above); untouched when the chain did not run
+} fle_basalt_mtp_rows_args;
+int         fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n);   // FLE's shortlist head in place (n = 0: full head)
+int         fle_basalt_mtp_catchup(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
+int         fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
 
 typedef struct fle_basalt_step_args {
     int32_t      pos;              // position of the token (= cells.pos of the hand-over)

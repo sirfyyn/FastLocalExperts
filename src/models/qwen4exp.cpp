@@ -1015,7 +1015,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * h = inp->h;
 #ifdef FLE_BASALT_DECODE
-    if (fle_basalt_mtp_shadow_on()) { ggml_set_name(h, "fle_mtp_h_in"); ggml_set_output(h); }   // V2b: the MTP shadow reads the input h rows after the graph
+    if (fle_basalt_mtp_name_h()) { ggml_set_name(h, "fle_mtp_h_in"); ggml_set_output(h); }   // V2b/V2c: Basalt reads the input h rows of the draft graph
 #endif
 #line 1013
 
@@ -1935,3 +1935,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
 }
+
+#ifdef FLE_BASALT_DECODE
+// V2c (Marble): FLE's draft shortlist head for Basalt's draft step, in place (device tensors; false without a shortlist or when it lives on the host)
+bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n) {
+    const auto & st = fle_mtp_vocab();
+    if (st.off || st.w_sub == nullptr || st.ids == nullptr || st.buf == nullptr || ggml_backend_buffer_is_host(st.buf) || st.w_sub->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    *w   = st.w_sub->data;
+    *ids = (const int32_t *) st.ids->data;
+    *n   = st.ids->ne[0];
+    return true;
+}
+#endif
