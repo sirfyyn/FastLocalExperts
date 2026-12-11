@@ -121,6 +121,9 @@ target_link_options(fle-basalt PRIVATE
     "LINKER:--no-undefined")
 target_link_libraries(fle-basalt PRIVATE CUDA::cudart ${CMAKE_DL_LIBS} Threads::Threads)
 
+# The test programs below are dev tools (they need a GPU and a model): built only with LLAMA_BUILD_TESTS, so a release
+# build (fle-binaries.yml, tests off) ships libfle-basalt.so alone.
+if (LLAMA_BUILD_TESTS)
 # test program: loads the library with dlopen and runs fle_basalt_selftest() (needs a GPU; book it on Titan)
 add_executable(test-fle-basalt ${CMAKE_SOURCE_DIR}/tests/test-fle-basalt.cpp)
 target_include_directories(test-fle-basalt PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -141,3 +144,4 @@ target_include_directories(test-fle-basalt-mtp PRIVATE ${CMAKE_SOURCE_DIR}/inclu
 target_link_libraries(test-fle-basalt-mtp PRIVATE llama-common llama ggml ${CMAKE_DL_LIBS})
 add_dependencies(test-fle-basalt-mtp fle-basalt)
 set_target_properties(test-fle-basalt-mtp PROPERTIES CXX_STANDARD 17)
+endif()

@@ -12,6 +12,8 @@ CPU variant computes. This script checks exactly that on the package as it is sh
      with 16 tokens, check the answer, stop the server
   5. optional (--cuda-stub-dir, Linux): with a stub libcuda.so.1 the CUDA module must load,
      i.e. every symbol of it resolves (libggml-base, cudart, cublas, driver API)
+  6. optional (--expect-basalt, Linux): libfle-basalt.so (Basalt's decode kernels, FLE_BASALT=1) is in the
+     package; with --cuda-stub-dir it is also dlopen()ed and must report its API version
 
 Only the Python standard library is used.
 """
@@ -235,6 +237,29 @@ def check_cuda_module_loads(server, stub_dir):
     log("OK  CUDA backend module loads with a stub driver (all symbols resolve)")
 
 
+def check_basalt(bin_dir, stub_dir):
+    """libfle-basalt.so ships next to libllama.so (the loader in src/fle-basalt.cpp looks there first). With a stub
+    driver it is dlopen()ed in a child process (LD_LIBRARY_PATH has to be set before the process starts)."""
+    lib = bin_dir / "libfle-basalt.so"
+    if not lib.is_file():
+        fail("libfle-basalt.so is missing in the package (built without -DFLE_BASALT_DECODE=ON?)")
+    if not stub_dir:
+        log("OK  libfle-basalt.so is in the package (not loaded: no stub driver given)")
+        return "present"
+    code = ("import ctypes, sys; l = ctypes.CDLL(sys.argv[1]); l.fle_basalt_version.restype = ctypes.c_char_p; "
+            "print(l.fle_basalt_api_version(), l.fle_basalt_version().decode())")
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([str(stub_dir), str(bin_dir)])
+    r = subprocess.run([sys.executable, "-c", code, str(lib)], env=env, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        fail("libfle-basalt.so does not load with a stub driver: %s" % (r.stderr.strip() or r.stdout.strip())[-400:])
+    api, _, text = r.stdout.strip().partition(" ")
+    if not api.isdigit() or int(api) < 1:
+        fail("libfle-basalt.so reports API version %r" % api)
+    log("OK  libfle-basalt.so loads with a stub driver: API %s, %s" % (api, text))
+    return "API %s" % api
+
+
 def check_ui(base):
     """Information (and a warning in the CI log): is the web UI embedded? The assets are gzip-compressed in the
     binary, the server answers 415 to a client that does not accept gzip."""
@@ -355,6 +380,7 @@ def main():
     ap.add_argument("--work-dir", required=True, help="scratch directory (model, logs)")
     ap.add_argument("--expect-commit", default="", help="commit the binaries must report in --version")
     ap.add_argument("--cuda-stub-dir", help="directory with a stub libcuda.so.1 (Linux only)")
+    ap.add_argument("--expect-basalt", action="store_true", help="libfle-basalt.so must be in the package (Linux)")
     ap.add_argument("--n-predict", type=int, default=16)
     ap.add_argument("--summary", help="append a short result line to this file (job summary)")
     args = ap.parse_args()
@@ -376,13 +402,17 @@ def main():
     ui, features = check_server(server, model, work / "server.log", args.n_predict)
     if args.cuda_stub_dir:
         check_cuda_module_loads(server, Path(args.cuda_stub_dir).resolve())
+    basalt = ""
+    if args.expect_basalt:
+        basalt = check_basalt(bin_dir, Path(args.cuda_stub_dir).resolve() if args.cuda_stub_dir else None)
     log("ALL OK")
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as f:
             f.write("- smoke test: version, FLE options, CPU server (/health, /completion, %d tokens) OK; "
-                    "CPU backend features: %s; web UI %s%s\n" % (
+                    "CPU backend features: %s; web UI %s%s%s\n" % (
                         args.n_predict, " ".join(features), ui,
-                        "; CUDA module loads with a stub driver" if args.cuda_stub_dir else ""))
+                        "; CUDA module loads with a stub driver" if args.cuda_stub_dir else "",
+                        "; libfle-basalt.so %s" % basalt if basalt else ""))
 
 
 if __name__ == "__main__":

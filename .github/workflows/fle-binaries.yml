@@ -191,6 +191,9 @@ jobs:
 
       - name: Configure
         run: |
+          # Basalt's decode kernels (libfle-basalt.so, loaded with FLE_BASALT=1) where the source has them; Linux only
+          basalt=""
+          if [ -f third_party/basalt/CMakeLists.txt ]; then basalt="-DFLE_BASALT_DECODE=ON"; fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
@@ -207,6 +210,7 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
+            $basalt \
             -DLLAMA_BUILD_APP=OFF 2>&1 | tee configure.log
 
       - name: Build
@@ -264,6 +268,7 @@ jobs:
             --work-dir smoke \
             --expect-commit "$SRC_SHA" \
             --cuda-stub-dir stub \
+            $( [ -f third_party/basalt/CMakeLists.txt ] && echo --expect-basalt ) \
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the package
