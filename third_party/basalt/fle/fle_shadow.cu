@@ -315,6 +315,9 @@ struct Shadow {
     K::QsaCommitLayers cqa;
     std::vector<int32_t> hcp, hnk;
     uint64_t n_window = 0, n_commit = 0, n_commit_partial = 0;
+    // S6: a window that hits a wait_abort is rolled back and run again
+    uint64_t n_wait = 0;           // windows that hit a wait_abort (each rolled back)
+    uint64_t n_retry = 0;          // reruns after a rollback
     double ms_window = 0, ms_commit = 0;
 
     ~Shadow() {
@@ -770,6 +773,11 @@ int fail(const std::string& s) {
     set_last_error(s);
     return FLE_BASALT_E_CUDA;
 }
+int fail_code(int code, const std::string& s) {   // S6: a failure the host can recover from (FLE_BASALT_E_WAIT)
+    g_err = s;
+    set_last_error(s);
+    return code;
+}
 
 }  // namespace
 
@@ -1034,7 +1042,12 @@ FLE_BASALT_EXPORT int fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_wind
         s.dbl = true;
         s.cur_pos = a->pos;
         s.T = T;
-        if (T > 1 && std::getenv("FLE_BASALT_TEST_HOG") != nullptr && (int) s.n_window == (std::getenv("FLE_BASALT_TEST_HOG_AT") != nullptr ? std::atoi(std::getenv("FLE_BASALT_TEST_HOG_AT")) : 0)) {
+        // test aid: FLE_BASALT_TEST_HOG=<ms> before run number _AT (default 0, runs = windows + T = 1 steps + wait_aborts), again every _EVERY runs; T = 1 steps only with _T1=1
+        const long long hog_run = (long long) (s.n_window + s.n_step + s.n_wait);
+        const long long hog_at = std::getenv("FLE_BASALT_TEST_HOG_AT") != nullptr ? std::atoll(std::getenv("FLE_BASALT_TEST_HOG_AT")) : 0;
+        const long long hog_every = std::getenv("FLE_BASALT_TEST_HOG_EVERY") != nullptr ? std::atoll(std::getenv("FLE_BASALT_TEST_HOG_EVERY")) : 0;
+        if (std::getenv("FLE_BASALT_TEST_HOG") != nullptr && (T > 1 || std::getenv("FLE_BASALT_TEST_HOG_T1") != nullptr) &&
+            (hog_run == hog_at || (hog_every > 0 && hog_run > hog_at && (hog_run - hog_at) % hog_every == 0))) {
             const double hog_ms = std::atof(std::getenv("FLE_BASALT_TEST_HOG"));
             const int n_hog = std::getenv("FLE_BASALT_TEST_HOG_SMS") != nullptr ? std::atoi(std::getenv("FLE_BASALT_TEST_HOG_SMS")) : 20;
             cudaStream_t hs_ = nullptr;
@@ -1042,8 +1055,16 @@ FLE_BASALT_EXPORT int fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_wind
             CK(cudaFuncSetAttribute(hog_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
             hog_kernel<<<n_hog, 1024, 98304, hs_>>>((unsigned long long) (hog_ms * 1.0e6));
             CK(cudaGetLastError());
-            std::fprintf(stderr, "fle-basalt: TEST: a kernel holds %d SMs for %.0f ms, the first window starts now\n", n_hog, hog_ms);
+            CK(cudaStreamDestroy(hs_));   // released once the kernel is done
+            std::fprintf(stderr, "fle-basalt: TEST: a kernel holds %d SMs for %.0f ms, run %lld (T = %d) starts now\n", n_hog, hog_ms, hog_run, T);
         }
+        // S6: a window that hits a wait_abort (a CTA got no SM within the bound) is rolled back with the commit path (n_keep = 0: indexer from the tail snapshots, PLE history
+        // from ple_hist0; GDN state and conv history are not advanced by a window) and run again once the device is idle, up to FLE_BASALT_WAIT_RETRY times (default 3).
+        // The rerun is the same deterministic chain, so its rows are bit-identical to an undisturbed run.  A T = 1 step advances the state in place: a wait_abort there stays fatal.
+        static const int max_retry = std::getenv("FLE_BASALT_WAIT_RETRY") != nullptr ? std::max(0, std::atoi(std::getenv("FLE_BASALT_WAIT_RETRY"))) : 3;
+        for (int attempt = 0;; ++attempt) {
+        s.dbl = true;
+        s.T = T;
         const double t_launch0 = now_ms();
         s.h_pos0[0] = a->pos;
         s.h_pos0[1] = a->n_out0;   // the double write skips the rows before it (FLE's own cells of the pending rows stay)
@@ -1110,8 +1131,27 @@ FLE_BASALT_EXPORT int fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_wind
         if (const unsigned long long wa = K::wait_abort_code()) {
             const std::string why = K::wait_abort_text(wa);
             K::wait_abort_clear();
-            throw std::runtime_error("wait_abort: " + why);
+            if (T == 1) throw std::runtime_error("wait_abort in a T = 1 step (the state was advanced in place): " + why);
+            ++s.n_wait;
+            s.win_rows = T;   // roll back like a commit with n_keep = 0; valid_pos = a->pos again
+            s.win_pos0 = a->pos;
+            const int rc = fle_basalt_window_commit(ctx, 0);
+            if (rc != FLE_BASALT_OK) throw std::runtime_error("rollback after wait_abort failed: " + g_err);
+            --s.n_commit;   // the rollback is not a commit of a window
+            --s.n_commit_partial;
+            CK(cudaDeviceSynchronize());   // whatever held the SMs in this process is done
+            if (attempt >= max_retry) {
+                // the arena is consistent at a->pos (window rolled back): the host may write it back or drop it
+                return fail_code(FLE_BASALT_E_WAIT, "window: wait_abort (" + why + ") in " + std::to_string(attempt + 1) + " attempts, " + std::to_string(T) +
+                                                        " rows rolled back, state at position " + std::to_string(a->pos));
+            }
+            if (s.n_wait <= 8) std::fprintf(stderr, "fle-basalt: wait_abort (%s) in a %d-row window at position %d: rolled back, running it again (attempt %d)\n", why.c_str(), T, a->pos,
+                                            attempt + 2);
+            ++s.n_retry;
+            continue;
         }
+        break;
+        }   // the attempts
         uint32_t perr = 0;
         CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
         a->plan_err = (int32_t) perr;
@@ -1211,6 +1251,10 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, si
                   s.n_step ? s.ms_step / s.n_step : 0.0, (unsigned long long) s.n_writeback, s.n_writeback ? s.ms_writeback / s.n_writeback : 0.0,
                   (unsigned long long) s.n_window, s.n_window ? s.ms_window / s.n_window : 0.0, (unsigned long long) s.n_commit, (unsigned long long) s.n_commit_partial,
                   s.n_commit ? s.ms_commit / s.n_commit : 0.0, s.explicit_apply ? "explicit" : "fused");
+    if (s.n_wait > 0) {   // S6
+        const size_t used = std::strlen(buf);
+        if (used < n) std::snprintf(buf + used, n - used, ", %llu windows rolled back after wait_abort, %llu reruns", (unsigned long long) s.n_wait, (unsigned long long) s.n_retry);
+    }
     {
         const size_t l = std::strlen(buf);
         const double nw = (double) (s.n_window + s.n_step);

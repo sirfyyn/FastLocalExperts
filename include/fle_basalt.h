@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 5   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot)
+#define FLE_BASALT_API_VERSION 6   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -28,6 +28,8 @@ enum {
     FLE_BASALT_E_CUDA      = -4,  // CUDA error
     FLE_BASALT_E_SELFTEST  = -5,  // the self-test found a wrong result
     FLE_BASALT_E_STATE     = -6,  // wrong order of calls
+    FLE_BASALT_E_WAIT      = -7,  // S6: a window of fle_basalt_window_run hit a wait_abort (a CTA got no SM in time) in every attempt (rolled back and rerun up to
+                                  // FLE_BASALT_WAIT_RETRY times); it is rolled back, the arena holds the state at its position (write-back or drop are both valid)
 };
 
 typedef struct fle_basalt_ctx fle_basalt_ctx;   // opaque

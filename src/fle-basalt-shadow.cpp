@@ -117,6 +117,12 @@ struct shadow_state {
     bool                replay = false;          // FLE's recurrent rows are in rs_replay layout
     int                 n_pend = 0;              // columns pending in that layout (n_rs_seq + 1)
     int                 max_win = 4;             // widest ubatch Basalt takes (FLE_BASALT_MAXWIN, <= 4)
+    // S6: after a wait_abort (FLE_BASALT_E_WAIT) FLE computes FLE_BASALT_WAIT_PAUSE ubatches (default 64) before the next hand-over
+    int                 wait_pause = 64;
+    int                 pause = 0;
+    uint64_t            n_wait = 0, n_paused = 0;
+    uint64_t            n_other_seq = 0;         // S6: ubatches of another sequence (--parallel > 1), left to FLE
+    uint64_t            n_t1_fle = 0;            // S6: in-place T = 1 steps with rs_replay, left to FLE
     const llama_model * model_key = nullptr;     // the target model (40 trunk layers)
     // the last two ubatches of the context (tokens, first position, PLE rows) for the rows FLE left pending
     struct ub_rec { std::vector<int32_t> tok; int64_t pos0 = -1; std::vector<int32_t> ple; };
@@ -194,6 +200,9 @@ bool shadow_init(llama_context & lctx) {
     }
     if (const char * mw = std::getenv("FLE_BASALT_MAXWIN")) {
         g.max_win = std::max(1, std::min(4, std::atoi(mw)));
+    }
+    if (const char * wp = std::getenv("FLE_BASALT_WAIT_PAUSE")) {
+        g.wait_pause = std::max(0, std::atoi(wp));
     }
     std::fprintf(stderr, "fle-basalt shadow: n_rs_seq = %u, rs_replay = %d (%s), windows up to %d rows\n", lctx.cparams.n_rs_seq, (int) lctx.cparams.rs_replay,
                  g.replay ? "cache_s is the state before the pending rows" : "cache_s is the current state", g.max_win);
@@ -534,6 +543,46 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
             }
         }
     }
+    // S6: only sequence 0 (Basalt's cells are those of sequence 0 at cell = position; with --parallel > 1 another slot's sequence is FLE's)
+    if (ours) {
+        if (ubatch.seq_id == nullptr || ubatch.n_seq_id == nullptr) {
+            ours = false;
+        } else {
+            for (int i = 0; i < (int) ubatch.n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != 0) {
+                    ours = false;
+                    ++g.n_other_seq;
+                    break;
+                }
+            }
+        }
+    }
+    // S6: with rs_replay (MTP) a single-token ubatch without pending rows would be an in-place T = 1 step, the one run a wait_abort cannot roll back: FLE computes it (rare:
+    // about one per request, the first token after the prompt; the next window takes the state over with that row pending)
+    if (ours && g.replay && ubatch.n_tokens == 1) {
+        bool in_place = g.own_pos >= 0;   // Basalt carries on from its own state: no pending rows
+        if (!in_place) {                  // a hand-over: in place unless FLE left rows pending (then the run is a window of pending rows + this one)
+            in_place = true;
+            auto * hy1 = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+            llama_memory_recurrent * rc1 = hy1 != nullptr ? hy1->get_mem_recr() : nullptr;
+            for (uint32_t i = 0; rc1 != nullptr && i < rc1->size; ++i) {
+                if (rc1->cells[i].has_seq_id(0)) {
+                    in_place = rc1->cells[i].rs_pend == 0;
+                    break;
+                }
+            }
+        }
+        if (in_place) {
+            ours = false;
+            ++g.n_t1_fle;
+        }
+    }
+    // S6: after a wait_abort FLE computes the next wait_pause ubatches (Basalt holds no state then: the fallback released it)
+    if (ours && g.pause > 0) {
+        --g.pause;
+        ++g.n_paused;
+        ours = false;
+    }
     // without rs_replay (n_rs_seq = 0) FLE has no pending rows and no rollback: a window is committed whole by the next ubatch (teacher-forced evaluation, llama-kld-decode)
     if (!ours || g.broken) {
         if (g.own_pos >= 0) {
@@ -800,9 +849,17 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         const bool rows_ok = (int) g.ple_idx.size() == T * nh && (n_pre == 0 || ((int) g.prev.tok.size() == n_pre && (int) g.prev.ple.size() == n_pre * nh));
         if (!ok || !logits_ok || !rows_ok) {
             ++g.n_fallback;
+            const bool sound = n_pre > 0 || !g.replay;   // S6: see the wait_abort case below
             std::fprintf(stderr, "fle-basalt replace: the %s failed at position %lld (T = %d, %d pending rows), %s\n", !ok ? "cell check" : (!logits_ok ? "logits tensor check" : "row check"),
-                         (long long) pos, T, n_pre, n_pre > 0 ? "cannot hand the pending rows back: aborting" : "FLE computes this step itself");
+                         (long long) pos, T, n_pre, sound ? "FLE computes this step itself" : "FATAL: with rs_replay FLE's graph of this ubatch expects rows Basalt holds");
             if (n_pre > 0) {
+                // S6: nothing ran since the hand-over, FLE's recurrent row (with its pending rows) is untouched: drop the ownership without a write-back
+                g.n_pre = 0;
+                g.own_pos = -1;
+                g.own_mem = nullptr;
+                return false;
+            }
+            if (!sound) {
                 std::abort();
             }
             release_ownership("check failed", pos);
@@ -858,6 +915,25 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         g.ms_rows += t_lib0 - t_sync_end;
         const int r = api->window_run(g.bctx, &a);
         g.ms_lib += now_ms() - t_lib0;
+        if (r == FLE_BASALT_E_WAIT) {
+            // S6: the window hit a wait_abort in every attempt (the library rolls back and reruns it itself first).  FLE computes this ubatch only where that is sound after
+            // apply(): with pending rows FLE's recurrent row is still the hand-over's (drop the ownership), without rs_replay a write-back is enough.  With rs_replay and no pending
+            // rows FLE's graph of this ubatch was built to replay rows Basalt holds: no sound way back, so this stays fatal.
+            ++g.n_wait;
+            std::fprintf(stderr, "fle-basalt replace: %s at position %lld (T = %d, %d pending rows): %s\n", n_pre > 0 || !g.replay ? "wait_abort, FLE computes this ubatch" : "FATAL: wait_abort",
+                         (long long) pos, T, n_pre, api->last_error ? api->last_error() : "?");
+            if (n_pre > 0) {
+                g.n_pre = 0;
+                g.own_pos = -1;
+                g.own_mem = nullptr;
+            } else if (!g.replay) {
+                release_ownership("wait_abort", pos);
+            } else {
+                std::abort();
+            }
+            g.pause = g.wait_pause;
+            return false;
+        }
         if (r != FLE_BASALT_OK) {
             std::fprintf(stderr, "fle-basalt replace: FATAL: Basalt step failed at position %lld (%d): %s\n", (long long) pos, r, api->last_error ? api->last_error() : "?");
             std::abort();
@@ -1180,6 +1256,9 @@ shadow_state::~shadow_state() {
             std::fprintf(stderr, "fle-basalt replace summary (S4 time per replaced ubatch, mean): wait for FLE's queue %.3f ms, host rows %.3f ms, library call %.3f ms, pre-hook (commit, cells) %.3f ms\n",
                          n_replaced ? ms_sync / (double) n_replaced : 0.0, n_replaced ? ms_rows / (double) n_replaced : 0.0, n_replaced ? ms_lib / (double) n_replaced : 0.0,
                          n_replaced ? ms_pre_hook / (double) n_replaced : 0.0);
+            std::fprintf(stderr, "fle-basalt replace summary (S6): %llu wait_abort fallbacks to FLE after the library's reruns (then %d ubatches paused each), %llu ubatches paused, "
+                         "%llu ubatches of other sequences, %llu in-place T = 1 steps left to FLE (rs_replay)\n",
+                         (unsigned long long) n_wait, wait_pause, (unsigned long long) n_paused, (unsigned long long) n_other_seq, (unsigned long long) n_t1_fle);
             if (bctx && fle_basalt_get() && fle_basalt_get()->shadow_stats) {
                 char sb[640] = {0};
                 fle_basalt_get()->shadow_stats(bctx, sb, sizeof(sb));
