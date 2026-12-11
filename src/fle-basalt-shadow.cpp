@@ -551,7 +551,10 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
             for (int i = 0; i < (int) ubatch.n_tokens; ++i) {
                 if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != 0) {
                     ours = false;
-                    ++g.n_other_seq;
+                    if (++g.n_other_seq <= 3) {   // diagnosis (--parallel > 1): which sequence ids the ubatch carries
+                        std::fprintf(stderr, "fle-basalt replace: ubatch of another sequence at row %d of %u: n_seq_id %d, seq_id[0] %d, pos %d\n", i, ubatch.n_tokens,
+                                     (int) ubatch.n_seq_id[i], (int) ubatch.seq_id[i][0], ubatch.pos != nullptr ? (int) ubatch.pos[i] : -1);
+                    }
                     break;
                 }
             }
@@ -1046,7 +1049,214 @@ void fle_basalt_memory_event(const llama_memory_hybrid_idx * mem_c, int kind, in
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------- V2b (Marble): MTP draft shadow
+// FLE_BASALT_MTP=schatten (with FLE_BASALT=1 and -ctkd q8_0 -ctvd q8_0): after every ubatch of the MTP draft context Basalt computes the same rows with its kernels
+// (fle_basalt_mtp_shadow_step: same input h rows, same token embeddings, reads the draft context's q8_0 cells of layer 40, writes nothing) and the two are compared:
+// top-1 over FLE's draft shortlist, the logits' largest difference, h_nextn relative L2.  FLE's draft is used as always; nothing of Basalt flows back.
+namespace {
+struct mtp_shadow_state {
+    bool tried = false, ready = false;
+    std::vector<fle_basalt_tensor> tv;
+    uint64_t calls = 0, rows = 0, top1_same = 0, skipped = 0, failed = 0;
+    double sum_rel_h = 0, max_rel_h = 0, sum_rel_logit = 0;
+    std::vector<float> fle_logits, bas_logits, fle_h, bas_h, embd;
+    FILE * log = nullptr;
+    ~mtp_shadow_state() {
+        if (ready || failed > 0) {
+            std::fprintf(stderr, "fle-basalt mtp shadow summary: %llu draft ubatches, %llu rows compared, top-1 same %.2f %%, h_nextn rel. L2 mean %.3e max %.3e, "
+                         "logits max |diff| / max |logit| mean %.3e, %llu ubatches skipped, %llu failed\n",
+                         (unsigned long long) calls, (unsigned long long) rows, rows ? 100.0 * (double) top1_same / (double) rows : 0.0, rows ? sum_rel_h / (double) rows : 0.0,
+                         max_rel_h, rows ? sum_rel_logit / (double) rows : 0.0, (unsigned long long) skipped, (unsigned long long) failed);
+        }
+        if (log) {
+            std::fclose(log);
+        }
+    }
+};
+mtp_shadow_state gm;
+}  // namespace
+
+bool fle_basalt_mtp_shadow_on() {
+    static const bool on = mode() == 2 && env_is("FLE_BASALT_MTP", "schatten");
+    return on;
+}
+
+namespace {
+void mtp_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    const fle_basalt_api * api = fle_basalt_get();
+    if (g.bctx == nullptr || api == nullptr || api->mtp_init == nullptr || api->mtp_shadow_step == nullptr) {
+        return;
+    }
+    auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    if (lctx.model.arch != LLM_ARCH_QWEN4EXP || hy == nullptr || !hy->get_mem_recr()->is_empty()) {
+        return;   // only the MTP draft context (qwen4exp memory without a recurrent layer)
+    }
+    if (!gm.tried) {
+        gm.tried = true;
+        const auto & tmap = llama_internal_get_tensor_map(&lctx.model);
+        for (const auto & kv : tmap) {
+            const ggml_tensor * t = kv.second;
+            if (t == nullptr || t->data == nullptr || t->buffer == nullptr || t->extra != nullptr) {
+                continue;
+            }
+            if (ggml_backend_buffer_is_host(t->buffer) && kv.first != "token_embd.weight") {
+                continue;
+            }
+            fle_basalt_tensor f{};
+            f.name = kv.first.c_str();
+            f.data = t->data;
+            f.type = (int32_t) t->type;
+            for (int k = 0; k < 4; ++k) {
+                f.ne[k] = t->ne[k];
+            }
+            f.nbytes = ggml_nbytes(t);
+            gm.tv.push_back(f);
+        }
+        fle_basalt_model_ptrs mp{};
+        mp.tensors = gm.tv.data();
+        mp.n_tensors = (int64_t) gm.tv.size();
+        const int rc = api->mtp_init(g.bctx, &mp);
+        if (rc != FLE_BASALT_OK) {
+            std::fprintf(stderr, "fle-basalt mtp: draft layer not built (%d): %s; MTP shadow off\n", rc, api->last_error ? api->last_error() : "?");
+            return;
+        }
+        if (const char * p = std::getenv("FLE_BASALT_MTP_LOG")) {
+            gm.log = std::fopen(p, "w");
+            if (gm.log) {
+                std::fprintf(gm.log, "# call\trow\tpos\ttoken\tfle_top1\tbas_top1\tsame\trel_logit\trel_h\n");
+            }
+        }
+        gm.ready = true;
+        std::fprintf(stderr, "fle-basalt mtp: draft layer built from %zu tensors of the draft model; MTP shadow on\n", gm.tv.size());
+    }
+    if (!gm.ready) {
+        return;
+    }
+    ++gm.calls;
+    const int T = (int) ubatch.n_tokens;
+    ggml_tensor * tl = res != nullptr ? res->get_logits() : nullptr;
+    ggml_tensor * th = res != nullptr ? res->get_h_nextn() : nullptr;
+    ggml_tensor * hin = res != nullptr ? ggml_graph_get_tensor(res->get_gf(), "fle_mtp_h_in") : nullptr;
+    if (T < 1 || T > 8 || ubatch.token == nullptr || ubatch.pos == nullptr || ubatch.n_seqs != 1 || tl == nullptr || th == nullptr || hin == nullptr ||
+        hin->ne[0] != 8192 || tl->ne[0] != kVocab) {
+        ++gm.skipped;
+        return;
+    }
+    const auto * lk = find_layer(hy->get_mem_attn(), 40);
+    const auto * li = hy->get_mem_idx() ? find_layer(hy->get_mem_idx(), 40) : nullptr;
+    if (lk == nullptr || li == nullptr || lk->k->type != GGML_TYPE_Q8_0 || lk->v->type != GGML_TYPE_Q8_0 || li->k->type != GGML_TYPE_Q8_0) {
+        ++gm.skipped;
+        return;
+    }
+    // cell = position for every row (the shadow reads the draft cells 0..pos)
+    {
+        const llama_kv_cells & ck = hy->get_mem_attn()->v_cells[0];
+        for (int t = 0; t < T; ++t) {
+            const llama_pos p = ubatch.pos[t];
+            if (ck.is_empty((uint32_t) p) || ck.pos_get((uint32_t) p) != p) {
+                ++gm.skipped;
+                return;
+            }
+        }
+    }
+    ggml_backend_sched_synchronize(lctx.sched.get());
+    const ggml_tensor * te = lctx.model.tok_embd;
+    const auto * tr = te != nullptr ? ggml_get_type_traits(te->type) : nullptr;
+    if (te == nullptr || te->data == nullptr || !ggml_backend_buffer_is_host(te->buffer) || tr == nullptr || tr->to_float == nullptr) {
+        ++gm.skipped;
+        return;
+    }
+    gm.embd.resize((size_t) T * kEmbd);
+    for (int t = 0; t < T; ++t) {
+        tr->to_float((const char *) te->data + (size_t) ubatch.token[t] * te->nb[1], gm.embd.data() + (size_t) t * kEmbd, kEmbd);
+    }
+    std::vector<int32_t> pos(T);
+    std::vector<const float *> hr(T);
+    for (int t = 0; t < T; ++t) {
+        pos[t] = (int32_t) ubatch.pos[t];
+        hr[t] = (const float *) ((const char *) hin->data + (size_t) t * hin->nb[1]);
+    }
+    fle_basalt_mtp_shadow_args a{};
+    a.n_rows = T;
+    a.pos = pos.data();
+    a.embd = gm.embd.data();
+    a.h_rows = hr.data();
+    a.cells.k[0] = lk->k->data;
+    a.cells.v[0] = lk->v->data;
+    a.cells.idx[0] = li->k->data;
+    a.cells.kv_row_bytes = (int64_t) lk->k->nb[1];
+    a.cells.idx_row_bytes = (int64_t) li->k->nb[1];
+    a.cells.rot = (lk->k_rot != nullptr ? 1 : 0) | (lk->v_rot != nullptr ? 2 : 0);
+    gm.bas_logits.resize((size_t) T * kVocab);
+    gm.bas_h.resize((size_t) T * 8192);
+    a.logits = gm.bas_logits.data();
+    a.h_out = gm.bas_h.data();
+    const int rc = api->mtp_shadow_step(g.bctx, &a);
+    if (rc != FLE_BASALT_OK) {
+        if (++gm.failed <= 4) {
+            std::fprintf(stderr, "fle-basalt mtp: shadow step failed (%d): %s\n", rc, api->last_error ? api->last_error() : "?");
+        }
+        return;
+    }
+    // FLE's outputs: logits rows for the output rows (in order), h_nextn for all rows (or only the outputs when masked)
+    const int n_out = (int) tl->ne[1];
+    gm.fle_logits.resize((size_t) n_out * kVocab);
+    ggml_backend_tensor_get(tl, gm.fle_logits.data(), 0, gm.fle_logits.size() * sizeof(float));
+    const int n_h = (int) th->ne[1];
+    gm.fle_h.resize((size_t) n_h * 8192);
+    ggml_backend_tensor_get(th, gm.fle_h.data(), 0, gm.fle_h.size() * sizeof(float));
+    int j = 0;
+    for (int t = 0; t < T; ++t) {
+        if (ubatch.output != nullptr && ubatch.output[t] == 0) {
+            continue;
+        }
+        if (j >= n_out) {
+            break;
+        }
+        const float * f = gm.fle_logits.data() + (size_t) j * kVocab;
+        const float * b = gm.bas_logits.data() + (size_t) t * kVocab;
+        int af = -1, ab = -1;
+        double dmax = 0, fmax = 0;
+        for (int v = 0; v < kVocab; ++v) {
+            if (!std::isfinite(f[v])) {
+                continue;   // outside FLE's draft shortlist
+            }
+            if (af < 0 || f[v] > f[af]) af = v;
+            if (ab < 0 || b[v] > b[ab]) ab = v;
+            dmax = std::max(dmax, (double) std::fabs(b[v] - f[v]));
+            fmax = std::max(fmax, (double) std::fabs(f[v]));
+        }
+        const int hrow = n_h == T ? t : j;
+        double d2 = 0, r2 = 0;
+        for (int k = 0; k < 8192; ++k) {
+            const double fv = gm.fle_h[(size_t) hrow * 8192 + k], bv = gm.bas_h[(size_t) t * 8192 + k];
+            d2 += (bv - fv) * (bv - fv);
+            r2 += fv * fv;
+        }
+        const double rel_h = std::sqrt(d2 / std::max(r2, 1e-30)), rel_l = dmax / std::max(fmax, 1e-30);
+        ++gm.rows;
+        gm.top1_same += af == ab;
+        gm.sum_rel_h += rel_h;
+        gm.max_rel_h = std::max(gm.max_rel_h, rel_h);
+        gm.sum_rel_logit += rel_l;
+        if (gm.log) {
+            std::fprintf(gm.log, "%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%.4e\t%.4e\n", (unsigned long long) gm.calls, t, pos[t], ubatch.token[t], af, ab, af == ab ? 1 : 0, rel_l, rel_h);
+        }
+        ++j;
+    }
+}
+}  // namespace
+
 void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    if (fle_basalt_mtp_shadow_on() && &lctx != g.ctx_key) {   // V2b
+        try {
+            mtp_shadow_post(lctx, ubatch, res);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "fle-basalt mtp: exception in the shadow: %s\n", e.what());
+            gm.ready = false;
+        }
+        return;
+    }
     if (g.broken || !g.pending) {
         return;
     }

@@ -165,8 +165,25 @@ FLE_BASALT_EXPORT void fle_basalt_shutdown(fle_basalt_ctx* ctx) {
     if (ctx != nullptr) {
         fle_basalt::shadow_free(ctx->sh);
         delete ctx->w;
+        delete ctx->wm;
     }
     delete ctx;
+}
+
+// V2 (Marble): the MTP draft layer from the draft model's tensors (fle_weights.cu: Weights::build_mtp)
+FLE_BASALT_EXPORT int fle_basalt_mtp_init(fle_basalt_ctx* ctx, const fle_basalt_model_ptrs* draft) {
+    if (ctx == nullptr || draft == nullptr || draft->n_tensors <= 0) return FLE_BASALT_E_ARG;
+    if (ctx->wm != nullptr) return FLE_BASALT_E_STATE;
+    try {
+        ctx->wm = new fle_basalt::Weights(ctx->gpu, *draft);
+        ctx->wm->build_mtp();
+    } catch (const std::exception& e) {
+        fle_basalt::set_last_error(std::string("mtp_init: ") + e.what());
+        delete ctx->wm;
+        ctx->wm = nullptr;
+        return FLE_BASALT_E_CUDA;
+    }
+    return FLE_BASALT_OK;
 }
 
 FLE_BASALT_EXPORT int fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args) {

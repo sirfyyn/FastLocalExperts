@@ -9,6 +9,7 @@
 // Strata, MIT), as set up by the M1 test program m1_layer0 of the Basalt port (every kernel is Basalt's).
 #include "fle_weights.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -341,12 +342,20 @@ Plan make_plan(const std::vector<Entry>& es, const uint8_t* base, uint64_t strid
 
 }  // namespace
 
+namespace {
+int expert_parity_impl(fle_basalt_ctx* ctx, const Experts& E, int il, char* msg, size_t msg_len);
+}  // namespace
+
 FLE_BASALT_EXPORT int fle_basalt_check_expert_parity(fle_basalt_ctx* ctx, int il, char* msg, size_t msg_len) {
     if (ctx == nullptr || ctx->w == nullptr || il < 0 || il >= kLayers) return FLE_BASALT_E_ARG;
+    return expert_parity_impl(ctx, ctx->w->layers[il].experts, il, msg, msg_len);
+}
+
+namespace {
+int expert_parity_impl(fle_basalt_ctx* ctx, const Experts& E, int il, char* msg, size_t msg_len) {
     try {
         ck(cudaSetDevice(ctx->gpu), "cudaSetDevice");
         init_once();
-        const Experts& E = ctx->w->layers[il].experts;
         if (E.gate == nullptr) return fail(msg, msg_len, "layer not built");
         const int up_arg = E.up_type == E.gu_type ? -1 : E.up_type;
         const K::NativeExpertLayout Lb = K::native_expert_layout(E.gu_type, E.d_type, N, 512, 0.0f, up_arg);   // blob layout
@@ -476,9 +485,151 @@ FLE_BASALT_EXPORT int fle_basalt_check_expert_parity(fle_basalt_ctx* ctx, int il
     }
 }
 
+// V2: host value of element (r, c) of a Q8_0 matrix [rows][cols] (34 B per 32 values)
+float q8_0_value(const std::vector<uint8_t>& w, int cols, int64_t r, int c) {
+    const uint8_t* blk = w.data() + ((size_t) r * (cols / 32) + c / 32) * 34;
+    uint16_t d;
+    std::memcpy(&d, blk, 2);
+    __half_raw hr;
+    hr.x = d;
+    return __half2float(__half(hr)) * (float) (int8_t) blk[2 + c % 32];
+}
+
+// V2: the hc8 copy of a Q8_0 matrix must hold the same codes and (per group) the block's scale: q * s == the Q8_0 value, bit for bit
+int hc8_q8_0_same(const HcMat& m, const uint8_t* src_dev, const char* what, std::string& log) {
+    const int nb = m.cols / 32;
+    std::vector<uint8_t> src((size_t) m.rows * nb * 34);
+    std::vector<int8_t> q((size_t) m.rows * m.cols);
+    std::vector<uint16_t> s((size_t) m.rows * m.srow);
+    ck(cudaMemcpy(src.data(), src_dev, src.size(), cudaMemcpyDeviceToHost), what);
+    ck(cudaMemcpy(q.data(), m.q, q.size(), cudaMemcpyDeviceToHost), what);
+    ck(cudaMemcpy(s.data(), m.s, s.size() * 2, cudaMemcpyDeviceToHost), what);
+    size_t bad = 0;
+    for (int64_t r = 0; r < m.rows; ++r)
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src.data() + ((size_t) r * nb + b) * 34;
+            uint16_t d;
+            std::memcpy(&d, blk, 2);
+            for (int i = 0; i < 32; ++i)
+                if (q[(size_t) r * m.cols + b * 32 + i] != (int8_t) blk[2 + i]) ++bad;
+            if (m.g == 32) bad += s[(size_t) r * m.srow + b] != d;
+            else bad += (s[(size_t) r * m.srow + 2 * b] != d) + (s[(size_t) r * m.srow + 2 * b + 1] != d);
+        }
+    char line[200];
+    std::snprintf(line, sizeof(line), "  hc8 from Q8_0, %-22s [%d x %d, G%d]: %s (%zu differences)\n", what, m.rows, m.cols, m.g, bad ? "DIFFERENT" : "codes and scales taken over", bad);
+    log += line;
+    std::fputs(line, stdout);
+    return bad ? 1 : 0;
+}
+}  // namespace
+
+FLE_BASALT_EXPORT int fle_basalt_check_mtp(fle_basalt_ctx* ctx, char* msg, size_t msg_len) {
+    if (ctx == nullptr || ctx->wm == nullptr || ctx->wm->mtp.il < 0) return FLE_BASALT_E_ARG;
+    try {
+        ck(cudaSetDevice(ctx->gpu), "cudaSetDevice");
+        init_once();
+        const Weights& W = *ctx->wm;
+        const Layer& L = W.mtp;
+        int bad = 0;
+        std::string log;
+        // 1. hc8 from Q8_0 (only where the source is Q8_0)
+        auto src = [&](const char* name) -> const uint8_t* {
+            const TensorRef* t = W.find(name);
+            return t != nullptr && t->type == kQ8_0 ? (const uint8_t*) t->data : nullptr;
+        };
+        if (const uint8_t* p = src("blk.40.hc_attn_down_inject.weight")) {
+            bad += hc8_q8_0_same(L.attn.down, p, "attn down", log);
+            bad += hc8_q8_0_same(L.attn.inject, p + (size_t) LR * (D / 32) * 34, "attn inject", log);
+        }
+        if (const uint8_t* p = src("blk.40.hc_attn_up.weight")) bad += hc8_q8_0_same(L.attn.up, p, "attn up", log);
+        if (const uint8_t* p = src("blk.40.hc_ffn_down_inject.weight")) bad += hc8_q8_0_same(L.ffn.down, p, "ffn down", log);
+        if (const uint8_t* p = src("blk.40.hc_ffn_up.weight")) bad += hc8_q8_0_same(L.ffn.up, p, "ffn up", log);
+        if (const uint8_t* p = src("blk.40.nextn.hc_head_down.weight")) bad += hc8_q8_0_same(W.nextn.head.down, p, "hc_head down", log);
+        if (const uint8_t* p = src("blk.40.nextn.hc_head_up.weight")) bad += hc8_q8_0_same(W.nextn.head.up, p, "hc_head up", log);
+        // 2. expert parity blob vs stacked on the draft layer's experts
+        char pm[400] = {0};
+        const int rp = expert_parity_impl(ctx, L.experts, 40, pm, sizeof(pm));
+        std::printf("  %s\n", pm);
+        if (rp != FLE_BASALT_OK) ++bad;
+        // 3. routed experts against a host reference (expert 3 and 200, one token each): out = W_d (silu(W_g x) * (W_u x)), dequantized Q8_0, float x
+        if (L.experts.gu_type == kQ8_0 && L.experts.d_type == kQ8_0) {
+            Bufs b;
+            cudaStream_t s;
+            ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+            std::vector<float> xh(N);
+            uint64_t st = 0x51ED270B27ull;
+            for (float& v : xh) {
+                st = st * 6364136223846793005ull + 1442695040888963407ull;
+                v = ((float) ((st >> 40) & 0xffffff) / (float) 0x800000 - 1.0f) * 0.7f;
+            }
+            float* x = b.alloc<float>(N);
+            ck(cudaMemcpy(x, xh.data(), N * 4, cudaMemcpyHostToDevice), "x");
+            void* xq = b.alloc<uint8_t>((size_t) (N / 32) * 36);
+            K::quantize_q8_1_rows(x, 1, N, xq, s);
+            gsync("quantize");
+            for (int e : {3, 200}) {
+                const std::vector<Entry> es = {{e, {0}}};
+                const Plan p = make_plan(es, L.experts.gate, L.experts.g_stride);
+                unsigned long long* d_ptr = b.alloc<unsigned long long>(2);
+                int32_t* d_start = b.alloc<int32_t>(3);
+                int32_t* d_n = b.alloc<int32_t>(4);
+                int32_t* d_tok = b.alloc<int32_t>(2);
+                int32_t* d_dst = b.alloc<int32_t>(2);
+                ck(cudaMemcpy(d_ptr, p.ptr.data(), p.ptr.size() * 8, cudaMemcpyHostToDevice), "ptr");
+                ck(cudaMemcpy(d_start, p.start.data(), p.start.size() * 4, cudaMemcpyHostToDevice), "start");
+                ck(cudaMemcpy(d_n, &p.ng, 4, cudaMemcpyHostToDevice), "n");
+                ck(cudaMemcpy(d_tok, p.tok.data(), p.tok.size() * 4, cudaMemcpyHostToDevice), "tok");
+                ck(cudaMemcpy(d_dst, p.dst.data(), p.dst.size() * 4, cudaMemcpyHostToDevice), "dst");
+                float* d_out = b.alloc<float>(N);
+                void* scratch = b.alloc<uint8_t>(K::native_expert_scratch_bytes(L.experts.L, 1));
+                gsync("alloc");
+                K::native_expert_grouped(L.experts.L, d_ptr, d_start, d_n, d_dst, d_tok, 1, 1, xq, scratch, d_out, s, 0);
+                gsync("native_expert_grouped");
+                std::vector<float> out(N);
+                ck(cudaMemcpy(out.data(), d_out, N * 4, cudaMemcpyDeviceToHost), "out");
+                // host reference
+                std::vector<uint8_t> wg(L.experts.g_stride), wu(L.experts.u_stride), wd(L.experts.d_stride);
+                ck(cudaMemcpy(wg.data(), L.experts.gate + (size_t) e * L.experts.g_stride, wg.size(), cudaMemcpyDeviceToHost), "wg");
+                ck(cudaMemcpy(wu.data(), L.experts.up + (size_t) e * L.experts.u_stride, wu.size(), cudaMemcpyDeviceToHost), "wu");
+                ck(cudaMemcpy(wd.data(), L.experts.down + (size_t) e * L.experts.d_stride, wd.size(), cudaMemcpyDeviceToHost), "wd");
+                std::vector<double> act(512);
+                for (int r = 0; r < 512; ++r) {
+                    double g = 0, u = 0;
+                    for (int c = 0; c < N; ++c) {
+                        g += (double) q8_0_value(wg, N, r, c) * xh[c];
+                        u += (double) q8_0_value(wu, N, r, c) * xh[c];
+                    }
+                    act[r] = g / (1.0 + std::exp(-g)) * u;
+                }
+                double d2 = 0, r2 = 0;
+                for (int r = 0; r < N; ++r) {
+                    double o = 0;
+                    for (int c = 0; c < 512; ++c) o += (double) q8_0_value(wd, 512, r, c) * act[c];
+                    d2 += (out[r] - o) * (out[r] - o);
+                    r2 += o * o;
+                }
+                const double rel = std::sqrt(d2 / std::max(r2, 1e-30));
+                char line[200];
+                std::snprintf(line, sizeof(line), "  expert %3d (Q8_0, one token) against the host reference: rel. L2 %.3e (q8_1 activations) %s\n", e, rel,
+                              rel < 2e-2 ? "ok" : "TOO LARGE");
+                log += line;
+                std::fputs(line, stdout);
+                if (!(rel < 2e-2)) ++bad;
+            }
+            cudaStreamDestroy(s);
+        }
+        if (msg && msg_len) std::snprintf(msg, msg_len, "check_mtp: %s (%d failures)", bad ? "FAILED" : "ok", bad);
+        return bad ? FLE_BASALT_E_SELFTEST : FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        return fail(msg, msg_len, std::string("check_mtp: ") + e.what());
+    }
+}
+
 FLE_BASALT_EXPORT int fle_basalt_weights_report(fle_basalt_ctx* ctx, char* buf, size_t n) {
-    if (ctx == nullptr || ctx->w == nullptr || buf == nullptr || n == 0) return FLE_BASALT_E_ARG;
-    std::snprintf(buf, n, "%s", ctx->w->report().c_str());
+    if (ctx == nullptr || (ctx->w == nullptr && ctx->wm == nullptr) || buf == nullptr || n == 0) return FLE_BASALT_E_ARG;
+    std::string r = ctx->w != nullptr ? ctx->w->report() : std::string();
+    if (ctx->wm != nullptr) r += "MTP draft layer (V2):\n" + ctx->wm->report();
+    std::snprintf(buf, n, "%s", r.c_str());
     return FLE_BASALT_OK;
 }
 

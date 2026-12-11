@@ -35,6 +35,9 @@ struct fle_basalt_api {
     fle_basalt_window_run_t        window_run        = nullptr;
     fle_basalt_window_commit_t     window_commit     = nullptr;
     fle_basalt_state_digest_t      state_digest      = nullptr;
+    // V2 (Marble): the MTP draft layer
+    int (*mtp_init)(fle_basalt_ctx *, const fle_basalt_model_ptrs *) = nullptr;
+    int (*mtp_shadow_step)(fle_basalt_ctx *, fle_basalt_mtp_shadow_args *) = nullptr;
     int                       (*mem_info)(int, uint64_t *, uint64_t *) = nullptr;
     fle_basalt_last_error_t      last_error      = nullptr;
     bool                      selftest_ok = false;
@@ -68,5 +71,7 @@ void fle_basalt_memory_event(const llama_memory_hybrid_idx * mem, int kind, int 
 enum { FLE_BASALT_EV_CHANGE = 0, FLE_BASALT_EV_STATE_WRITE = 1, FLE_BASALT_EV_SEQ_RM = 2 };
 void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);  // after FLE's graph: Basalt's step and the comparison
 void fle_basalt_note_ple_rows(const int32_t * idx, size_t n);                                           // the PLE rows set_input gathered for this ubatch
+// V2b (Marble): MTP draft shadow (FLE_BASALT_MTP=schatten with FLE_BASALT=1): graph_mtp names its input h rows "fle_mtp_h_in" and keeps them as an output
+bool fle_basalt_mtp_shadow_on();
 
 #endif // FLE_BASALT_DECODE

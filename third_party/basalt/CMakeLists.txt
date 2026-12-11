@@ -134,3 +134,10 @@ target_include_directories(test-fle-basalt-weights PRIVATE ${CMAKE_SOURCE_DIR}/i
 target_link_libraries(test-fle-basalt-weights PRIVATE llama-common llama ggml ${CMAKE_DL_LIBS})
 add_dependencies(test-fle-basalt-weights fle-basalt)
 set_target_properties(test-fle-basalt-weights PROPERTIES CXX_STANDARD 17)
+
+# V2 (Marble): loads the MTP v2 draft file through FLE's llama_model, builds the draft layer (fle_basalt_mtp_init), runs fle_basalt_check_mtp
+add_executable(test-fle-basalt-mtp ${CMAKE_SOURCE_DIR}/tests/test-fle-basalt-mtp.cpp)
+target_include_directories(test-fle-basalt-mtp PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test-fle-basalt-mtp PRIVATE llama-common llama ggml ${CMAKE_DL_LIBS})
+add_dependencies(test-fle-basalt-mtp fle-basalt)
+set_target_properties(test-fle-basalt-mtp PROPERTIES CXX_STANDARD 17)

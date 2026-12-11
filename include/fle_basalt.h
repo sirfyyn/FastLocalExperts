@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 6   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT
+#define FLE_BASALT_API_VERSION 7   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -100,6 +100,14 @@ int         fle_basalt_mem_info(int gpu, uint64_t* free_bytes, uint64_t* total_b
 int         fle_basalt_check_layer0(fle_basalt_ctx* ctx, int32_t token, const char* out_dir, char* msg, size_t msg_len);
 int         fle_basalt_check_expert_parity(fle_basalt_ctx* ctx, int il, char* msg, size_t msg_len);
 
+// V2 (Marble): the MTP draft layer.  fle_basalt_mtp_init builds it from the DRAFT model's tensor table (blk.40.* with nextn.*, output.weight,
+// token_embd.weight; same GPU as fle_basalt_init): hc8 from Q8_0 (lossless) or F16, eh_proj split into its e and h halves, router F32 -> BF16, the
+// Q8_0 experts stacked in place.  fle_basalt_check_mtp: hc8 from Q8_0 against the hc8 rule applied to the dequantized values (host), expert parity
+// blob vs stacked, and the routed experts against a host reference (dequantized Q8_0, float activations).
+int         fle_basalt_mtp_init(fle_basalt_ctx* ctx, const fle_basalt_model_ptrs* draft);
+int         fle_basalt_check_mtp(fle_basalt_ctx* ctx, char* msg, size_t msg_len);
+// (fle_basalt_mtp_shadow_step: below fle_basalt_cells)
+
 // Step S2a (shadow mode, FLE_BASALT=schatten): Basalt computes every decode step T = 1 from FLE's cell state and FLE's embedding / PLE rows and returns its
 // logits; FLE compares them with its own and never uses them.  Device pointers below belong to FLE and are only READ (and only between the calls).
 //
@@ -118,6 +126,19 @@ typedef struct fle_basalt_cells {
     int32_t     replay;            // S4: 1 = rs_replay layout: r[il] is [column][8192] with 3 + n_pend columns and ple_hist [column][8192] with 9 + n_pend columns, the committed window in the first columns
     int32_t     reserved2;
 } fle_basalt_cells;
+
+// V2b (Marble): the MTP draft layer for n_rows rows next to FLE's ggml draft graph (shadow: reads the draft context's q8_0 rows, writes nothing).  Needs the main arena.
+typedef struct fle_basalt_mtp_shadow_args {
+    int32_t             n_rows;       // 1..8
+    int32_t             reserved;
+    const int32_t*      pos;          // host [n_rows]: positions of the rows (cell = position)
+    const float*        embd;         // host [n_rows][2048]: embedding rows of the rows' tokens (the draft file's token_embd)
+    const float* const* h_rows;       // host [n_rows]: device pointers to the input h rows (8192 floats each, FLE's draft graph input)
+    fle_basalt_cells    cells;        // the draft context: k[0] / v[0] / idx[0] = layer 40's rows (q8_0), kv_row_bytes, idx_row_bytes, rot
+    float*              logits;       // host [n_rows][248320] out (full head, no shortlist)
+    float*              h_out;        // host [n_rows][8192] out: R after the layer (FLE's h_nextn)
+} fle_basalt_mtp_shadow_args;
+int         fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt_mtp_shadow_args* args);
 
 typedef struct fle_basalt_step_args {
     int32_t      pos;              // position of the token (= cells.pos of the hand-over)

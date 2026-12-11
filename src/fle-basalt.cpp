@@ -95,6 +95,8 @@ void load_once() {
     resolve(h, "fle_basalt_window_run", a.window_run);
     resolve(h, "fle_basalt_window_commit", a.window_commit);
     resolve(h, "fle_basalt_state_digest", a.state_digest);
+    resolve(h, "fle_basalt_mtp_init", a.mtp_init);                // V2 (Marble)
+    resolve(h, "fle_basalt_mtp_shadow_step", a.mtp_shadow_step);
     resolve(h, "fle_basalt_mem_info", a.mem_info);
     resolve(h, "fle_basalt_last_error", a.last_error);
     if (a.api_version() != FLE_BASALT_API_VERSION) {

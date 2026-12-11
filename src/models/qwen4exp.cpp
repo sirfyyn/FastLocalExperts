@@ -1014,6 +1014,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(tok_embd, "mtp_tok_embd", il);
 
     ggml_tensor * h = inp->h;
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_mtp_shadow_on()) { ggml_set_name(h, "fle_mtp_h_in"); ggml_set_output(h); }   // V2b: the MTP shadow reads the input h rows after the graph
+#endif
+#line 1013
 
     res->add_input(std::move(inp));
 

@@ -31,7 +31,7 @@ constexpr int kQ8_0 = 8, kQ4K = 12, kQ5K = 13, kF32 = 0, kF16 = 1, kBF16 = 30;  
 void set_last_error(const std::string& s);   ///< text for fle_basalt_last_error() (thread-local)
 
 /// Where the extra device memory went (MiB in the report).
-enum MemCat { kMemHc8 = 0, kMemRouter, kMemShexpGate, kMemBetaAlpha, kMemPle, kMemExpertTables, kMemScratch, kMemCats };
+enum MemCat { kMemHc8 = 0, kMemRouter, kMemShexpGate, kMemBetaAlpha, kMemPle, kMemExpertTables, kMemScratch, kMemMtp, kMemCats };
 const char* mem_cat_name(int c);
 
 struct HcMat {
@@ -86,6 +86,20 @@ struct Head {
     int64_t n_vocab = 248320;
 };
 
+/// V2 (Marble): the extra parts of the MTP draft layer (blk.40 of the draft file, FLE's graph_mtp, qwen4exp.cpp): the layer itself is a QSA Layer.
+/// Input of a row: e = rms(token_embd[tok]) * enorm (2048), h = per stream rms(R_s) * hnorm[s] (4 x 2048, FLE's per-stream convention),
+/// res = eh_proj([e ; h_s]) per stream = eh_e * e + eh_h * h_s (eh_proj split at the block boundary into its e and h halves, Q8_0 [2048][2048] each).
+struct MtpNextn {
+    const void* eh_e = nullptr;          ///< Q8_0 [2048 rows][2048] (own copy: blocks 0..63 of each eh_proj row)
+    const void* eh_h = nullptr;          ///< Q8_0 [2048 rows][2048] (own copy: blocks 64..127)
+    const float* enorm = nullptr;        ///< F32 [2048], in place
+    const float* hnorm = nullptr;        ///< F32 [4][2048], in place
+    HcHalf head;                         ///< nextn.hc_head_{norm,down,up} (final mixer of the draft layer); inject unused
+    const void* out_w = nullptr;         ///< output.weight Q8_0 of the draft file, in place
+    const void* embd = nullptr;          ///< token_embd.weight of the draft file on the device, if there
+    const void* embd_host = nullptr;     ///< else its host copy
+};
+
 struct TensorRef {
     const void* data = nullptr;
     int type = -1;
@@ -102,15 +116,20 @@ public:
 
     /// Builds layers [il0, il1) (default all 40), the head and the PLE block of layer 1.  Throws std::runtime_error with the reason.
     void build(int il0 = 0, int il1 = kLayers, bool head = true, bool ple = true);
+    /// V2: builds the MTP draft layer (blk.40.* incl. nextn.*, output.weight, token_embd.weight) from a draft model's table.  Throws on failure.
+    void build_mtp();
 
     std::vector<Layer> layers;
     Head head;
+    Layer mtp;                           ///< V2: the draft layer (il 40), built by build_mtp
+    MtpNextn nextn;
     basalt::kernels::PleWeights ple1;
     uint64_t mem[kMemCats] = {};
     uint64_t hc8_bytes_total = 0;
     int gpu;
 
     std::string report() const;
+    const TensorRef* find(const std::string& name) const { auto it = t_.find(name); return it == t_.end() ? nullptr : &it->second; }   ///< V2: checks
 
 private:
     std::map<std::string, TensorRef> t_;
@@ -118,9 +137,13 @@ private:
 
     const TensorRef& tensor(const std::string& name, int type, std::initializer_list<int64_t> ne) const;
     const TensorRef& tensor_any(const std::string& name) const;
+    const TensorRef& tensor_n(const std::string& name, int type, int64_t n_elements) const;   ///< V2: any shape with this many elements, on this GPU
     void* dalloc(size_t bytes, MemCat c, const char* what);
     HcMat make_hc8(const void* f16_dev, int rows, int cols, int g, const char* what);
+    HcMat make_hc8_q8_0(const void* q8_dev, int rows, int cols, int g, const char* what);   ///< V2: hc8 from Q8_0 rows (codes and scales taken over, lossless)
+    HcMat make_hc8_any(const TensorRef& t, size_t row_off, int rows, int cols, int g, const char* what);   ///< F16 or Q8_0 source, rows from row_off
     void build_layer(int il);
+    void build_layer_into(int il, Layer& L);
     void build_hc_half(int il, bool attn, HcHalf& H);
     void build_moe(int il, Layer& L);
     void build_experts(int il, Experts& E);
@@ -143,4 +166,5 @@ struct fle_basalt_ctx {
     int     shape_ref = -1;   // the value written to active_shape_index_ref()
     fle_basalt::Weights* w = nullptr;
     fle_basalt::Shadow* sh = nullptr;   // S2a: arena + buffers of the shadow mode, made at the first hand-over
+    fle_basalt::Weights* wm = nullptr;  // V2 (Marble): the MTP draft layer from the draft model's tensors (fle_basalt_mtp_init)
 };
