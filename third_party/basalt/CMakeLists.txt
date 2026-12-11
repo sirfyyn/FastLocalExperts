@@ -66,6 +66,7 @@ set(FLE_BASALT_SOURCES
     fle/fle_weights.cu                                 # S1: weights from FLE's tensors
     fle/fle_check.cu                                   # S1: checks (layer 0 chain, expert parity)
     fle/fle_shadow.cu                                  # S2a: shadow mode (hand-over kernels, step T = 1)
+    fle/fle_q8.cu                                      # S5: FLE's q8_0 indexer rows (write, hand-over), ggml's quantize rule
 )
 
 # --use_fast_math only for the files Basalt builds with it (Basalt CMakeLists.txt:918-940)
@@ -80,6 +81,7 @@ set(FLE_BASALT_FAST_MATH
     ${FLE_BASALT_KERNELS}/native_gr_norm.cu
     ${FLE_BASALT_KERNELS}/native_qsa_indexer.cu
     ${FLE_BASALT_KERNELS}/qsa_dec_fused.cu
+    fle/fle_q8.cu                                      # S5: like ggml-cuda (-use_fast_math), so the q8_0 rounding is ggml's
 )
 foreach(_f IN LISTS FLE_BASALT_FAST_MATH)
     set_source_files_properties(${_f} PROPERTIES COMPILE_OPTIONS "--use_fast_math")

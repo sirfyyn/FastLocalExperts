@@ -1,4 +1,5 @@
 // Adapted from Basalt include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: S5 (2026-12-11) QsaDecKvPost::k_fq8 / v_fq8 / fq8_row_bytes / fq8_skip.
 // include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp - the per-token work of a QSA decode layer between its projections, for
 // the T rows of a window in one launch each, with the arithmetic of the separate kernels bit for bit:
 //
@@ -34,6 +35,14 @@ struct QsaDecKvPost {
     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
     uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
     const int32_t* page_table = nullptr;
+    /// FLE (S5): non-null: K (normed, rotated) and V go as ggml q8_0 blocks (quantize_f32_q8_0_block's rule) straight into FLE's cache
+    /// rows (cell = position, `fq8_row_bytes` a row, KV head h at h * head_dim / 32 * 34 bytes) instead of any pool here.
+    /// `fq8_skip` (device int, may be null): rows t < *fq8_skip are not stored (FLE computed them; their cells stay as FLE wrote them).
+    /// `fq8_rot`: FLE's Hadamard rotation of its quantized cells (attn_rot): bit 0 K per head (256), bit 1 V in blocks of 64.
+    uint8_t *k_fq8 = nullptr, *v_fq8 = nullptr;
+    int64_t fq8_row_bytes = 0;
+    const int32_t* fq8_skip = nullptr;
+    int fq8_rot = 0;
     KvHostPools host;                   ///< the host copy, when the cache streams
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer (a dense layer)
     const float* idx_k_norm = nullptr;  ///< [idx_dim]

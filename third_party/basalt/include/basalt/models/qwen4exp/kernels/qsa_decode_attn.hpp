@@ -1,4 +1,5 @@
 // Adapted from Basalt include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: S5 (2026-12-11) QsaAttnPools::k_fq8 / v_fq8 / fq8_row_bytes.
 // include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp - split-K decode attention over the selected cells.
 //
 // A simple attention kernel runs one block per query head (24 blocks on a 48-SM part), reads each key row with one
@@ -34,6 +35,13 @@ struct QsaAttnPools {
     const uint8_t* v_q51 = nullptr;     ///< k8v5 Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     const int32_t* page_table = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
+    /// FLE (S5): FLE's own q8_0 cache rows, cell index = position, no page table: row `cell` at `cell * fq8_row_bytes`,
+    /// KV head h at `h * (head_dim / 32 * 34)` bytes in it (ggml block_q8_0: fp16 d, 32 int8).  Only qsa_dec_attn's
+    /// tensor-core verify path reads them (8 query heads per KV head); non-null takes precedence over every other pool.
+    const uint8_t* k_fq8 = nullptr;
+    const uint8_t* v_fq8 = nullptr;
+    int64_t fq8_row_bytes = 0;
+    bool fq8_vrot = false;              ///< FLE's V rows are Hadamard-rotated in blocks of 64 (attn_rot): the output is rotated back (the query carries K's rotation)
 };
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.

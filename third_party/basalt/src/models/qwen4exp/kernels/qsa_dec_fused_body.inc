@@ -1,4 +1,6 @@
 // Adapted from Basalt src/models/qwen4exp/kernels/qsa_dec_fused_body.inc @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: S5 (2026-12-11) fle_fwht64, fle_q8_0_store and the k_fq8 branch of kv_post_dev (K/V into FLE's q8_0 cache rows, rotated like FLE's attn_rot),
+// marked "FLE change (S5)".
 // qsa_dec_fused_body.inc - the code of qsa_dec_fused.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
@@ -237,6 +239,34 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
     }
 }
 
+// FLE change (S5): FLE's V rotation (attn_rot, ggml_gen_hadamard 64 x 64 in each block of 64 values, natural order, 1/8): fwht_row's butterflies over the
+// low six index bits.  Every thread of the block calls it; scratch holds HD floats and must be free (the caller syncs before reusing it).
+__device__ __forceinline__ float fle_fwht64(float x, float* scratch, int d) {
+    x *= 1.0f / 8.0f;
+#pragma unroll
+    for (int bit = 1; bit < 32; bit <<= 1) {
+        const float peer = __shfl_xor_sync(0xffffffffu, x, bit);
+        x = (d & bit) ? __fsub_rn(peer, x) : __fadd_rn(x, peer);
+    }
+    scratch[d] = x;
+    __syncthreads();
+    const float peer = scratch[d ^ 32];
+    return (d & 32) ? __fsub_rn(peer, x) : __fadd_rn(x, peer);
+}
+
+// FLE change (S5): one value of a 32-value group (one warp, lane = element) into a ggml block_q8_0 (fp16 d, then 32 int8), with
+// ggml-cuda's quantize_f32_q8_0_block expressions under the same --use_fast_math (max |x| is exact in any order).
+__device__ __forceinline__ void fle_q8_0_store(float x, int lane, unsigned char* blk, bool store) {
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / ((1 << 7) - 1);
+    const float id = d ? 1.0f / d : 0.0f;
+    if (!store) return;
+    if (lane == 0) *reinterpret_cast<__half*>(blk) = __float2half(d);
+    blk[2 + lane] = (unsigned char) (int8_t) roundf(x * id);
+}
+
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
 template <bool TAB, bool KV8>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
@@ -255,7 +285,20 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         rope_row<TAB>(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
         const float y = row[d];
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
-        if (a.k_q80 != nullptr) {
+        if (a.k_fq8 != nullptr) {   // FLE change (S5): straight into FLE's q8_0 rows, rotated as FLE rotates them (fq8_rot)
+            float kr[] = {y};
+            if (a.fq8_rot & 1) fwht_row(kr, row, d);   // K: 256 x 256 per head, the query gets the same (QsaDecQPost::rot)
+            float vr = v;
+            if (a.fq8_rot & 2) {   // V: 64 x 64 blocks, undone on the attention output
+                __syncthreads();   // fwht_row's last exchange read the scratch
+                vr = fle_fwht64(v, row, d);
+            }
+            kp[d] = kr[0];
+            const bool store = a.fq8_skip == nullptr || t >= __ldg(a.fq8_skip);
+            const long long off = pos * a.fq8_row_bytes + (long long) h * (HD / 32 * 34) + (d >> 5) * 34;
+            fle_q8_0_store(kr[0], d & 31, a.k_fq8 + off, store);
+            fle_q8_0_store(vr, d & 31, a.v_fq8 + off, store);
+        } else if (a.k_q80 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];

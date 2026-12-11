@@ -1,5 +1,7 @@
 // Adapted from Basalt src/models/qwen4exp/kernels/qsa_dec_attn_body.inc @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
-// FLE changes: Apache-2.0 section marked (NInfer); no code change.
+// FLE changes: Apache-2.0 section marked (NInfer); S5 (2026-12-11): KV mode 7 reads FLE's own q8_0 cache rows in verify_attn
+// (VSmem/verify_attn/verify_attn_launch template FQ8, kv_mode_of, qsa_dec_attn_supported, dispatch) and rotates the output back when FLE's V rows are
+// Hadamard-rotated (AttnArgs::vrot, verify_attn_merge), each change marked "FLE change (S5)".
 // Contains an Apache-2.0 section adapted from NInfer (https://github.com/Neroued/ninfer), see the BEGIN/END markers below and NOTICE-basalt.md.
 // qsa_dec_attn_body.inc - the code of qsa_dec_attn.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
 // shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
@@ -110,6 +112,7 @@ struct AttnArgs {
     float* attn_gated;
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
     int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence)
+    int vrot = 0;              // FLE change (S5): verify_attn_merge rotates each head's output back with FLE's 64 x 64 V rotation
 };
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them
@@ -739,7 +742,8 @@ __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
 
 // ===== BEGIN Apache-2.0 section (NInfer, https://github.com/Neroued/ninfer, sparse_gqa compact/cache kernels; Basalt lines 737-1171) =====
 // This section is adapted from NInfer (Copyright Neroued and the ninfer contributors), licensed under the Apache License 2.0
-// (licenses/LICENSE-Apache-2.0).  Changed from Basalt only by this notice.  See NOTICE-basalt.md.
+// (licenses/LICENSE-Apache-2.0).  Changed from Basalt by this notice and by the FLE changes (S5) marked below
+// (FLE's q8_0 rows staged and expanded in verify_attn, the output rotated back in verify_attn_merge).  See NOTICE-basalt.md.
 // ---- verify and batch rows of an INT8 cache on tensor cores (8 query heads per KV head), after NInfer's sparse_gqa compact
 // kernel (src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh and cache.cuh, Apache-2.0): the query heads are the MMA's
 // eight columns, K . Q^T and V^T . P in fp16 with fp32 accumulation, the INT8 codes expanded to fp16 in shared memory.
@@ -754,13 +758,17 @@ constexpr int VROW = HD + 8;         // fp16 tile row in halves (528 B): eight l
 int v_spans(int64_t cap) { return (int) ((cap + VSPAN - 1) / VSPAN); }
 
 // STG tiles' INT8 codes in flight, one fp16 tile (K, then V)
-template <int STG> struct VSmem {
-    alignas(16) int8_t kc[STG][VT][HD];
-    alignas(16) int8_t vc[STG][VT][HD];
-    alignas(16) uint16_t ks[STG][VT][NSC];
-    alignas(16) uint16_t vs[STG][VT][NSC];
+// FLE change (S5): FQ8 stages FLE's q8_0 rows as they are (8 ggml blocks of 34 bytes a KV head, the fp16 scale inside), no separate scales.
+constexpr int FQ8_ROW = HD / 32 * 34;   // 272 bytes, a multiple of 16
+template <int STG, bool FQ8 = false> struct VSmem {
+    static constexpr int CROW = FQ8 ? FQ8_ROW : HD;
+    static constexpr int NS = FQ8 ? 1 : NSC;
+    alignas(16) int8_t kc[STG][VT][CROW];
+    alignas(16) int8_t vc[STG][VT][CROW];
+    alignas(16) uint16_t ks[STG][VT][NS];
+    alignas(16) uint16_t vs[STG][VT][NS];
     alignas(16) __half tile[VT][VROW];
-    int row[VSPAN];                  // pool row of each entry of the span, -1 masked
+    int row[VSPAN];                  // pool row of each entry of the span, -1 masked (FQ8: the cell)
 };
 __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still allowed in flight
     switch (pending) {
@@ -814,12 +822,14 @@ template <int RP> struct VCombine {
 };
 
 // RP rows a block, NW warps (two a row, the rest only stage and expand), STG tiles staged ahead
-template <int RP, int NW, int STG, bool SEG>
+template <int RP, int NW, int STG, bool SEG, bool FQ8 = false>
 __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
     if constexpr (G == 8) {
-        static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(VSmem<STG>) && STG <= 4, "verify_attn: shape");
+        using Sm = VSmem<STG, FQ8>;
+        static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(Sm) && STG <= 4, "verify_attn: shape");
+        static_assert(!(FQ8 && SEG), "verify_attn: FLE q8_0 rows only without the segment table");
         extern __shared__ __align__(16) unsigned char smem_raw[];
-        VSmem<STG>& sm = *reinterpret_cast<VSmem<STG>*>(smem_raw);
+        Sm& sm = *reinterpret_cast<Sm*>(smem_raw);
         constexpr int NT = 32 * NW;
         pdl_launch_dependents();
         pdl_wait();
@@ -876,37 +886,67 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             int r = -1;
             if (e < max_ids) {
                 const int cell = all_prefix ? e : __ldg(ids + e);
-                const int page = pools.page_table[cell / a.page_size];
-                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                if constexpr (FQ8) {
+                    r = cell;   // FLE's cache: cell index = position, no pages
+                } else {
+                    const int page = pools.page_table[cell / a.page_size];
+                    if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                }
             }
             sm.row[j] = r;
         }
+        constexpr int CROW = Sm::CROW, NS = Sm::NS;
         auto stage = [&](int i, bool key) {
             const int* rr = sm.row + i * VT;
-            int8_t(*dst)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
-            uint16_t(*dsc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
-            const int8_t* src = key ? pools.k_q : pools.v_q;
-            const uint16_t* ssc = key ? pools.k_scale : pools.v_scale;
-            for (int j = t; j < VT * (HD / 16); j += NT) {
-                const int c = j / (HD / 16), o = j % (HD / 16);
-                const long long r = rr[c];
-                if (r >= 0) cp_async16(&dst[c][o * 16], src + r * HD + o * 16);
-                else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
-            }
-            for (int c = t; c < VT; c += NT) {
-                const long long r = rr[c];
-                if (r >= 0) cp_async8(&dsc[c][0], ssc + r * NSC);
-                else *reinterpret_cast<uint2*>(&dsc[c][0]) = make_uint2(0, 0);
+            int8_t(*dst)[CROW] = key ? sm.kc[i % STG] : sm.vc[i % STG];
+            if constexpr (FQ8) {
+                // FLE change (S5): the KV head's 272 bytes of the cell's q8_0 row, 17 copies of 16 bytes (row and head offsets are multiples of 16)
+                const unsigned char* src = key ? pools.k_fq8 : pools.v_fq8;
+                for (int j = t; j < VT * (FQ8_ROW / 16); j += NT) {
+                    const int c = j / (FQ8_ROW / 16), o = j % (FQ8_ROW / 16);
+                    const long long r = rr[c];
+                    if (r >= 0) cp_async16(&dst[c][o * 16], src + r * pools.fq8_row_bytes + (long long) kvh * FQ8_ROW + o * 16);
+                    else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                }
+            } else {
+                uint16_t(*dsc)[NS] = key ? sm.ks[i % STG] : sm.vs[i % STG];
+                const int8_t* src = key ? pools.k_q : pools.v_q;
+                const uint16_t* ssc = key ? pools.k_scale : pools.v_scale;
+                for (int j = t; j < VT * (HD / 16); j += NT) {
+                    const int c = j / (HD / 16), o = j % (HD / 16);
+                    const long long r = rr[c];
+                    if (r >= 0) cp_async16(&dst[c][o * 16], src + r * HD + o * 16);
+                    else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                }
+                for (int c = t; c < VT; c += NT) {
+                    const long long r = rr[c];
+                    if (r >= 0) cp_async8(&dsc[c][0], ssc + r * NSC);
+                    else *reinterpret_cast<uint2*>(&dsc[c][0]) = make_uint2(0, 0);
+                }
             }
         };
         auto expand = [&](int i, bool key) {
-            const int8_t(*src)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
-            const uint16_t(*sc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
-            for (int j = t; j < VT * (HD / 8); j += NT) {
-                const int c = j / (HD / 8), o = j % (HD / 8);
-                const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
-                *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
-                    v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+            const int8_t(*src)[CROW] = key ? sm.kc[i % STG] : sm.vc[i % STG];
+            if constexpr (FQ8) {
+                // FLE change (S5): eight codes of a ggml block (2-byte aligned inside the 34-byte block) and the block's fp16 scale, the same expansion
+                for (int j = t; j < VT * (HD / 8); j += NT) {
+                    const int c = j / (HD / 8), o = j % (HD / 8);
+                    const unsigned char* blk = reinterpret_cast<const unsigned char*>(&src[c][0]) + (o >> 2) * 34;
+                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2 + (o & 3) * 8);
+                    uint2 packed;
+                    packed.x = (unsigned) q16[0] | ((unsigned) q16[1] << 16);
+                    packed.y = (unsigned) q16[2] | ((unsigned) q16[3] << 16);
+                    *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
+                        v_expand8(packed, __ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+                }
+            } else {
+                const uint16_t(*sc)[NS] = key ? sm.ks[i % STG] : sm.vs[i % STG];
+                for (int j = t; j < VT * (HD / 8); j += NT) {
+                    const int c = j / (HD / 8), o = j % (HD / 8);
+                    const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
+                    *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
+                        v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
+                }
             }
         };
         constexpr float SL2 = 1.4426950408889634f / 16.0f;   // log2(e) / sqrt(head_dim)
@@ -1107,7 +1147,20 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
         acc = fmaf(pa[(size_t) c * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
-    const float o = L > 0.0f ? acc / L : 0.0f;
+    float o = L > 0.0f ? acc / L : 0.0f;
+    if (a.vrot) {   // FLE change (S5): FLE's V rows are rotated (H64 / 8 per block of 64, its own inverse): the head's output is rotated back, fwht_row's butterflies
+        __shared__ float s_rot[HD];
+        o *= 1.0f / 8.0f;
+#pragma unroll
+        for (int bit = 1; bit < 32; bit <<= 1) {
+            const float peer = __shfl_xor_sync(0xffffffffu, o, bit);
+            o = (d & bit) ? __fsub_rn(peer, o) : __fadd_rn(o, peer);
+        }
+        s_rot[d] = o;
+        __syncthreads();
+        const float peer = s_rot[d ^ 32];
+        o = (d & 32) ? __fsub_rn(peer, o) : __fadd_rn(o, peer);
+    }
     a.attn[((size_t) qi * n_head + h) * HD + d] = o;
     if (a.attn_gated != nullptr) {
         const float raw = a.q_full[((size_t) qi * n_head + h) * 2 * HD + HD + d];
@@ -1120,6 +1173,8 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
+    if (p.k_fq8 != nullptr)   // FLE change (S5): FLE's q8_0 rows (mode 7), tensor-core verify path only
+        return (p.v_fq8 != nullptr && a16(p.k_fq8) && a16(p.v_fq8) && p.fq8_row_bytes > 0 && (p.fq8_row_bytes & 15) == 0) ? 7 : -1;
     if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // --kv q4_0 / nvfp4: packed blocks, staged into the int8 rows (mode 5/6)
         return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4) &&
                 ((uintptr_t) p.k_q4 & 7) == 0) ? (p.kv_fp4 ? 6 : 5) : -1;
@@ -1157,18 +1212,18 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // the tiles), one tile staged ahead.
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
-template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
+template <bool SEG, bool FQ8 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     if (n_rows == 1) {
-        constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG>;
-        constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
-        opt_in_merge<4 + SEG>(k, bytes);
+        constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG, FQ8>;
+        constexpr size_t bytes = sizeof(VSmem<VSTG_ONE, FQ8>);
+        opt_in_merge<(FQ8 ? 8 : 4) + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_ONE), bytes, st, a);
     } else {
-        constexpr auto k = verify_attn<VRP_WIDE, VNW_WIDE, VSTG_WIDE, SEG>;
-        constexpr size_t bytes = sizeof(VSmem<VSTG_WIDE>);
-        opt_in_merge<6 + SEG>(k, bytes);
+        constexpr auto k = verify_attn<VRP_WIDE, VNW_WIDE, VSTG_WIDE, SEG, FQ8>;
+        constexpr size_t bytes = sizeof(VSmem<VSTG_WIDE, FQ8>);
+        opt_in_merge<(FQ8 ? 10 : 6) + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_WIDE), bytes, st, a);
     }
     if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
@@ -1181,8 +1236,9 @@ template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t
 }  // namespace
 
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
-    return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && kv_mode_of(pools) >= 0 &&
-           pools.page_table != nullptr;
+    const int mode = kv_mode_of(pools);
+    return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && mode >= 0 &&
+           (mode == 7 ? G == 8 : pools.page_table != nullptr);   // FLE change (S5): mode 7 has no page table
 }
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -1206,6 +1262,17 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    if (mode == 7) {   // FLE change (S5): FLE's q8_0 rows, every row count on the tensor-core verify path
+        a.n_rows = (int) n_q;
+        a.vrot = pools.fq8_vrot ? 1 : 0;
+        verify_attn_launch<false, true>(a, (int) n_q, st, merge_after);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
     if (mode == 6) {   // NVFP4 stores rotated keys, so the unrotated draft path never uses it.
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);

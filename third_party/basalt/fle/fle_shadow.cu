@@ -1,5 +1,9 @@
 // fle_shadow.cu - FLE code (MIT like the rest of FLE), M2d step S2a: shadow mode of the Basalt decode path.
 //
+// S5 (11.12.2026, Max Nr. 1979): with FLE's caches in q8_0 (-ctk q8_0 -ctv q8_0: K/V rows 544 bytes, indexer rows 272 bytes) the arena holds no K/V at all;
+// Basalt's attention reads FLE's q8_0 rows (qsa_dec_attn mode 7), kv_post quantizes the new rows into them, the hand-over converts no K/V.  f16 caches keep the
+// int8-64 arena below.  The shadow step (S2a) needs the f16 arena (it must not write FLE's cells).
+//
 //   fle_basalt_shadow_handover   copies FLE's cell state of ONE sequence into Basalt's arena (GDN state with transposition, conv history, K/V f16 -> int8-64 pages,
 //                                indexer raw keys -> idx_pooled / idx_tail / idx_dead, PLE history of layer 1).  Everything, before every step (slow is allowed).
 //   fle_basalt_shadow_step       one decode step T = 1 with Basalt's kernels on that arena and FLE's embedding row / PLE row (host rows, passed in);
@@ -53,6 +57,12 @@
 
 namespace K = basalt::kernels;
 using namespace fle_basalt;
+
+// S5: FLE's q8_0 indexer rows (fle_q8.cu, built with --use_fast_math like ggml-cuda)
+namespace fle_basalt_q8 {
+void idx_cell_write_q8(const float* raw, const float* pooled_base, void* dst_base, long long row_bytes, const int32_t* d_pos, int t, cudaStream_t s);
+void idx_raw_q8(const void* src, long long row_bytes, float* dst, long long n, cudaStream_t s);
+}  // namespace fle_basalt_q8
 
 namespace {
 
@@ -285,6 +295,10 @@ struct Shadow {
     // S2b
     fle_basalt_cells fc{};         // FLE's cell pointers of the last hand-over (K/V/indexer rows are written there by the double write)
     bool dbl = false;              // the running step writes the f16 cells of FLE as well
+    // S5 (Max Nr. 1979): FLE's K/V and indexer caches are q8_0 (rows 544 / 272 bytes).  Then the arena holds no K/V: the attention reads FLE's q8_0 rows, kv_post
+    // writes the new rows straight into them (ggml's quantize rule), the indexer rows are written as q8_0.  Fixed by the first hand-over (the arena is made then).
+    bool fq8 = false;
+    int rot = 0;                   // S5: FLE's Hadamard rotation of the q8_0 cells (fle_basalt_cells::rot): bit 0 K and the query (256), bit 1 V and the output (64)
     int cur_pos = 0;               // position of the running step
     const void* dev_checked = nullptr;   // the last logits_dev pointer that was checked to be device memory of this GPU
     std::vector<int32_t> hs, hp;   // step rows (host, reused)
@@ -328,10 +342,11 @@ void shadow_free(Shadow* s) { delete s; }
 
 namespace {
 
-Shadow* make_shadow(fle_basalt_ctx* ctx) {
+Shadow* make_shadow(fle_basalt_ctx* ctx, bool fq8) {
     std::unique_ptr<Shadow> up(new Shadow());
     Shadow& s = *up;
     s.gpu = ctx->gpu;
+    s.fq8 = fq8;
     s.W = ctx->w;
     CK(cudaSetDevice(s.gpu));
     {
@@ -415,10 +430,12 @@ Shadow* make_shadow(fle_basalt_ctx* ctx) {
     for (int il = 0; il < NL; ++il) {
         if (!W.layers[il].qsa) continue;
         Qst& st = s.q[il];
-        st.k_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD); st.v_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD);
-        st.k_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4); st.v_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4);
-        st.page_table = dalloc_zero<int32_t>(s.n_pages);
-        CK(cudaMemcpy(st.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice));
+        if (!s.fq8) {   // S5: with FLE's q8_0 cache the arena holds no K/V
+            st.k_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD); st.v_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD);
+            st.k_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4); st.v_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4);
+            st.page_table = dalloc_zero<int32_t>(s.n_pages);
+            CK(cudaMemcpy(st.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice));
+        }
         st.idx_tail = dalloc_zero<float>(3 * ID); st.idx_dead = dalloc_zero<float>(ID);
         st.idx_pooled = dalloc_zero<float>((size_t) (s.max_cells / 4 + 2) * ID); st.idx_block_pos = dalloc_zero<int32_t>(4);
         st.w_raw = dalloc_zero<float>((size_t) ID * MT); st.w_snap = dalloc_zero<float>(3 * ID);
@@ -514,7 +531,11 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     auto kv_args = [&]() {
         K::QsaDecKvPost kp;
         kp.kcur = c.kcur; kp.vcur = c.vcur; kp.pos_k = c.pos + MT * NH; kp.k_norm = QA.k_norm; kp.steps = c.step;
-        kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale; kp.page_table = st.page_table;
+        if (c.fq8) {   // S5: K/V straight into FLE's q8_0 rows (rows FLE left pending are skipped: d_pos0[1])
+            kp.k_fq8 = (uint8_t*) c.fc.k[il]; kp.v_fq8 = (uint8_t*) c.fc.v[il]; kp.fq8_row_bytes = c.fc.kv_row_bytes; kp.fq8_skip = c.d_pos0 + 1; kp.fq8_rot = c.rot;
+        } else {
+            kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale; kp.page_table = st.page_table;
+        }
         kp.idx_raw = raw; kp.idx_k_norm = QA.ik_norm;
         kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = ID;
         kp.block_pos = st.idx_block_pos; kp.tail_snap = snap;
@@ -543,7 +564,7 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     {
         K::QsaDecQPost qp;
         qp.q_full = c.qfull; qp.qcur = c.qcur; qp.pos_q = c.pos; qp.q_norm = QA.q_norm; qp.q_idx = c.qidx;
-        qp.pos_i = c.pos + MT * (NH + NKV); qp.idx_q_norm = QA.iq_norm; qp.eps = EPS; qp.rot = false; qp.part = 1;
+        qp.pos_i = c.pos + MT * (NH + NKV); qp.idx_q_norm = QA.iq_norm; qp.eps = EPS; qp.rot = (c.rot & 1) != 0; qp.part = 1;   // S5: the query rotated like FLE's K cells
         K::qsa_dec_q_post(qp, T, S, rs_, cs);
     }
     CK(cudaStreamWaitEvent(cs, c.qev[3], 0));
@@ -551,6 +572,10 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     if (c.dbl) {   // S2b: FLE's cells at the cell index = position get this token's f16 K/V, raw indexer key and (block closes) pooled key (S4: every row of the window).  The position is read
                    // from the device word d_pos0, so the chain can be captured in a CUDA graph (only FLE's cache base pointers are baked in)
         for (int t = 0; t < T; ++t) {
+            if (c.fq8) {   // S5: K/V are already in FLE's q8_0 rows (kv_post); the indexer row as q8_0
+                fle_basalt_q8::idx_cell_write_q8(raw + (size_t) t * ID, st.idx_pooled, (void*) c.fc.idx[il], (long long) c.fc.idx_row_bytes, c.d_pos0, t, cs);
+                continue;
+            }
             kv_cell_write_dev_kernel<<<2, 256, 0, cs>>>(c.kcur + (size_t) t * NKV * HD, c.vcur + (size_t) t * NKV * HD, (char*) c.fc.k[il], (char*) c.fc.v[il], (long long) c.fc.kv_row_bytes, c.d_pos0, t);
             idx_cell_write_dev_kernel<<<1, ID, 0, cs>>>(raw + (size_t) t * ID, st.idx_pooled, (char*) c.fc.idx[il], (long long) c.fc.idx_row_bytes, c.d_pos0, t);
         }
@@ -558,6 +583,9 @@ void qsa_mid(Shadow& c, const Layer& QA, int il) {
     }
     {
         K::QsaAttnPools pools;
+        if (c.fq8) {   // S5: FLE's q8_0 rows (cell = position)
+            pools.k_fq8 = (const uint8_t*) c.fc.k[il]; pools.v_fq8 = (const uint8_t*) c.fc.v[il]; pools.fq8_row_bytes = c.fc.kv_row_bytes; pools.fq8_vrot = (c.rot & 2) != 0;
+        }
         pools.page_table = st.page_table;
         pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale;
         K::qsa_dec_attn(c.qcur, pools, c.sel, c.step, c.cap, S, c.attn_scratch, c.attn, T, cs, c.qfull, c.attn32, c.xq, nullptr);
@@ -773,18 +801,28 @@ void pool_diag(Shadow& s, const fle_basalt_cells& cells, int pos) {
 FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_basalt_cells* cells) {
     if (ctx == nullptr || ctx->w == nullptr || cells == nullptr || cells->pos < 0) return FLE_BASALT_E_ARG;
     try {
+        // S5: the cache format from the row strides: f16 (K/V 1024, indexer 512 bytes) or q8_0 (544, 272), the same for both
+        const int64_t kv_f16 = (int64_t) NKV * HD * 2, kv_q8 = (int64_t) NKV * HD / 32 * 34, ix_f16 = (int64_t) 2 * ID * 2, ix_q8 = (int64_t) 2 * ID / 32 * 34;
+        const bool cq8 = cells->kv_row_bytes == kv_q8;
+        if (!(cells->kv_row_bytes == kv_f16 && cells->idx_row_bytes == ix_f16) && !(cq8 && cells->idx_row_bytes == ix_q8))
+            return fail("handover: K/V and indexer cell rows are neither f16 (1024 / 512 bytes) nor q8_0 (544 / 272 bytes): " + std::to_string(cells->kv_row_bytes) + " / " +
+                        std::to_string(cells->idx_row_bytes));
         if (ctx->sh == nullptr) {
             size_t f0 = 0, f1 = 0, tot = 0;
             CK(cudaSetDevice(ctx->gpu));
             cudaMemGetInfo(&f0, &tot);
-            ctx->sh = make_shadow(ctx);
+            ctx->sh = make_shadow(ctx, cq8);
             cudaMemGetInfo(&f1, &tot);
-            std::fprintf(stderr, "fle-basalt: arena and window buffers for %lld cells: %.1f MiB device memory\n", (long long) ctx->n_cells, ((double) f0 - (double) f1) / 1048576.0);
+            std::fprintf(stderr, "fle-basalt: arena and window buffers for %lld cells (%s): %.1f MiB device memory\n", (long long) ctx->n_cells,
+                         cq8 ? "FLE's q8_0 K/V shared, no K/V in the arena" : "int8-64 K/V in the arena", ((double) f0 - (double) f1) / 1048576.0);
         }
         Shadow& s = *ctx->sh;
         CK(cudaSetDevice(s.gpu));
+        if (cq8 != s.fq8) return fail("handover: the cache format changed since the arena was made");
+        if ((cells->rot & ~3) != 0 || (!cq8 && cells->rot != 0)) return fail("handover: unknown K/V rotation " + std::to_string(cells->rot));
+        if (s.n_handover > 0 && cells->rot != s.rot) return fail("handover: the K/V rotation changed since the first hand-over");
+        s.rot = cells->rot;   // read by the chain (the graphs were captured with it)
         if (cells->pos + 1 > s.max_cells) return fail("handover: position " + std::to_string(cells->pos) + " exceeds the arena (" + std::to_string(s.max_cells) + " cells)");
-        if (cells->pos > 0 && cells->kv_row_bytes != (int64_t) NKV * HD * 2) return fail("handover: K/V cell rows are not 1024 bytes");
         const double t0 = now_ms();
         const int pos = cells->pos;
         const Weights& W = *s.W;
@@ -798,14 +836,15 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_
             } else {
                 if (cells->k[il] == nullptr || cells->v[il] == nullptr || cells->idx[il] == nullptr) return fail("handover: QSA cells missing, layer " + std::to_string(il));
                 Qst& q = s.q[il];
-                k_kv_to_q8(cells->k[il], cells->v[il], pos, q.k_q, q.v_q, q.k_scale, q.v_scale, q.page_table, s.cs);
+                if (!s.fq8) k_kv_to_q8(cells->k[il], cells->v[il], pos, q.k_q, q.v_q, q.k_scale, q.v_scale, q.page_table, s.cs);   // S5: q8_0 is read in place
                 // indexer state is rebuilt from the raw keys of cells 0..pos-1
                 CK(cudaMemsetAsync(q.idx_tail, 0, 3 * ID * 4, s.cs));
                 CK(cudaMemsetAsync(q.idx_dead, 0, ID * 4, s.cs));
                 CK(cudaMemsetAsync(q.idx_pooled, 0, (size_t) (s.max_cells / 4 + 2) * ID * 4, s.cs));
                 CK(cudaMemsetAsync(q.idx_block_pos, 0, 16, s.cs));
                 if (pos > 0) {
-                    k_idx_raw(cells->idx[il], cells->idx_row_bytes / 2, s.raw32, pos, s.cs);
+                    if (s.fq8) fle_basalt_q8::idx_raw_q8(cells->idx[il], cells->idx_row_bytes, s.raw32, pos, s.cs);
+                    else k_idx_raw(cells->idx[il], cells->idx_row_bytes / 2, s.raw32, pos, s.cs);
                     const K::QsaIndexerBuffers ib{q.idx_tail, q.idx_dead, q.idx_pooled, ID, q.idx_block_pos};
                     K::native_qsa_indexer_append_batch(s.raw32, pos, 0, 0, W.layers[il].ik_norm, EPS, ib, s.S, s.max_cells, K::rope_scaling(), s.cs);
                 }
@@ -821,7 +860,7 @@ FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_
         s.fc = *cells;
         ++s.n_handover;
         s.ms_handover += now_ms() - t0;
-        if (pos >= 8 && std::getenv("FLE_BASALT_CHECKPOOL") != nullptr && s.n_handover <= 3) pool_diag(s, *cells, pos);
+        if (!s.fq8 && pos >= 8 && std::getenv("FLE_BASALT_CHECKPOOL") != nullptr && s.n_handover <= 3) pool_diag(s, *cells, pos);
         return FLE_BASALT_OK;
     } catch (const std::exception& e) {
         return fail(std::string("handover: ") + e.what());
@@ -840,6 +879,7 @@ int do_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a, bool replace) {
         CK(cudaSetDevice(s.gpu));
         if (a->pos != s.valid_pos) return fail("step: the arena holds the state for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
         if (a->n_vocab != VOCAB) return fail("step: n_vocab " + std::to_string(a->n_vocab) + " != 248320");
+        if (!replace && s.fq8) return fail("step: the shadow step needs f16 caches (with FLE's q8_0 cache it would write FLE's cells)");
         if (replace && (a->pos + 1 > s.max_cells)) return fail("step: position " + std::to_string(a->pos) + " exceeds the arena");
         if (replace && a->logits_dev != nullptr && a->logits_dev != s.dev_checked) {
             cudaPointerAttributes at{};
@@ -876,7 +916,7 @@ int do_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a, bool replace) {
         uint32_t perr = 0;
         CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
         a->plan_err = (int32_t) perr;
-        if (replace && s.n_step < 3 && std::getenv("FLE_BASALT_CHECKKV") != nullptr) {
+        if (replace && !s.fq8 && s.n_step < 3 && std::getenv("FLE_BASALT_CHECKKV") != nullptr) {
             // the double write against Basalt's own int8 row of the same position: FLE's f16 cell must equal the dequantized pool row up to the int8 rounding (< 1 %)
             for (int il : {3, 39}) {
                 const Qst& q = s.q[il];

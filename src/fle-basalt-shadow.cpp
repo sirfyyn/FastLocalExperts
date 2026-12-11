@@ -345,10 +345,28 @@ int build_cells(llama_memory_hybrid_idx * hy, int64_t pos, bool full, fle_basalt
                 why = "KV/indexer layer missing, layer " + std::to_string(il);
                 return 2;
             }
-            if (lk->k->type != GGML_TYPE_F16 || lk->v->type != GGML_TYPE_F16 || li->k->type != GGML_TYPE_F16 || lk->k->ne[0] != 512 || lk->v->ne[0] != 512 ||
-                li->k->ne[0] != 256) {
-                why = "KV/indexer cache is not f16 [512]/[256], layer " + std::to_string(il) + " (the shadow needs -ctk f16 -ctv f16 -fa on)";
+            // S5 (Max Nr. 1979): f16 caches (Basalt keeps int8-64 K/V in its arena) or q8_0 caches (Basalt reads and writes FLE's q8_0 rows, no K/V in the arena);
+            // K, V and the indexer cache (which follows -ctk) all of one type
+            const ggml_type kt = lk->k->type;
+            if ((kt != GGML_TYPE_F16 && kt != GGML_TYPE_Q8_0) || lk->v->type != kt || li->k->type != kt || lk->k->ne[0] != 512 || lk->v->ne[0] != 512 || li->k->ne[0] != 256) {
+                why = "KV/indexer cache is not f16 or q8_0 [512]/[256] of one type, layer " + std::to_string(il) +
+                      " (Basalt needs -ctk f16 -ctv f16 or -ctk q8_0 -ctv q8_0, and -fa on)";
                 return 2;
+            }
+            // S5: the Hadamard rotation of quantized caches (attn_rot, on by default): K per head (256), V in blocks of 64; qwen4exp writes the indexer rows
+            // unrotated (models/qwen4exp.cpp), so its cache's rotation matrices are never applied
+            {
+                const int rk = lk->k_rot != nullptr ? (int) lk->k_rot->ne[0] : 0, rv = lk->v_rot != nullptr ? (int) lk->v_rot->ne[0] : 0;
+                if ((rk != 0 && rk != 256) || (rv != 0 && rv != 64)) {
+                    why = "unexpected Hadamard rotation of the K/V cache (K " + std::to_string(rk) + ", V " + std::to_string(rv) + "), layer " + std::to_string(il);
+                    return 2;
+                }
+                const int32_t rot = (rk != 0 ? 1 : 0) | (rv != 0 ? 2 : 0);
+                if (il != 3 && rot != cells.rot) {
+                    why = "the K/V rotation differs between layers";
+                    return 2;
+                }
+                cells.rot = rot;
             }
             cells.k[il] = lk->k->data;
             cells.v[il] = lk->v->data;
@@ -901,7 +919,7 @@ void dump_state(llama_memory_hybrid_idx * hy, int kind) {
         }
     }
     put(rc->p_l[1], 73728);
-    // the last 300 cells of the K/V and indexer caches of the 10 QSA layers (f16 rows as stored): the cells the Basalt double write fills during decode
+    // the last 300 cells of the K/V and indexer caches of the 10 QSA layers (rows as stored, f16 or q8_0): the cells the Basalt double write fills during decode
     {
         const int64_t last = rc->cells[rs_cell].pos;   // last position of the sequence = its cell index (cell == position)
         const int64_t n = std::min<int64_t>(300, last + 1), c0 = last + 1 - n;

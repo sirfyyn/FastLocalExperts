@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 4   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells)
+#define FLE_BASALT_API_VERSION 5   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot)
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -104,14 +104,14 @@ int         fle_basalt_check_expert_parity(fle_basalt_ctx* ctx, int il, char* ms
 // fle_basalt_cells: the state of ONE sequence as FLE holds it before the step (rs_replay off: cache_s is the current state), cell index = position.
 typedef struct fle_basalt_cells {
     int32_t     pos;               // tokens already in the cache = position of the next token
-    int32_t     reserved;
+    int32_t     rot;               // S5: Hadamard rotation of FLE's quantized K/V cells (attn_rot): bit 0 K per head (256 x 256), bit 1 V in blocks of 64; 0 for f16
     const void* s[40];             // GDN layers: cache_s row of the sequence, F32 [32][128][128] = [h][c][r]; NULL for QSA layers
     const void* r[40];             // GDN layers: cache_r row, F32 [8192][3]
-    const void* k[40];             // QSA layers: cache_k_l<il>, f16, cell 0 first; NULL for GDN layers
-    const void* v[40];             // QSA layers: cache_v_l<il>, f16 (not transposed)
-    const void* idx[40];           // QSA layers: cache_idx_k_l<il>, f16 [raw 128 | pooled 128] per cell
-    int64_t     kv_row_bytes;      // byte stride of a K/V cell row (must be 1024)
-    int64_t     idx_row_bytes;     // byte stride of an indexer cell row (512)
+    const void* k[40];             // QSA layers: cache_k_l<il>, f16 or (S5) q8_0, cell 0 first; NULL for GDN layers
+    const void* v[40];             // QSA layers: cache_v_l<il>, f16 or q8_0 (not transposed)
+    const void* idx[40];           // QSA layers: cache_idx_k_l<il>, f16 or q8_0 [raw 128 | pooled 128] per cell (never rotated)
+    int64_t     kv_row_bytes;      // byte stride of a K/V cell row (f16 1024, q8_0 544)
+    int64_t     idx_row_bytes;     // byte stride of an indexer cell row (f16 512, q8_0 272)
     const void* ple_hist;          // cache_ple_r_l1 row, F32 [73728] = 9 rows x 8192
     int32_t     replay;            // S4: 1 = rs_replay layout: r[il] is [column][8192] with 3 + n_pend columns and ple_hist [column][8192] with 9 + n_pend columns, the committed window in the first columns
     int32_t     reserved2;

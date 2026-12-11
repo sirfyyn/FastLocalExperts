@@ -76,8 +76,8 @@ helper kernels, plus the headers they include. FLE's own files in the same tree 
 | `include/basalt/models/qwen4exp/kernels/ple.hpp` | 113 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/qsa.hpp` | 355 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp` | 38 | none (header added) |
-| `include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp` | 68 | none (header added) |
-| `include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp` | 50 | none (header added) |
+| `include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp` | 68 | S5: `QsaDecKvPost::k_fq8`, `v_fq8`, `fq8_row_bytes`, `fq8_skip`, `fq8_rot`. |
+| `include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp` | 50 | S5: `QsaAttnPools::k_fq8`, `v_fq8`, `fq8_row_bytes`, `fq8_vrot`. |
 | `include/basalt/models/qwen4exp/kernels/qsa_seg.hpp` | 130 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/qsa_select.hpp` | 91 | removed the declarations of qsa_block_scores_bf16* and qsa_block_topk_part* (NInfer-derived, not built). |
 | `include/basalt/models/qwen4exp/kernels/qsa_two_pass.hpp` | 142 | none (header added) |
@@ -123,9 +123,9 @@ helper kernels, plus the headers they include. FLE's own files in the same tree 
 | `src/models/qwen4exp/kernels/ple.cu` | 224 | none (header added) |
 | `src/models/qwen4exp/kernels/qsa.cu` | 802 | none (header added) |
 | `src/models/qwen4exp/kernels/qsa_dec_attn.cu` | 74 | none (header added) |
-| `src/models/qwen4exp/kernels/qsa_dec_attn_body.inc` | 1312 | Apache-2.0 section marked (NInfer); no code change. |
+| `src/models/qwen4exp/kernels/qsa_dec_attn_body.inc` | 1312 | Apache-2.0 section marked (NInfer); S5: KV mode 7 (FLE's q8_0 rows) in `verify_attn`, output rotation in `verify_attn_merge`, dispatch (marked `FLE change (S5)`). |
 | `src/models/qwen4exp/kernels/qsa_dec_fused.cu` | 80 | none (header added) |
-| `src/models/qwen4exp/kernels/qsa_dec_fused_body.inc` | 472 | none (header added) |
+| `src/models/qwen4exp/kernels/qsa_dec_fused_body.inc` | 472 | S5: `fle_fwht64`, `fle_q8_0_store`, K/V into FLE's q8_0 rows in `kv_post_dev` (marked `FLE change (S5)`). |
 | `src/models/qwen4exp/kernels/qsa_decode_attn.cu` | 75 | none (header added) |
 | `src/models/qwen4exp/kernels/qsa_decode_attn_body.inc` | 402 | none (header added) |
 | `src/models/qwen4exp/kernels/qsa_select.cu` | 2012 | removed the BF16-MMA block scorer (adapted from NInfer, Apache-2.0) and its host functions. |
@@ -172,7 +172,10 @@ come from llama.cpp (https://github.com/ggml-org/llama.cpp, commit 3cf03257f219a
 (Basalt lines 737-1171: `verify_attn`, the INT8 tensor-core attention for 8 query heads per KV head and its helpers) is adapted
 from **NInfer** (https://github.com/Neroued/ninfer, by Neroued and the ninfer contributors), `sparse_gqa` compact and cache kernels
 (`src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh`, `cache.cuh`, `kernel.cuh`). It is licensed under the Apache License, Version 2.0
-(full text: [licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE changed nothing in the section apart from the markers.
+(full text: [licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE changed the section only by the markers and, in step S5
+(2026-12-11), by code marked `FLE change (S5)`: `VSmem` and `verify_attn` take a template flag `FQ8` that stages FLE's own q8_0 cache rows
+(ggml `block_q8_0`, 34 bytes) and expands them with the same `v_expand8`, `verify_attn_launch` instantiates it, and `verify_attn_merge`
+can rotate a head's output back with a 64-point Walsh-Hadamard transform (`AttnArgs::vrot`).
 Basalt's own wording (`THIRD_PARTY_LICENSES`): the query heads as the MMA's columns, K . Q^T and V^T . P in fp16, the probabilities'
 fragment exchange, the INT8-to-fp16 expansion, and a whole-prefix packet of one sequence's queries sharing the staged tile.
 The rest of the file and of Basalt is not from NInfer. NInfer itself is the base of Infernix (see `NOTICE-infernix.md`).
