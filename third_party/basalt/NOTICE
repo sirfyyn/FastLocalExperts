@@ -1,0 +1,16 @@
+third_party/basalt
+==================
+
+This directory contains code derived from Basalt (https://github.com/jesdga95/basalt),
+Copyright (c) 2026 Jesús Gulfo, released under the MIT License (see LICENSE in this directory).
+
+Basalt itself contains code from other projects, among them Infernix
+(https://github.com/Wallawalla47/Infernix, Apache License 2.0, by Ian Ranson and the Infernix
+contributors). Their copyright notices and license texts are reproduced unchanged in
+THIRD_PARTY_LICENSES in this directory.
+
+Changes for FLE: the Basalt sources were adapted to build as libfle-basalt.so and run inside
+FLE's decode path. The library exports only the C interface fle_basalt_* (fle_basalt.version),
+reads and writes FLE's q8_0 KV cells with FLE's Hadamard rotation, takes FLE's embedding row,
+and runs the MTP draft steps for FLE's speculative decoding. The individual changes are recorded
+in the git history of this directory.
