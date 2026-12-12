@@ -124,10 +124,24 @@ footer { margin-top: 4em; padding-top: 1.1em; font-size: .8rem; line-height: 1.5
   body { font-size: 1rem; }
   h2 { font-size: 1.3rem; }
 }
+/* Dec 2026: a note above the report. The report itself stays as published (doi:10.5281/zenodo.23272400), so that
+   citations and the links into its sections keep working. */
+.today { background: var(--ink); color: #F5F1E8; font-family: var(--sans); font-size: .95rem; line-height: 1.5; }
+.today-in { max-width: 72rem; margin: 0 auto; padding: .9rem max(1.2rem, env(safe-area-inset-right, 0px)) .9rem max(1.2rem, env(safe-area-inset-left, 0px)); display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; align-items: baseline; }
+.today p { margin: 0; }
+.today b { color: #fff; }
+.today a { color: #F2C46D; }
+.today .links { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
 </style>
 </head>
 <body>
 <a class="skip" href="#text">Skip to the text</a>
+<aside class="today" aria-label="FLE today">
+<div class="today-in">
+<p><b>This report describes the first FLE line, 1.x, as of October 2026.</b> It stays as published, so that citations keep working. FLE has moved on since: today it runs Tess (Qwen 4 35B-A3B) at 239.5 tokens/s on one 32 GB card (engine v1.5.0, 7 Dec 2026).</p>
+<p class="links"><a href="https://flelink.run/">FLE today on flelink.run</a><a href="https://github.com/sirfyyn/FastLocalExperts">The engine on GitHub</a><a href="https://flelink.run/models/">Open Weights</a></p>
+</div>
+</aside>
 <div class="page">
 <nav class="toc-side" aria-label="Contents"><p class="toc-label">Contents</p>
 <ol>
