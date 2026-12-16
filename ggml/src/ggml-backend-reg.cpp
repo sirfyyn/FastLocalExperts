@@ -220,8 +220,19 @@ struct ggml_backend_registry {
     ggml_backend_reg_t load_backend(const fs::path & path, bool silent) {
         dl_handle_ptr handle { dl_load_library(path) };
         if (!handle) {
+            const std::string err = dl_error();
             if (!silent) {
-                GGML_LOG_ERROR("%s: failed to load %s: %s\n", __func__, path_str(path).c_str(), dl_error());
+                GGML_LOG_ERROR("%s: failed to load %s: %s\n", __func__, path_str(path).c_str(), err.c_str());
+            } else {
+                // FLE: a module that is there but does not load lacks a library; say so, else the model runs on the CPU without a word
+                const std::string file = path_str(path.filename());
+                GGML_LOG_WARN("%s: %s is there but does not load%s%s%s; its devices are not used\n", __func__, file.c_str(),
+                    err.empty() ? "" : " (", err.c_str(), err.empty() ? "" : ")");
+                if (file.find("cuda") != std::string::npos) {
+                    GGML_LOG_WARN("%s: the CUDA backend needs the NVIDIA driver and the CUDA runtime (cudart, cublas, cublasLt of the same "
+                        "CUDA major version) beside llama-server or installed; FLE Link puts the runtime there. Until then the model runs on the CPU.\n",
+                        __func__);
+                }
             }
             return nullptr;
         }
