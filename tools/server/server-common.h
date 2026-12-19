@@ -568,6 +568,9 @@ struct server_metrics {
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
 
+    uint64_t n_ckpt_created  = 0; // context checkpoints created
+    uint64_t n_ckpt_restored = 0; // context checkpoints restored for a prompt
+
     void init() {
         t_start = ggml_time_us();
     }

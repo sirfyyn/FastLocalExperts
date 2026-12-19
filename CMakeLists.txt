@@ -138,6 +138,10 @@ option(LLAMA_BUILD_UI        "llama: build Llama Chat, the embedded chat app, fo
 option(LLAMA_USE_PREBUILT_UI "llama: use prebuilt UI from HF Bucket when available" ON)
 option(LLAMA_CONNECT         "llama: include the llama-connect tool (downloads a prebuilt binary)"               OFF)
 
+# FLE: Basalt's Qwen4 decode kernels as a separate shared library libfle-basalt.so (third_party/basalt), loaded with
+# dlopen() when FLE_BASALT=1.  Off by default; with it off nothing of this is built or referenced.
+option(FLE_BASALT_DECODE "FLE: build libfle-basalt.so (Basalt decode kernels for Qwen4-35B-A3B, needs CUDA >= 13)" OFF)
+
 option(LLAMA_TOOLS_INSTALL "llama: install tools" ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL "llama: install tests" ON)
 
@@ -231,6 +235,10 @@ endif()
 #
 
 add_subdirectory(src)
+
+if (FLE_BASALT_DECODE)
+    add_subdirectory(third_party/basalt)
+endif()
 
 #
 # utils, programs, examples and tests

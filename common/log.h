@@ -2,6 +2,10 @@
 
 #include "ggml.h" // for ggml_log_level
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #define LOG_CLR_TO_EOL  "\033[K\r"
 #define LOG_COL_DEFAULT "\033[0m"
 #define LOG_COL_BOLD    "\033[1m"
@@ -50,6 +54,26 @@ void common_log_set_jsonl(bool jsonl); // not thread-safe
 int common_log_get_verbosity(enum ggml_log_level level);
 
 void common_log_default_callback(enum ggml_log_level level, const char * text, void * user_data);
+
+// warnings and errors since the process started, and the most recent ones (for /metrics and /fle/log of the server)
+// the cost is one relaxed atomic increment per warning/error line, nothing for the other levels
+struct common_log_event {
+    int64_t     t_unix; // seconds since the epoch
+    int         level;  // ggml_log_level
+    std::string msg;
+};
+
+// FLE start report and request lines: a filter sees every formatted line before it is queued; returning false drops the
+// line, and it may rewrite `msg` (a NUL-terminated buffer) in place, so a line it writes keeps its place in the log.
+// Called with the log lock held, so it must not log. nullptr removes it. Cost without a filter: one atomic load per line.
+typedef bool (*common_log_filter_t)(enum ggml_log_level level, std::vector<char> & msg);
+void common_log_set_filter(common_log_filter_t filter);
+
+uint64_t common_log_n_warn (void);
+uint64_t common_log_n_error(void);
+
+// the last warnings and errors, oldest first, at most max
+std::vector<common_log_event> common_log_recent(size_t max);
 
 // the common_log uses an internal worker thread to print/write log messages
 // when the worker thread is paused, incoming log messages are discarded

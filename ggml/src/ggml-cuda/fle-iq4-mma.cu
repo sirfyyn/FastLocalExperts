@@ -1,4 +1,4 @@
-// FLE_IQ4_MMA=1 (FLE assimiliert Infernix, Nr. 1103, Mechanismus 6): eigener Prüfkern für IQ4_XS, Q5_K, Q4_K und Q6_K bei 9..16 Spalten.
+// FLE_IQ4_MMA=1 (FLE assimiliert Infernix, Mechanismus 6): eigener Prüfkern für IQ4_XS, Q5_K, Q4_K und Q6_K bei 9..16 Spalten.
 //
 // Warum: Katy prüft die Entwürfe des DSpine-Kopfs mit 16 Spalten. Dafür nimmt FLE heute mul_mat_q (Aktivierungen erst nach
 // q8_1 quantisiert, int8-mma, danach stream-K-Fixup); das ist 72,5 % der Kernelzeit und liest IQ4_XS mit ~610 GB/s gegen
@@ -27,6 +27,28 @@
 #include "vecdotq.cuh"
 
 #include <cstdlib>
+#include <utility>
+
+// FLE_PDL_IDX_IQ4=1 (16.12.2026, Standard aus: kurze Prompts -1,5 bis -2 % Prefill in drei A-B-B-A-Blöcken, nirgends ein Gewinn): alle Kerne dieser Datei starten über ggml_cuda_kernel_launch, ab
+// Hopper also mit programmatic dependent launch wie HC, Top-k-Maske und GDN-Scan. Jeder Kern wartet in ggml_cuda_pdl_sync, bevor er
+// globalen Speicher liest oder schreibt; __restrict__ ist dafür entfallen (PDL und restrict schließen sich aus, #24030; GGML_CUDA_RESTRICT bricht hier die nvcc-Stubs der Vorlage).
+// 0 oder nicht gesetzt: der einfache Start wie vorher. GGML_CUDA_PDL=0 schaltet es ebenfalls ab.
+static bool fle_pdl_idx_iq4() {
+    static const bool an = [] {
+        const char * v = getenv("FLE_PDL_IDX_IQ4");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return an;
+}
+
+template <typename Kernel, typename... Args>
+static void fle_iq4_kern_start(Kernel kernel, const dim3 grid, const dim3 block, const size_t bytes, cudaStream_t stream, Args &&... args) {
+    if (fle_pdl_idx_iq4()) {
+        ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(grid, block, bytes, stream), std::forward<Args>(args)...);
+    } else {
+        kernel<<<grid, block, bytes, stream>>>(std::forward<Args>(args)...);
+    }
+}
 
 static bool fle_iq4_mma_an() {
     static const bool an = [] {
@@ -76,7 +98,9 @@ bool fle_iq4_mma_passt(const ggml_tensor * src0, const ggml_tensor * src1, const
 }
 
 // ── Aktivierungen F32 → F16, [T][K], dazu je 32 Werte die Summe (aus den gerundeten Werten, für den Versatz) ─────────────
-static __global__ void fle_iq4_f32_f16(const float * __restrict__ x, half * __restrict__ y, float * __restrict__ summe, const int64_t nteil) {
+static __global__ void fle_iq4_f32_f16(const float * x, half * y, float * summe, const int64_t nteil) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;  // ein Teilblock aus 32 je Thread
     if (i < nteil) {
         const float4 * q = (const float4 *) (x + i * 32);
@@ -199,8 +223,10 @@ template <> struct fle_art<GGML_TYPE_Q4_K> {
 // NT Tokenkacheln zu 8. Block = W Warps × 16·MT Zeilen; blockIdx.y = Teil von K (ks Teile).
 template <int NT, ggml_type TYP>
 static __global__ void __launch_bounds__(32 * FLE_IQ4_MMA_WARPS) fle_iq4_mma_kern(
-        const typename fle_art<TYP>::block * __restrict__ w, const half * __restrict__ x, const float * __restrict__ xsum,
-        float * __restrict__ dst, const int nrows, const int k, const int ncols, const int ks) {
+        const typename fle_art<TYP>::block * w, const half * x, const float * xsum,
+        float * dst, const int nrows, const int k, const int ncols, const int ks) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     using art   = fle_art<TYP>;
     using block = typename art::block;
     constexpr int W  = FLE_IQ4_MMA_WARPS;
@@ -394,7 +420,9 @@ static __global__ void __launch_bounds__(32 * FLE_IQ4_MMA_WARPS) fle_iq4_mma_ker
 //   ql[64n + 32(j&1) + 16h + l], Nibble j>>1;  qh[32n + 16h + l], Bits 2j..2j+1;  Skala scales[8n + 2j + h] = scales[2ib + h].
 
 // Summen der Aktivierungen je 16 (Q6_K)
-static __global__ void fle_q6k_f32_f16(const float * __restrict__ x, half * __restrict__ y, float * __restrict__ summe, const int64_t nteil) {
+static __global__ void fle_q6k_f32_f16(const float * x, half * y, float * summe, const int64_t nteil) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;  // 32 Werte je Thread, zwei Summen
     if (i < nteil) {
         const float4 * q = (const float4 *) (x + i * 32);
@@ -422,8 +450,10 @@ static __device__ __forceinline__ uint32_t fle_lade32(const uint8_t * p) {
 }
 
 static __global__ void __launch_bounds__(32 * FLE_IQ4_MMA_WARPS) fle_q6k_mma_kern(
-        const uint8_t * __restrict__ w, const int64_t w_bytes, const half * __restrict__ x, const float * __restrict__ xsum,
-        float * __restrict__ dst, const int nrows, const int k, const int ncols, const int ks) {
+        const uint8_t * w, const int64_t w_bytes, const half * x, const float * xsum,
+        float * dst, const int nrows, const int k, const int ncols, const int ks) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     constexpr int NT = 2;
     constexpr int W  = FLE_IQ4_MMA_WARPS;
     constexpr int MT = FLE_IQ4_MMA_MT;
@@ -623,11 +653,13 @@ static void fle_q6k_start(const dim3 grid, const dim3 block, cudaStream_t stream
         CUDA_CHECK(cudaFuncSetAttribute(fle_q6k_mma_kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes));
         frei = true;
     }
-    fle_q6k_mma_kern<<<grid, block, bytes, stream>>>((const uint8_t *) w, w_bytes, x, xsum, d, nrows, k, ncols, ks);
+    fle_iq4_kern_start(fle_q6k_mma_kern, grid, block, bytes, stream, (const uint8_t *) w, w_bytes, x, xsum, d, nrows, k, ncols, ks);
 }
 
 // Summe der ks Teile von K in fester Reihenfolge
-static __global__ void fle_iq4_summe(const float * __restrict__ teile, float * __restrict__ dst, const int64_t n, const int ks) {
+static __global__ void fle_iq4_summe(const float * teile, float * dst, const int64_t n, const int ks) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float s = teile[i];
@@ -652,7 +684,7 @@ static void fle_iq4_start(const dim3 grid, const dim3 block, cudaStream_t stream
         CUDA_CHECK(cudaFuncSetAttribute(fle_iq4_mma_kern<NT, TYP>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes));
         frei = true;
     }
-    fle_iq4_mma_kern<NT, TYP><<<grid, block, bytes, stream>>>((const blk *) w, x, xsum, d, nrows, k, ncols, ks);
+    fle_iq4_kern_start(fle_iq4_mma_kern<NT, TYP>, grid, block, bytes, stream, (const blk *) w, x, xsum, d, nrows, k, ncols, ks);
 }
 
 void fle_iq4_mma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -673,10 +705,11 @@ void fle_iq4_mma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cons
     {
         const int64_t nteil = (int64_t) (k / 32) * ncols;
         const int     bs    = 128;
+        const dim3 g((unsigned) ((nteil + bs - 1) / bs));
         if (q6) {
-            fle_q6k_f32_f16<<<(unsigned) ((nteil + bs - 1) / bs), bs, 0, stream>>>((const float *) src1->data, x_f16.get(), x_sum.get(), nteil);
+            fle_iq4_kern_start(fle_q6k_f32_f16, g, dim3(bs), 0, stream, (const float *) src1->data, x_f16.get(), x_sum.get(), nteil);
         } else {
-            fle_iq4_f32_f16<<<(unsigned) ((nteil + bs - 1) / bs), bs, 0, stream>>>((const float *) src1->data, x_f16.get(), x_sum.get(), nteil);
+            fle_iq4_kern_start(fle_iq4_f32_f16, g, dim3(bs), 0, stream, (const float *) src1->data, x_f16.get(), x_sum.get(), nteil);
         }
     }
 
@@ -702,7 +735,7 @@ void fle_iq4_mma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cons
     if (ks > 1) {
         const int64_t n  = (int64_t) ncols * nrows;
         const int     bs = 256;
-        fle_iq4_summe<<<(unsigned) ((n + bs - 1) / bs), bs, 0, stream>>>(teile.get(), (float *) dst->data, n, ks);
+        fle_iq4_kern_start(fle_iq4_summe, dim3((unsigned) ((n + bs - 1) / bs)), dim3(bs), 0, stream, teile.get(), (float *) dst->data, n, ks);
     }
     CUDA_CHECK(cudaGetLastError());
 }

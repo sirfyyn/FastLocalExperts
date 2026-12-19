@@ -1664,6 +1664,76 @@ std::string server_task_result_metrics::to_metrics() {
         }
     }
 
+    // FLE: uptime, slots, checkpoints, MoE cache, KV cache, devices, log counters (new series, the ones above are unchanged)
+    {
+        auto one = [&prometheus](const char * type, const std::string & name, const std::string & help,
+                                 const std::vector<std::pair<std::string, double>> & rows) {
+            // rows: label set (without braces, may be empty) -> value
+            prometheus << "# HELP llamacpp:" << name << " " << help << "\n"
+                       << "# TYPE llamacpp:" << name << " " << type << "\n";
+            for (const auto & r : rows) {
+                prometheus << "llamacpp:" << name;
+                if (!r.first.empty()) {
+                    prometheus << "{" << r.first << "}";
+                }
+                prometheus << " " << r.second << "\n";
+            }
+        };
+
+        const auto & f = fle;
+
+        if (metrics.t_start > 0) {
+            one("gauge", "uptime_seconds", "Seconds since the server started",
+                {{"", (double) (ggml_time_us() - metrics.t_start) / 1e6}});
+        }
+        one("counter", "ctx_checkpoints_created_total", "Context checkpoints created",
+            {{"", (double) metrics.n_ckpt_created}});
+        one("counter", "ctx_checkpoints_restored_total", "Context checkpoints restored for a prompt",
+            {{"", (double) metrics.n_ckpt_restored}});
+        one("counter", "log_warnings_total", "Warning lines logged since the process started",
+            {{"", (double) common_log_n_warn()}});
+        one("counter", "log_errors_total", "Error lines logged since the process started",
+            {{"", (double) common_log_n_error()}});
+
+        if (f.valid) {
+            one("gauge", "slots_total", "Number of server slots", {{"", (double) f.n_slots}});
+
+            auto moe = [&](const char * name, const char * help, auto get) {
+                std::vector<std::pair<std::string, double>> rows;
+                if (f.has_moe_tgt) { rows.push_back({"model=\"target\"", (double) get(f.moe_tgt)}); }
+                if (f.has_moe_dft) { rows.push_back({"model=\"draft\"",  (double) get(f.moe_dft)}); }
+                if (!rows.empty()) { one("counter", name, help, rows); }
+            };
+            moe("moe_cache_hits_total",           "Expert lookups served from the device cache",
+                [](const llama_moe_cache_stats & s) { return s.hits; });
+            moe("moe_cache_misses_total",         "Expert lookups not in the device cache",
+                [](const llama_moe_cache_stats & s) { return s.misses; });
+            moe("moe_cache_misses_cpu_total",     "Expert cache misses computed on the CPU",
+                [](const llama_moe_cache_stats & s) { return s.misses_cpu; });
+            moe("moe_cache_uploaded_bytes_total", "Bytes uploaded to the device for expert cache misses",
+                [](const llama_moe_cache_stats & s) { return s.uploaded_bytes; });
+            moe("moe_cache_copied_experts_total", "Experts copied from the cache for large batches",
+                [](const llama_moe_cache_stats & s) { return s.copied_experts; });
+
+            one("gauge", "kv_cells_used",  "KV cache cells in use (tokens held by the slots)", {{"", (double) f.kv_used}});
+            one("gauge", "kv_cells_total", "KV cache cells (context size)",                    {{"", (double) f.kv_total}});
+
+            std::vector<std::pair<std::string, double>> used, total;
+            for (const auto & d : f.devices) {
+                const std::string lbl = "device=\"" + d.name + "\",type=\"" + d.type + "\"";
+                used .push_back({lbl, (double) (d.total - d.free)});
+                total.push_back({lbl, (double) d.total});
+            }
+            if (!used.empty()) {
+                one("gauge", "device_memory_used_bytes",  "Device memory in use (all processes)", used);
+                one("gauge", "device_memory_total_bytes", "Device memory in total",               total);
+            }
+            if (f.rss_bytes > 0) {
+                one("gauge", "process_resident_bytes", "Resident set size of the server process", {{"", (double) f.rss_bytes}});
+            }
+        }
+    }
+
     return prometheus.str();
 }
 

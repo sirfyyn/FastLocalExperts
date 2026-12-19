@@ -1325,6 +1325,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         ggml_backend_buffer_type_t buft = nullptr;
+        bool buft_explicit = false;   // FLE: an explicit override to a non-CPU buffer type (kept with mmap, see below)
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1343,6 +1344,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         }
                     } else {
                         buft = overrides->buft;
+                        buft_explicit = true;
                     }
 
                     LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
@@ -1362,8 +1364,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // avoid using a host buffer when using mmap
+        // FLE (Marble MoE, 14.12.2026): not for an explicit override to a GPU's host buffer type (FLE_MOE_PINNED=1 with --cpu-moe/-ncmoe puts
+        // the host experts into CUDA_Host). Demoting it to the CPU buffer silently left the experts pageable in the mapping (CPU_Mapped), so
+        // Basalt's MoE cache path (FLE_BASALT_MOE_CACHE=1) failed its init ("host expert tensor is not page-locked") and FLE decoded alone,
+        // and the prefetch (FLE_MOE_CACHE_PREFETCH) switched itself off. Kept, the tensors are copied from the mapping into the page-locked
+        // buffer (load_all_data: tensor_set from the mapping); the other tensors stay mapped.
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && !buft_explicit && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");

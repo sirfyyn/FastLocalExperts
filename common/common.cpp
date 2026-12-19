@@ -2007,6 +2007,38 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 }
 
 //
+// FFN offload utils
+//
+
+// FLE_MOE_PINNED=1 (Marble V5, 16 GB): the experts that --cpu-moe/--n-cpu-moe keep in host memory are loaded into the
+// page-locked host buffer of the first GPU (CUDA_Host) instead of the pageable CPU buffer (with mmap: the page cache).
+// The prompt's expert copies and the MoE cache uploads then run as real DMA at the link's speed and no longer block the
+// host thread; the bytes are the same, so the output does not change. Costs the expert bytes as pinned RAM (not
+// swappable, not shared with the page cache), and the model is read from the file instead of mapped. Without a GPU, or
+// with GGML_CUDA_NO_PINNED, it stays the CPU buffer type. 0 or unset: as before.
+ggml_backend_buffer_type_t llm_ffn_exps_host_buft() {
+    static ggml_backend_buffer_type_t buft = [] {
+        const char * e = getenv("FLE_MOE_PINNED");
+        if (e == nullptr || *e == '\0' || *e == '0') {
+            return ggml_backend_cpu_buffer_type();
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            if (ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(dev)) {
+                LOG_INF("[fle-moe-pinned] host experts in %s (FLE_MOE_PINNED=%s)\n", ggml_backend_buft_name(host), e);
+                return host;
+            }
+        }
+        LOG_WRN("[fle-moe-pinned] no GPU host buffer type, host experts stay in %s\n", ggml_backend_buft_name(ggml_backend_cpu_buffer_type()));
+        return ggml_backend_cpu_buffer_type();
+    }();
+    return buft;
+}
+
+//
 // Control vector utils
 //
 

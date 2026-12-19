@@ -15,10 +15,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <clocale>
+#include <condition_variable>
 #include <exception>
 #include <mutex>
 #include <signal.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+#include <atomic>
+#include "fle-crash.h"
+#include "fle-fit-report.h"
+#include "fle-qol.h"
+#include "fle-startup-report.h"
 #include <thread> // for std::thread::hardware_concurrency
 #include <unordered_map>
 
@@ -29,15 +39,36 @@
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
-static inline void signal_handler(int signal) {
-    if (is_terminating.test_and_set()) {
-        // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
-        // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
-    }
+// the model load has started: from then on the first Ctrl+C asks for a clean stop instead of ending the process
+static std::atomic<bool> fle_load_started{false};
 
-    shutdown_handler(signal);
+static inline void signal_handler(int signal) {
+    static const char msg_first[]  = "\nfle: interrupted, shutting down cleanly; press Ctrl+C again to stop at once\n";
+    static const char msg_second[] = "\nfle: second interrupt, stopping now\n";
+#if !defined(_WIN32)
+    if (!shutdown_handler && !fle_load_started.load()) {
+        _exit(130); // still resolving or downloading: nothing to unwind, as before
+    }
+#endif
+    if (is_terminating.test_and_set()) {
+        // a stuck shutdown (e.g. a long prompt, a GPU call): the second press ends the process at once
+#if !defined(_WIN32)
+        if (write(2, msg_second, sizeof(msg_second) - 1) < 0) { }
+        _exit(130);
+#else
+        fprintf(stderr, "%s", msg_second);
+        exit(1);
+#endif
+    }
+    fle_set_interrupted();
+#if !defined(_WIN32)
+    if (write(2, msg_first, sizeof(msg_first) - 1) < 0) { }
+#else
+    fprintf(stderr, "%s", msg_first);
+#endif
+    if (shutdown_handler) {
+        shutdown_handler(signal);
+    }
 }
 
 // how the server is run; everything is on when it is the llama-server binary
@@ -175,6 +206,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
+    ctx_http.get ("/fle/log",                  ex_wrapper(routes.get_fle_log));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -518,6 +550,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     // proxy handlers
     // note: routes.get_health stays the same
     routes.get_metrics                 = models_routes->proxy_get;
+    routes.get_fle_log                 = models_routes->proxy_get;
     routes.post_props                  = models_routes->proxy_post;
     routes.post_completions            = models_routes->proxy_post;
     routes.post_completions_oai        = models_routes->proxy_post;
@@ -632,6 +665,49 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 // instance
 //
 
+// --status-every: log one status line every every_s seconds (see docs/fle/STATUS.md)
+// the thread asks the main loop for the metrics like a /metrics scrape does (without resetting the throughput buckets)
+// and only formats and logs the difference to the last sample; it is not started when the option is off
+static void server_status_loop(server_context & ctx_server, int every_s, std::atomic<bool> & stop, std::mutex & mtx, std::condition_variable & cv) {
+    server_fle_sample prev; // zero: the first line covers the time since start
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            if (cv.wait_for(lock, std::chrono::seconds(every_s), [&] { return stop.load(); })) {
+                return;
+            }
+        }
+
+        auto rd = ctx_server.get_response_reader();
+        if (rd.queue_tasks.is_sleeping()) {
+            LOG_INF("%s\n", "status: sleeping");
+            continue;
+        }
+
+        server_task task(SERVER_TASK_TYPE_METRICS);
+        task.id = rd.get_new_id();
+        task.metrics_reset_bucket = false;
+        rd.post_task(std::move(task), true); // high-priority task
+
+        auto result = rd.next([&] { return stop.load() || rd.queue_tasks.is_sleeping(); });
+        if (!result) {
+            continue;
+        }
+        auto * res = dynamic_cast<server_task_result_metrics *>(result.get());
+        if (res == nullptr || result->is_error()) {
+            continue;
+        }
+
+        server_fle_sample cur;
+        cur.t_us   = ggml_time_us();
+        cur.m      = res->metrics;
+        cur.f      = res->fle;
+        cur.n_busy = res->n_processing_slots;
+        LOG_INF("%s\n", server_fle_status_line(prev, cur).c_str());
+        prev = std::move(cur);
+    }
+}
+
 static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
     const bool managed = role.is_managed_by_router();
@@ -742,18 +818,39 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
+    // FLE: compact start log, folded warnings and a load bar until the start report; Ctrl+C cancels the load cleanly
+    fle_startup_begin(params);
+    fle_load_started.store(true);
+    if (opts.install_signal_handlers) {
+        server_install_signal_handlers();
+    }
+
     if (!ctx_server.load_model(params)) {
         notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
         clean_up();
         ctx_http.join();
+        if (fle_is_interrupted()) {
+            SRV_INF("%s", "loading cancelled by Ctrl+C\n");
+            return 130;
+        }
         SRV_ERR("%s", "exiting due to model loading error\n");
         return 1;
+    }
+
+    if (fle_is_interrupted()) {
+        // Ctrl+C came while the last part of the load ran: the handler has nothing to stop yet, so stop here
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 130}});
+        clean_up();
+        ctx_http.join();
+        SRV_INF("%s", "interrupted by Ctrl+C right after the model load\n");
+        return 130;
     }
 
     routes.update_meta(ctx_server);
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
+    fle_startup_report(params, ctx_server.get_llama_context());
 
     json info = routes.get_model_info();
     json memory;
@@ -799,8 +896,27 @@ static int server_run_instance(common_params & params, server_role & role, commo
         role.notify_to_router(server_state_to_str(SERVER_STATE_READY), info);
     }
 
+    // --status-every: the status line thread, joined when the main loop ends
+    std::atomic<bool>       status_stop = false;
+    std::mutex              status_mtx;
+    std::condition_variable status_cv;
+    std::thread             status_thread;
+    if (params.status_every > 0) {
+        status_thread = std::thread(server_status_loop, std::ref(ctx_server), params.status_every,
+                                    std::ref(status_stop), std::ref(status_mtx), std::ref(status_cv));
+    }
+
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
+
+    if (status_thread.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(status_mtx);
+            status_stop.store(true);
+        }
+        status_cv.notify_all();
+        status_thread.join();
+    }
 
     clean_up();
     ctx_http.join();
@@ -879,6 +995,16 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    if (getenv("FLE_RECIPE_ACTIVE") != nullptr) {
+        server_fle_env_changed(); // --recipe set [run.env] during the parse, after this library was loaded
+    }
+
+    // --fit-report: GGUF headers only, no backend, no GPU; exits with 0 (fits), 2 (does not fit) or 1 (error)
+    if (params.fit_report) {
+        return fle_fit_report(params);
+    }
+
+    fle_crash_install(argc, argv); // report file + one terminal line on GGML_ABORT, uncaught exceptions and fatal signals
 
     SRV_INF("%s", "initializing ...\n");
 

@@ -25,6 +25,9 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fle_recipes  # noqa: E402
+
 CACHE_KEYS = (
     "CMAKE_BUILD_TYPE", "BUILD_SHARED_LIBS", "GGML_BACKEND_DL", "GGML_NATIVE", "GGML_CPU_ALL_VARIANTS",
     "GGML_CUDA", "GGML_OPENMP", "GGML_CUDA_GRAPHS", "LLAMA_CURL", "LLAMA_OPENSSL", "LLAMA_BUILD_BORINGSSL",
@@ -185,6 +188,7 @@ def readme(platform, name, info):
         "LICENSE, NOTICE-*.md and the licenses/ directory contain the licenses and attributions of the\n"
         "software in this package (llama.cpp / ggml and the projects named in the NOTICE files).\n"
         "Build recipe: .github/workflows/fle-binaries.yml in https://github.com/sirfyyn/FastLocalExperts\n"
+        "Recipes : recipes/ holds the recipes of this release (llama-server --recipe list, --recipe NAME); FLE Link reads them too.\n"
     )
     return head + body + tail
 
@@ -247,6 +251,7 @@ def main():
     ap.add_argument("--cuobjdump", default="", help="path of cuobjdump (CUDA architectures inside the module)")
     ap.add_argument("--cmake-cache", default="", help="build/CMakeCache.txt")
     ap.add_argument("--configure-log", default="", help="output of the cmake configure step")
+    ap.add_argument("--recipes-dir", default="", help="the recipes of the release (recipes/): packed as recipes/*.toml and recipes/index.txt")
     args = ap.parse_args()
 
     repo = Path(args.repo_root).resolve()
@@ -281,6 +286,12 @@ def main():
             extras.append((f, f.name))
     for f in sorted((repo / "licenses").glob("*")):
         extras.append((f, "licenses/" + f.name))
+    recipe_files = []
+    if args.recipes_dir:
+        recipe_files = fle_recipes.recipe_files(repo / args.recipes_dir)
+        if not recipe_files:
+            raise SystemExit("[package] no recipe in %s" % (repo / args.recipes_dir))
+        extras += [(f, "recipes/" + f.name) for f in recipe_files]
     if args.platform == "windows":
         have = {p.name.lower() for p in files}
         candidates = [f for f in vc_redist_files() if f.name.lower() not in have]
@@ -322,6 +333,9 @@ def main():
     (stage / "fle-build-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8", newline="\n")
     extras.append((stage / "README.txt", "README.txt"))
     extras.append((stage / "fle-build-info.json", "fle-build-info.json"))
+    if recipe_files:
+        (stage / "recipes-index.txt").write_text(fle_recipes.index_text(recipe_files), encoding="utf-8", newline="\n")
+        extras.append((stage / "recipes-index.txt", "recipes/index.txt"))
 
     if args.platform == "linux":
         out = out_dir / (name + ".tar.gz")

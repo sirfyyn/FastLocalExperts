@@ -95,6 +95,11 @@ add_library(${TARGET}
     json.cpp
     json.h
     llguidance.cpp
+    fle-crash.cpp
+    fle-fit-report.cpp
+    fle-qol.cpp
+    fle-recipe.cpp
+    fle-startup-report.cpp
     log.cpp
     log.h
     ngram-cache.cpp
@@ -141,6 +146,12 @@ set_target_properties(${TARGET} PROPERTIES
 
 target_include_directories(${TARGET} PUBLIC .)
 target_link_libraries     (${TARGET} PUBLIC vendor::nlohmann vendor::sheredom)
+
+# FLE: the FLE_* names the sources know, for "did you mean" in the start report (cmake/fle-env-known.cmake)
+set(FLE_ENV_SRC "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set(FLE_ENV_OUT "${CMAKE_CURRENT_BINARY_DIR}/fle-env-known.inc")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/fle-env-known.cmake")
+target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features   (${TARGET} PUBLIC cxx_std_17)
 
 if (LLAMA_SUBPROCESS)

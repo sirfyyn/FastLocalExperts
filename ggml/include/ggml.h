@@ -417,6 +417,8 @@ extern "C" {
         GGML_OP_TOP_K_MASK,
         GGML_OP_FLE_HC_LR_A,
         GGML_OP_FLE_HC_LR_B,
+        GGML_OP_FLE_HC_PF_A,
+        GGML_OP_FLE_HC_PF_B,
 
         GGML_OP_UNARY,
 
@@ -2587,6 +2589,29 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * w_up,
             int                   hc,
+            float                 scale);
+
+    // fle_hc_pf_a (Tess prefill, FLE_HC_PF): residual [n_embd, hc, T], block_out [n_embd, T], inject [hc, T] (raw post weights), w_norm [n_embd, hc]
+    //   r'[i,h,t] = block_out[i,t]*2*sigmoid(inject[h,t]) + residual[i,h,t]   (as dsv4_hc_post with the fused sigmoid gate)
+    //   result (F16) [hc*n_embd, T] = rms_norm over i of r'[.,h,t] (eps) * w_norm[i,h]
+    GGML_API struct ggml_tensor * ggml_fle_hc_pf_a(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * block_out,
+            struct ggml_tensor  * inject,
+            struct ggml_tensor  * w_norm,
+            float                 eps);
+
+    // fle_hc_pf_b: as fle_hc_pf_a, plus gate [hc*n_embd, T] -> F32 [hc*n_embd*T + n_embd*T]: first r' ([n_embd, hc, T]), then
+    //   mixed[i,t] = scale * sum_h xn[i,h,t]*sigmoid(gate[h*n_embd + i, t])   (as dsv4_hc_pre_gated), xn as in fle_hc_pf_a but F32
+    GGML_API struct ggml_tensor * ggml_fle_hc_pf_b(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * block_out,
+            struct ggml_tensor  * inject,
+            struct ggml_tensor  * w_norm,
+            struct ggml_tensor  * gate,
+            float                 eps,
             float                 scale);
 
     // custom operators

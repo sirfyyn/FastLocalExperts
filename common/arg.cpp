@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "fle-qol.h"
 
 #include "build-info.h"
 #include "chat.h"
@@ -9,6 +10,7 @@
 #include "json.h"
 #include "llama.h"
 #include "log.h"
+#include "fle-ausgemustert.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "preset.h"
@@ -28,6 +30,12 @@
 #include <system_error>
 #include <thread> // for hardware_concurrency
 #include <vector>
+
+#if defined(_WIN32)
+#    include <io.h>
+#else
+#    include <unistd.h>
+#endif
 
 #define LLAMA_MAX_URL_LENGTH 2084 // Maximum URL Length in Chrome: 2083
 
@@ -778,6 +786,54 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
+// FLE: an unknown argument says what was meant. A name upstream retired gets its successor; a typo the nearest known name
+// (edit distance at most 2, or a quarter of the length). The text starts as before ("error: ... argument"), so tools
+// that look for it still find it.
+static size_t fle_edit_distance(const std::string & a, const std::string & b) {
+    std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); j++) {
+        prev[j] = j;
+    }
+    for (size_t i = 1; i <= a.size(); i++) {
+        cur[0] = i;
+        for (size_t j = 1; j <= b.size(); j++) {
+            cur[j] = std::min({ prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1) });
+        }
+        std::swap(prev, cur);
+    }
+    return prev[b.size()];
+}
+
+template <typename M>
+static std::string fle_unknown_argument(const std::string & arg, const M & known) {
+    static const std::pair<const char *, const char *> retired[] = {
+        { "--no-mmap", "--load-mode none" },
+        { "--mmap",    "--load-mode mmap" },
+        { "--mlock",   "--load-mode mmap+mlock" },
+    };
+    for (const auto & r : retired) {
+        if (arg == r.first) {
+            return string_format("error: invalid argument: %s is gone in this version; use %s", arg.c_str(), r.second);
+        }
+    }
+    std::string best;
+    size_t      best_d = SIZE_MAX;
+    for (const auto & kv : known) {
+        if (kv.first.size() < 3) {
+            continue; // -c, -m: every short typo is near them
+        }
+        const size_t d = fle_edit_distance(arg, kv.first);
+        if (d < best_d || (d == best_d && kv.first < best)) {
+            best_d = d;
+            best   = kv.first;
+        }
+    }
+    if (!best.empty() && best_d <= std::max<size_t>(2, arg.size() / 4)) {
+        return string_format("error: invalid argument: %s; did you mean %s?", arg.c_str(), best.c_str());
+    }
+    return string_format("error: invalid argument: %s (llama-server --help lists the common ones, --help-all every one)", arg.c_str());
+}
+
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
 
@@ -840,7 +896,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 std::replace(arg.begin(), arg.end(), '_', '-');
             }
             if (arg_to_options.find(arg) == arg_to_options.end()) {
-                throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
+                throw std::invalid_argument(fle_unknown_argument(arg, arg_to_options));
             }
             if (!seen_args.insert(arg).second) {
                 const bool skip = (arg == "--spec-type");
@@ -986,7 +1042,42 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     return true;
 }
 
+static bool g_fle_help_all = false;
+
+// FLE: on a terminal `llama-server --help` shows the options most starts need, each with its full text; `--help-all`, and
+// any --help whose output goes to a pipe or a file, prints every option as before.
+static bool fle_print_short_usage(common_params_context & ctx_arg) {
+#if defined(_WIN32)
+    const bool tty = _isatty(_fileno(stdout)) != 0;
+#else
+    const bool tty = isatty(fileno(stdout)) != 0;
+#endif
+    if (ctx_arg.ex != LLAMA_EXAMPLE_SERVER || g_fle_help_all || !tty) {
+        return false;
+    }
+    static const char * const names[] = {
+        "--recipe", "-m", "-hf", "-c", "-ngl", "-fa", "-ctk", "-ctv", "-np", "-mm", "--host", "--port", "--api-key", "--jinja",
+        "--fit-report", "--metrics", "--status-every", "-lm",
+    };
+    printf("llama-server (FLE): the options most starts need\n\n");
+    for (const char * n : names) {
+        for (auto & opt : ctx_arg.options) {
+            if (std::find(opt.args.begin(), opt.args.end(), std::string(n)) != opt.args.end()) {
+                printf("%s", opt.to_string().c_str());
+                break;
+            }
+        }
+    }
+    printf("\nEvery option (about %zu): llama-server --help-all\n", ctx_arg.options.size());
+    printf("Recipes: llama-server --recipe list    What fits: llama-server -m FILE --fit-report\n");
+    printf("FLE switches (FLE_*): docs/fle/ENV.md    Status while it runs: fle-status\n");
+    return true;
+}
+
 static void common_params_print_usage(common_params_context & ctx_arg) {
+    if (fle_print_short_usage(ctx_arg)) {
+        return;
+    }
     auto print_options = [](std::vector<common_arg *> & options) {
         for (common_arg * opt : options) {
             printf("%s", opt->to_string().c_str());
@@ -1237,7 +1328,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             std::replace(arg.begin(), arg.end(), '_', '-');
         }
         if (arg_to_options.find(arg) == arg_to_options.end()) {
-            throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
+            throw std::invalid_argument(fle_unknown_argument(arg, arg_to_options));
         }
         if (!seen_args.insert(arg).second) {
             const bool skip = (arg == "--spec-type");
@@ -1269,6 +1360,24 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 }
 
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
+    // --recipe NAME: the recipe's arguments go in front of the user's, which therefore win (docs/fle/QOL.md)
+    std::vector<std::string> recipe_args;
+    std::vector<char *>      recipe_argv;
+    if (ex == LLAMA_EXAMPLE_SERVER) {
+        const int r = fle_recipe_expand_argv(argc, argv, recipe_args);
+        if (r < 0) {
+            return false;
+        }
+        if (r > 0) {
+            for (auto & s : recipe_args) {
+                recipe_argv.push_back(s.data());
+            }
+            recipe_argv.push_back(nullptr);
+            argc = (int) recipe_args.size();
+            argv = recipe_argv.data();
+        }
+    }
+
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
 
@@ -1290,6 +1399,17 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
         params.lr.init();
+        fle_ausgemustert_melden();
+        // FLE: a model file that is not there is said in one line, before the loader writes four lines of its own
+        if (ex == LLAMA_EXAMPLE_SERVER && !params.usage && !params.model.path.empty() && params.model.url.empty() &&
+            params.model.hf_repo.empty() && params.model.docker_repo.empty()) {
+            std::error_code ec;
+            if (!std::filesystem::exists(params.model.path, ec)) {
+                fprintf(stderr, "error: no model file at %s\n", params.model.path.c_str());
+                fprintf(stderr, "hint: check the path; a model in parts starts with its first part (...-00001-of-0000N.gguf)\n");
+                return false;
+            }
+        }
     } catch (const std::invalid_argument & ex) {
         fprintf(stderr, "%s\n", ex.what());
         ctx_arg.params = params_org;
@@ -1425,9 +1545,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"-h", "--help", "--usage"},
-        "print usage and exit",
+        "print usage and exit (llama-server on a terminal: the common options)",
         [](common_params & params) {
             params.usage = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_DOWNLOAD}));
+    add_opt(common_arg(
+        {"--help-all"},
+        "print every option and exit",
+        [](common_params & params) {
+            params.usage   = true;
+            g_fle_help_all = true;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_DOWNLOAD}));
     add_opt(common_arg(
@@ -3340,10 +3468,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_HOST"));
     add_opt(common_arg(
-        {"--port"}, "PORT",
-        string_format("port to listen (default: %d)", params.port),
-        [](common_params & params, int value) {
-            params.port = value;
+        {"--port"}, "PORT|auto",
+        string_format("port to listen, 'auto' lets the system pick a free one and the log names it (default: %d)", params.port),
+        [](common_params & params, const std::string & value) {
+            if (fle_port_is_auto(value)) {
+                params.port = 0;
+                return;
+            }
+            try {
+                params.port = std::stoi(value);
+            } catch (const std::exception &) {
+                throw std::invalid_argument("invalid --port '" + value + "' (a number or 'auto')");
+            }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PORT"));
     add_opt(common_arg(
@@ -3652,6 +3788,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.endpoint_metrics = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
+    add_opt(common_arg(
+        {"--recipe"}, "NAME|FILE",
+        "start from a recipe: a .toml file or a name found in --recipe-dir, $FLE_RECIPE_DIR or recipes/ next to the binary; "
+        "its arguments come first, so every flag you add wins ('--recipe list' names the recipes)",
+        [](common_params &, const std::string &) { /* handled before the parser runs, see fle-qol.cpp */ }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--recipe-dir"}, "DIR",
+        "folder with recipes (repeatable)",
+        [](common_params &, const std::string &) {}
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--recipe-models"}, "DIR",
+        "folder with the model files a recipe names (also $FLE_MODELS_DIR)",
+        [](common_params &, const std::string &) {}
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--recipe-vram"}, "GiB",
+        "pick the recipe variant for this much GPU memory instead of the detected one",
+        [](common_params &, const std::string &) {}
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--recipe-print"},
+        "print the command line the recipe stands for and exit",
+        [](common_params &) {}
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fit-report"},
+        "estimate from the GGUF headers (nothing is loaded) whether -c, -ub and the other settings fit the free VRAM, "
+        "name the largest context per micro batch and exit (0 = fits, 2 = does not fit)",
+        [](common_params & params) {
+            params.fit_report = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--status-every"}, "N",
+        string_format("log a one-line status (slots, speed, draft acceptance, MoE cache, KV, VRAM) every N seconds, 0 = off (default: %d)", params.status_every),
+        [](common_params & params, int value) {
+            params.status_every = std::max(0, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_STATUS_EVERY"));
     add_opt(common_arg(
         {"--props"},
         string_format("enable changing global properties via POST /props (default: %s)", params.endpoint_props ? "enabled" : "disabled"),

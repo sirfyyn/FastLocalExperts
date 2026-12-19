@@ -1093,6 +1093,9 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
+// FLE_MOE_ROWS: token rows per expert slice of host-resident MoE layers, 0 = off (read once, see llama-graph.cpp)
+int64_t llm_graph_fle_moe_rows(bool log = false);
+
 struct llm_graph_amax_src1 {
     ggml_tensor * res;     // cur rescaled
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
@@ -1146,6 +1149,11 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+
+    // FLE_MOE_HYBRID (Marble V5c): device work of the layer that does not depend on its routed experts (the shared expert),
+    // set by the model before build_moe_ffn; llama_moe_cache::build_experts places it behind the hits and before the CPU
+    // part of the misses, so the device computes it while the CPU computes the misses, and clears it
+    mutable ggml_tensor * fle_early_extra = nullptr;
 
     const llama_hadamard * hdmd;
 
