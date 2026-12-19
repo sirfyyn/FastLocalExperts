@@ -1,0 +1,80 @@
+id = "qwen4-35b-a3b-ista"
+title = "Qwen4 35B A3B - ISTA GSQ-RCO IQ3_XXS - GGUF (all on a 16 GB card, MTP)"
+name = "Qwen 4 35B, ISTA 3-bit"
+summary = "Qwen 4 entirely on a 16 GB card, in a 3-bit quant by ISTA."
+license = "Apache-2.0"  # checked on the model pages, 16 Dec 2026
+# Newsticker #2 (YouTube HCzIV8wGINM, 12.12.2026; Max „1-4“, Punkt 4: flelink.run-Seite fuer 16 GB): Qwen4-35B-A3B als
+# ISTA-DASLab-Quant GSQ-RCO IQ3_XXS (3,25 bpw, 15,54 GB) ganz auf einer 16-GB-Karte, Entwurf mit dem MTP-Kopf, der in der
+# Datei steckt (Q4_K, 0,49 GB, Stand 07.12.; ohne -md), 3 Entwurfs-Token. Gemessen [M] auf Titan GPU1 (RTX PRO 2000 Blackwell
+# 16 GB, Ryzen 9 9950X3D, 128 GB RAM), FLE v1.5.0 (Quellbau des Releases), 12 Agent-Aufgaben ohne Denken, T 1,0, je 4 Laeufe
+# A-B-B-A, Kontext 24.576 (Messordner nt2-modelle/qwen4):
+#  - 12.12. gegen Swift (abba-swift): 123,5 tok/s Decode, Swift 120,0 (-2,9 %, 95 % -12,2 bis +4,9, im Rauschen)
+#  - 11.12. gegen Tess 16 GB (abba-ista-2): 124,6 tok/s, Tess 76,1 (+63,6 %, 95 % +54,1 bis +74,8)
+#  fle_ab nannte beide Vergleiche UNGUELTIG, nur weil der Schalterbeleg "draft-mtp" so nicht im Log steht; die Logs zeigen
+#  "creating MTP draft context against the target model" und eine Annahme von 0,70.
+# Das Video (Duell, Denktest) lief mit 32.768 Token Kontext wie hier. Grafikspeicher laut nvidia-smi (Titan-Telemetrie):
+# 15.374 MiB mit 24.576 Token, etwa 15.600 MiB mit 32.768 Token, von 16.311 MiB; die Karte treibt keinen Bildschirm.
+# KLD gegen Qwens BF16 (E/W/K/Agent wie der faire Test vom 07.12.): 0,140 (10.12.).
+note = "Qwen4-35B-A3B in ISTA DASLab's 3-bit GSQ-RCO quant (IQ3_XXS, 15.5 GB), entirely on one 16 GB card, drafting with the MTP layer that ships in the same file (three tokens ahead). On a 16 GB RTX PRO 2000: 123.5 tok/s decode on agent tasks without thinking (temperature 1.0, paired runs), where Tess with its experts in RAM writes 76.1. At 3 bits it drifts further from the original than a 4-bit quant (mean KL divergence 0.140 on four kinds of text). The model and its 32k context take about 15,600 of the card's 16,311 MiB: on a card that also drives your screen, close other programs that use the GPU first. The n-gram (PLE) table (41 GB) and the draft vocabulary are the same files Tess uses and are read from your disk, so put the models folder on a fast NVMe. Needs FLE v1.5.0 or newer. Licence: Apache-2.0, see the model page."
+
+[model]
+repo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+files = ["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"]
+size = 15537914144
+
+# die gemessene Datei (Hugging-Face-Download vom 09.12., Commit 5ad37d06, nach dem MTP-Update vom 07.12.)
+[model.sha256]
+"Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" = "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+
+# n-Gramm-Tabelle und Vokabelliste wie gemessen: die Dateien der Tess-Rezepte (BF16-Tabelle unveraendert aus dem Original;
+# ISTAs eigene ngram/Qwen4-35B-A3B-ngram-BF16.gguf ist dieselbe Tabelle in einer 2.688 Byte kleineren Datei, nicht gemessen).
+# Liegen damit einmal fuer Tess, ISTA und Swift im Modellordner.
+[[extra]]
+key = "ple"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-PLE-BF16.gguf"
+sha256 = "d63e4a872574f6d4154392f41d77d3ec28d350681bf92b1860396824df48166f"
+size = 40960920384
+
+[[extra]]
+key = "vocab"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "tess-mtp-vocab.txt"
+sha256 = "523116cf2fa9405961a6a641741a361b87cf1e1b91b7a739e907bee261667061"
+size = 404594
+
+[engine]
+prefer = ["fle"]
+strict = true
+line = "dense"
+# v1.5.0: Qwen4 (qwen4exp, PLE ueber --ple, MTP-Entwurf aus der Modelldatei mit --spec-type draft-mtp)
+min_version = "v1.5.0"
+
+[run]
+# wie im Video (duell.sh, denk_test.sh): alle 40 Schichten und der MTP-Kopf auf der Karte, 32k Kontext, f16-KV, kein
+# Prompt-Cache im RAM. -fit bleibt wirkungslos, solange -ngl gesetzt ist ("n_gpu_layers already set by user"), also aus.
+context = 32768
+args = [
+  "--jinja", "-ngl", "99", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1", "-ctk", "f16", "-ctv", "f16",
+  "-fit", "off", "--cache-ram", "0",
+  "--ple", "{extra:ple}",
+  "--spec-type", "draft-mtp", "-ngld", "99", "--spec-draft-n-max", "3",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
+]
+# gemessen ohne die Schalter der moe-Linie, die FLE Link fuer MoE-Modelle setzt (wie bei Tess)
+unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
+  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_PREFILL_LEAN", "FLE_SLOT_EARLY_SAVE",
+  "FLE_CACHE_GUARD_SLOT", "FLE_UBATCH_LEND", "FLE_UBATCH_PREFETCH", "FLE_UBATCH_PREFETCH_SLOTS"]
+
+[run.env]
+# wie gemessen: MTP-Logits nur ueber die 32.768 haeufigsten Token, Sampler zieht direkt aus Top-k
+FLE_MTP_VOCAB = "{extra:vocab}"
+FLE_MTP_VOCAB_N = "32768"
+FLE_SAMPLE_TOPK = "1"
+
+[requires]
+# Grafikspeicher gemessen (s. o.). RAM nicht gemessen: im RAM liegen die Token-Einbettung (1,02 GB) und die Puffer, die
+# n-Gramm-Tabelle wird von der Platte gelesen. {{PENDING: RSS im ruhigen Lauf messen und ram_gib danach setzen}}
+ram_gib = 16
+vram_gib = 16
+vram_is_minimum = true

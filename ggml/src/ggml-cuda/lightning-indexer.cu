@@ -4,6 +4,9 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+#include <cstdlib>
+#include <utility>
+
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
@@ -27,6 +30,10 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3
     ) {
+    // PDL (FLE_PDL_IDX_IQ4): let the next kernel launch early, then wait for the previous one before any global read or write
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WAVE_SIZE;
@@ -197,6 +204,8 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3
     ) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -343,6 +352,8 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3
     ) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
     constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
@@ -486,10 +497,31 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+// FLE_PDL_IDX_IQ4=1 (16.12.2026, default off: short prompts lost 1.5-2 % prefill in three A-B-B-A blocks, no gain anywhere): the indexer kernels start through ggml_cuda_kernel_launch, so on
+// Hopper and later they launch with programmatic dependent launch like the HC, top-k mask and GDN scan kernels; each kernel waits
+// in ggml_cuda_pdl_sync before it touches global memory. 0 or unset: the plain launch as before. GGML_CUDA_PDL=0 also turns it off.
+static bool fle_pdl_idx_iq4() {
+    static const bool an = [] {
+        const char * e = getenv("FLE_PDL_IDX_IQ4");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return an;
+}
+
+template <typename Kernel, typename... Args>
+static void lightning_indexer_start(Kernel kernel, const dim3 grid, const dim3 block, cudaStream_t stream, Args &&... args) {
+    if (fle_pdl_idx_iq4()) {
+        ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(grid, block, (size_t) 0, stream), std::forward<Args>(args)...);
+    } else {
+        kernel<<<grid, block, 0, stream>>>(std::forward<Args>(args)...);
+    }
+}
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
-        lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
-            <<<grid, block, 0, ctx.stream()>>>(                                             \
+        lightning_indexer_start(                                                            \
+            lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K>, \
+            grid, block, ctx.stream(),                                                      \
             q_d, k_d, w_d, m_d, dst_d,                                                      \
             n_stream, n_batch, n_kv,                                                        \
             nb1, nb2, nb3,                                                                  \

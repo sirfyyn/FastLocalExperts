@@ -1,0 +1,98 @@
+id = "deepseek-v41-ista-dspark"
+title = "DeepSeek-V4.1-Flash ISTA IQ2_XXS + DSpark (FLE, lossless draft)"
+name = "DeepSeek V4.1 Flash + DSpark"
+summary = "DeepSeek V4.1 Flash (763B) for a 32 GB card and 128 GB RAM, with a lossless draft."
+note = "The exact recipe with FLE's DSpark draft model (lossless: the model checks every drafted token). On one 32 GB GPU with 120 GB RAM: 49.8 / 50.8 / 50.6 tok/s decode by hand, 49.9 median through FLE Link (FLE v1.2.5, 5 Nov 2026). A 15.5 GB GPU expert cache leaves room for the draft. Needs FLE v1.2.5 or newer and about 260 GB on a fast NVMe."
+
+[model]
+repo = "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF"
+files = [
+  "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+  "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf",
+  "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf",
+  "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf",
+  "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf",
+  "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf",
+]
+size = 248834257920
+
+[model.save_as]
+"DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" = "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf"
+
+[model.sha256]
+"DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf" = "f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9"
+"DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf" = "25af3785ccf925f54137e1ead4c481a8952315dc0b1af6519a99407f67bce8f3"
+"DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf" = "8168d0998fc494def2e1952d83c131425a108660aae9d29190f5a8670ab62b48"
+"DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf" = "9eb9b4de1968f150dfc207eb31c27be9cd9b5666a9a6246bde8a22b184b4bee0"
+"DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf" = "7e35f6b4e6fc46f6c4b152b593d84d683c5ece695ae6ad734f556198c041bec1"
+"DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" = "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3"
+
+[draft]
+repo = "sirfyyn/DeepSeek-V4.1-Flash-1017-DSpark-FLE-GGUF"
+file = "FLE-DSpark-V4.1-1017-Q2K-Q8.gguf"
+sha256 = "c223adafb9aa0e125557907165f54c555f3fa576918f9561979136bca8822482"
+size = 5216519072
+
+
+[engine]
+prefer = ["fle"]
+strict = true
+# the FLE engine line (moe: v1.2.x with expert cache and split experts; dense: v1.3.0 and newer)
+line = "moe"
+# v1.2.5: RAM expert store (FLE_MOE_STORE_*), pool, prefill windows, a fixed GPU cache (no uploads while decoding) and a
+# read-only usage profile, so runs give the same text; exact (no cache bonus: with the store it costs speed)
+min_version = "v1.2.5"
+
+[run]
+context = 16384
+# measured and meant with 16k; no agent warning at every start
+min_context = 16384
+# -t: physical cores only (SMT threads made it much slower)
+args = [
+  "--jinja", "-ngl", "99", "-cmoe", "-t", "{physical_cores}", "-ctk", "q8_0", "-ctv", "q8_0",
+  "-fit", "on", "--fit-target", "1115", "--moe-expert-cache-inserts", "0",
+  "-md", "{draft}", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-p-min", "0.7", "--spec-draft-n-max", "5", "-b", "4096", "-ub", "4096",
+]
+
+unset_env = ["FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST", "FLE_MOE_OBS_MAXTOK", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_CACHE_BIAS",
+  "FLE_CKPT_TAIL", "FLE_MTP_VOCAB_N", "FLE_MTP_PENALTIES", "FLE_SLOT_EARLY_SAVE", "FLE_CACHE_GUARD_SLOT"]
+ready_log = "[fle-store] warm start"
+
+[run.env]
+FLE_HC_FUSED = "1"
+FLE_MC_OVERLAP = "1"
+FLE_MMAP_NO_RANDOM = "1"
+FLE_MOE_CACHE_BUDGET_FIT = "1"
+FLE_MOE_CACHE_BUDGET_MIB = "15500"
+FLE_DRAFT_UBATCH = "512"
+FLE_MOE_FUSED_CPU = "1"
+FLE_MOE_POOL = "1"
+FLE_MOE_PROFILE = "{profile}"
+FLE_MOE_PROFILE_READONLY = "1"   # the profile is read, never rewritten: the same start gives the same answer
+FLE_MOE_STORE_ASYNC = "1"
+FLE_MOE_STORE_GB = "90"
+FLE_MOE_STORE_UPLOAD = "1"
+FLE_MOE_WILLNEED_NOW = "1"
+FLE_PREFILL_LEAN = "1"
+FLE_PREFILL_WINDOW = "8"   # measured for v1.2.5 with 8 (16 miscomputed a repeated null slot in v1.2.4)
+FLE_PREFILL_WINDOW_MAX = "2047"
+FLE_SCHED_ASYNC_CPU = "1"
+FLE_UBATCH_LEND = "1"
+FLE_UBATCH_PREFETCH = "1"
+FLE_UBATCH_PREFETCH_SLOTS = "3"
+
+# where it was measured, not a determined minimum
+[requires]
+ram_gib = 120
+vram_gib = 32
+
+[chat]
+thinking = false
+
+# Gemessen (12.12.2026 aus flelink.run übernommen, site/fit.js): die Oberfläche zeigt das Tempo der passenden Kartengröße.
+
+[[measured]]
+tok_s = 49.9
+gpu_gib = 30
+ram_gib = 120
+on = "32 GB card, 128 GB RAM (120 GB for the model, 8 GB left to the system), through FLE Link, median of three (5 Nov 2026); 37.2 without the draft"

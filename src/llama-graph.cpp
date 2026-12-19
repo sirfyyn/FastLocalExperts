@@ -27,6 +27,32 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <cstdlib>
+
+// FLE_MOE_ROWS=N (Marble V5, 16 GB): a ubatch longer than N tokens computes the routed experts of the MoE layers whose
+// experts live in host memory (--cpu-moe, --n-cpu-moe) in slices of N token rows. The router, the top-k and the weights
+// still run once over the whole ubatch; each slice runs the expert matmuls, the activation, the weighting and the sum over
+// its experts, and writes its rows into the layer output. The expert copy of a host weight is made once per ubatch and
+// layer (at the split of the first slice, for the experts of all slices: see llama_context::sched_copy_experts and the
+// name fle_moe_rows_ids), so the experts still cross PCIe once per ubatch, while the expert activations
+// ([n_embd, n_expert_used, tokens] f32 for the down projection, 64 KiB per token on Qwen4-35B-A3B) no longer grow with
+// the ubatch. Together with FLE_QSA_ROWS this lets a 16 GB card read a whole 8k-16k prompt in one ubatch, so each expert
+// crosses the bus once per prompt instead of once per 512 tokens, without giving up expert cache for the compute buffer.
+// Every op of a slice works per token row: on the CPU the logits are byte-identical to the unsliced graph. At least 64,
+// rounded down to a multiple of 64 (slices must stay above the 32-token MoE cache lookup). 0 or unset: the graph as before.
+int64_t llm_graph_fle_moe_rows(bool log) {
+    static const int64_t rows = [] {
+        const char * e = std::getenv("FLE_MOE_ROWS");
+        const int64_t n = e ? std::atoll(e) : 0;
+        return n > 0 ? std::max<int64_t>(64, n - n % 64) : 0;
+    }();
+    // logged by each context (the first read can fall into the silenced test contexts of -fit)
+    if (log) {
+        const char * e = std::getenv("FLE_MOE_ROWS");
+        LLAMA_LOG_INFO("[fle-moe-rows] %s %lld (FLE_MOE_ROWS=%s)\n", rows > 0 ? "expert row slices of" : "off", (long long) rows, e ? e : "not set");
+    }
+    return rows;
+}
 
 // dedup helpers
 
@@ -2550,8 +2576,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+    // cur is also the input from which FLE_MOE_CACHE_PREFETCH predicts the experts of the next layer (Marble V5b, off by default)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts, cur);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2713,59 +2740,106 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
+    // the expert outputs [n_embd, n_expert_used, n_tok] of the tokens with ids and weights, up to their weighted sum [n_embd, n_tok]
+    auto build_sum = [&](ggml_tensor * experts, ggml_tensor * ids, ggml_tensor * weights, int64_t n_tok) {
+        if (down_exps_b) {
+            experts = ggml_add_id(ctx0, experts, down_exps_b, ids);
+            cb(experts, "ffn_moe_down_biased", il);
+        }
+
+        // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
+        if (post_exp_norm) {
+            experts = ggml_mul(ctx0, experts, post_exp_norm);
+            experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
+            cb(experts, "ffn_moe_post_exp_norm", il);
+        }
+
+        if (!weight_before_ffn) {
+            experts = ggml_mul(ctx0, experts, weights);
+            cb(experts, "ffn_moe_weighted", il);
+        }
+
+        ggml_build_forward_expand(gf, experts);
+
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+
+        assert(n_expert_used > 0);
+
+        // order the views before the adds
+        // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+        // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+        // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+        const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+        for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tok, experts->nb[2], i*experts->nb[1]);
+
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
+
+        // aggregate experts
+        ggml_tensor * moe_out = cur_experts[0];
+
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+
+            ggml_build_forward_expand(gf, moe_out);
+        }
+
+        if (n_expert_used_il == 1) {
+            // avoid returning a non-contiguous tensor
+            moe_out = ggml_cont(ctx0, moe_out);
+        }
+
+        return moe_out;
+    };
+
+    // FLE_MOE_ROWS: the experts of host-resident layers in slices of token rows (see fle_moe_rows)
+    const int64_t moe_rows = llm_graph_fle_moe_rows();
+    if (moe_rows > 0 && n_tokens > moe_rows && cache.slots == nullptr && !weight_before_ffn && loras->empty() &&
+            down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer) && cur->type == GGML_TYPE_F32) {
+        // the ids of the whole ubatch, contiguous: the expert copy of the first slice reads them through this name
+        ggml_tensor * ids_all = ggml_cont(ctx0, selected_experts);
+        ggml_format_name(ids_all, "fle_moe_rows_ids-%d", il);
+        ggml_build_forward_expand(gf, ids_all);
+
+        ggml_tensor * out = nullptr;
+        for (int64_t i0 = 0; i0 < n_tokens; i0 += moe_rows) {
+            const int64_t nr = std::min(moe_rows, n_tokens - i0);
+
+            ggml_tensor * cur_s = ggml_view_3d(ctx0, cur, n_embd, 1, nr, cur->nb[1], cur->nb[2], i0*cur->nb[2]);
+            ggml_tensor * ids_s = ggml_view_2d(ctx0, ids_all, ids_all->ne[0], nr, ids_all->nb[1], i0*ids_all->nb[1]);
+            ggml_tensor * wts_s = ggml_view_3d(ctx0, weights, weights->ne[0], weights->ne[1], nr, weights->nb[1], weights->nb[2], i0*weights->nb[2]);
+
+            ggml_tensor * y = build_sum(build_experts(cur_s, ids_s, nullptr, true), ids_s, wts_s, nr); // [n_embd, nr]
+
+            // the first slice also zero-fills the rows of the others, which then overwrite their rows in place
+            out = out == nullptr ?
+                ggml_pad(ctx0, y, 0, (int) (n_tokens - nr), 0, 0) :
+                ggml_set_2d_inplace(ctx0, out, y, out->nb[1], i0*out->nb[1]);
+            ggml_build_forward_expand(gf, out);
+        }
+
+        cb(out, "ffn_moe_out", il);
+
+        return out;
+    }
+
+    // FLE_MOE_HYBRID_REDUCE (Marble V5c): the CPU part sums its misses with the router weights itself, only the sum goes to the device
+    ggml_tensor * cpu_sum = nullptr;
+    const bool cpu_reduce = cache.cpu_ids != nullptr && down_exps_b == nullptr && post_exp_norm == nullptr && !weight_before_ffn;
+
     ggml_tensor * experts = cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+                }, &build_experts, cpu_reduce ? weights : nullptr, &cpu_sum);
 
-    if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
-        cb(experts, "ffn_moe_down_biased", il);
-    }
-
-    // an expert output can be scaled by a norm weight, then normalized, before the router weights apply
-    if (post_exp_norm) {
-        experts = ggml_mul(ctx0, experts, post_exp_norm);
-        experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
-        cb(experts, "ffn_moe_post_exp_norm", il);
-    }
-
-    if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
-        cb(experts, "ffn_moe_weighted", il);
-    }
-
-    ggml_build_forward_expand(gf, experts);
-
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-
-    assert(n_expert_used > 0);
-
-    // order the views before the adds
-    // Use per-layer n_expert_used to bound the graph even during warmup (avoids
-    // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
-    // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
-
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
-
-    // aggregate experts
-    ggml_tensor * moe_out = cur_experts[0];
-
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
-
-        ggml_build_forward_expand(gf, moe_out);
-    }
-
-    if (n_expert_used_il == 1) {
-        // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
+    ggml_tensor * moe_out = build_sum(experts, selected_experts, weights, n_tokens);
+    if (cpu_sum != nullptr) {
+        // the sum of the hits is placed in the graph before the CPU part, so the device computes it while the CPU computes the misses
+        moe_out = ggml_add(ctx0, moe_out, cpu_sum);
+        cb(moe_out, "ffn_moe_out_hybrid", il);
     }
 
     cb(moe_out, "ffn_moe_out", il);
@@ -4281,12 +4355,18 @@ ggml_tensor * llm_graph_context::build_rs(
         const char * d = getenv("FLE_DEFAULTS");
         return !(d != nullptr && atoi(d) == 0);
     }();
-    if (fle_sicht && fle_rs_sicht && !get_state_rows && n_seqs == 1 && kv_state->get_size() == 1 &&
+    // v1.5.2: only for small batches (decode, draft verification); in prefill the view cost 1.9 % (A-B-B-A 08.12.2026)
+    static const uint32_t fle_rs_sicht_max = [] {
+        const char * v = getenv("FLE_RS_VIEW_MAX_TOKENS");
+        return v ? (uint32_t) atoi(v) : 16u;
+    }();
+    if (fle_sicht && fle_rs_sicht && ubatch.n_tokens <= fle_rs_sicht_max && !get_state_rows && n_seqs == 1 &&
+        kv_state->get_size() == 1 &&
         kv_state->get_n_rs() == 1 && kv_state->get_head() == 0 && kv_state->get_rs_z() < 0) {
         static bool fle_sicht_gemeldet = false;
         if (!fle_sicht_gemeldet) {
             fle_sicht_gemeldet = true;
-            LLAMA_LOG_INFO("%s: FLE_RS_VIEW: recurrent state read through a view (single cell)\n", __func__);
+            LLAMA_LOG_INFO("%s: FLE_RS_VIEW: recurrent state read through a view (single cell, batches up to %u tokens)\n", __func__, fle_rs_sicht_max);
         }
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         return ggml_view_2d(ctx0, states, state_size, 1, states->nb[1], 0);

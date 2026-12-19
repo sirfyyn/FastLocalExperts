@@ -1,0 +1,84 @@
+id = "tess-35b-a3b-16gb-quality"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.0 - GGUF (16 GB quality, experts in RAM, sped up)"
+name = "Tess v2 35B-A3B (Qwen 4), 16 GB quality"
+license = "Apache-2.0"
+on_request = true
+note = "Tess v2 for 16 GB cards when the machine has 48 GB of system RAM or more: the 24 GB file, closer to the original (KL divergence 0.0226 against its BF16, the 16 GB file 0.0676), with the routed experts in system memory and a cache for the hot ones on the card, on FLE 2.0. 74.6 tok/s decode on agent tasks on an RTX PRO 2000. Prompts take longer: 429 tok/s prompt reading instead of 2,088 with tess-35b-a3b-16gb, so a long agent prompt waits about 70 s for the first token. A faster CPU and RAM help. It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer. Licence: Apache-2.0, see the model page."
+
+[model]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp"
+files = ["Tess-v2-Qwen4-35B-A3B-24GB.gguf"]
+size = 20461275328
+
+[model.sha256]
+"Tess-v2-Qwen4-35B-A3B-24GB.gguf" = "2e737f5fe38e59fac6182fb1ae7c9ac5f4985b10054f929185e3a440268a47f5"
+
+[draft]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-MTPv2-Q8_0.gguf"
+sha256 = "cf955d249ef844cc5e654a98ba88f8479be4f8be500320efcb9ffc5dcef37f2b"
+size = 2006806272
+
+[mmproj]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+sha256 = "fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
+size = 902822112
+
+[[extra]]
+key = "ple"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-PLE-BF16.gguf"
+sha256 = "d63e4a872574f6d4154392f41d77d3ec28d350681bf92b1860396824df48166f"
+size = 40960920384
+
+[[extra]]
+key = "vocab"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "tess-mtp-vocab.txt"
+sha256 = "523116cf2fa9405961a6a641741a361b87cf1e1b91b7a739e907bee261667061"
+size = 404594
+
+[engine]
+prefer = ["fle"]
+strict = true
+line = "dense"
+min_version = "v2.0.0"
+
+[run]
+context = 40960
+args = [
+  "--jinja", "-ngl", "99", "-ncmoe", "41", "--moe-cache-mib", "9500", "-t", "{physical_cores_up_to_8}", "-fa", "on",
+  "--parallel", "1", "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0", "-fit", "off",
+  "--ple", "{extra:ple}", "-mm", "{mmproj}", "--no-mmproj-offload",
+  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
+]
+unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
+  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_PREFILL_LEAN", "FLE_SLOT_EARLY_SAVE",
+  "FLE_CACHE_GUARD_SLOT", "FLE_UBATCH_LEND", "FLE_UBATCH_PREFETCH", "FLE_UBATCH_PREFETCH_SLOTS",
+  "FLE_MOE_CACHE_BIAS", "FLE_MOE_CACHE_BUDGET_MIB", "FLE_MOE_PROFILE"]
+
+[run.env]
+FLE_MTP_VOCAB = "{extra:vocab}"
+FLE_MTP_VOCAB_N = "32768"
+FLE_SAMPLE_TOPK = "1"
+FLE_MOE_PINNED = "1"
+
+[[run.variant]]
+os = "windows"
+drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
+args = ["-ctk", "f16", "-ctv", "f16"]
+drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_MOE_CACHE", "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL"]
+
+[requires]
+ram_gib = 32
+ram_is_minimum = true
+vram_gib = 16
+vram_is_minimum = true
+
+[[measured]]
+tok_s = 74.6
+gpu_gib = 15
+gpu_gib_max = 20
+on = "16 GB RTX PRO 2000, experts in RAM with a 9500 MiB cache on the card, Ryzen 9 9950X3D, DDR5, 40960 context, FLE 2.0.0, 18–19 Dec 2026; a slower CPU will be slower"

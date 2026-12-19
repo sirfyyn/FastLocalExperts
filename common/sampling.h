@@ -127,6 +127,9 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
 
+// FLE: read FLE_SAMPLE_ZEIT again after --recipe set it (the counter read it when libllama-common was loaded)
+void common_fle_sample_zeit_env_changed();
+
 struct common_sampler_deleter {
     void operator()(common_sampler * s) { common_sampler_free(s); }
 };

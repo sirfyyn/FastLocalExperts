@@ -115,6 +115,7 @@ struct server_routes {
     // they won't be called until ctx_http.is_ready is set to true
     server_http_context::handler_t get_health;
     server_http_context::handler_t get_metrics;
+    server_http_context::handler_t get_fle_log; // FLE: the last warnings and errors, for fle-status
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_props;
@@ -183,3 +184,6 @@ private:
     // call right before sleep to update the cached responses
     void update_cached_responses(bool is_sleeping);
 };
+
+// FLE: read the switches the server library read when it was loaded (FLE_RUNDEN_ZEIT) again; --recipe set them later
+void server_fle_env_changed();

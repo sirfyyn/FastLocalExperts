@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "norm.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -1119,6 +1120,95 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// FLE_MMVQ_SHORT=1 (port of ik_llama.cpp PR 3108, MIT): one warp per row for rows that one warp covers in a single
+// pass (ncols_x <= blocks_per_warp*qk, e.g. 256 values of Q8_0), 4 rows per block, up to 8 columns of src1.
+// Dense case only (no ids, no fused gate/bias/scale). Same dot products and reduction as mul_mat_vec_q, so the result is
+// bit-identical to the default path for the same summation order within a warp.
+static constexpr int mmvq_short_rows_per_block = 4;
+
+template <ggml_type type>
+static constexpr __host__ __device__ int mmvq_short_blocks_per_warp() {
+    return get_vdr_mmvq(type) * 32 / ggml_cuda_type_traits<type>::qi;
+}
+
+template <ggml_type type, int ncols_dst>
+__launch_bounds__(mmvq_short_rows_per_block*32, 1)
+static __global__ void mul_mat_vec_q_short_rows(
+        const void * vx_ptr, const void * vy_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 channel_ratio, const uint32_t stride_row_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    ggml_cuda_pdl_sync();
+
+    const int row = mmvq_short_rows_per_block*blockIdx.x + threadIdx.y;
+    if (row >= (int) nrows_x) {
+        return;
+    }
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + sample_dst*stride_sample_y + channel_dst*stride_channel_y;
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
+
+    const int blocks_per_row_x = ncols_x / qk;
+    const int kqs = vdr * (threadIdx.x % (qi/vdr));
+
+    float tmp[ncols_dst] = {0.0f};
+    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += mmvq_short_blocks_per_warp<type>()) {
+        const int kby = kbx * (qk/QK8_1);
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            tmp[j] += vec_dot_q_cuda(vx_ptr, &y[j*stride_col_y + kby], kbx_offset + kbx, kqs);
+        }
+    }
+
+    float * cdst = dst_ptr + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        tmp[j] = warp_reduce_sum<32>(tmp[j]);
+        if (threadIdx.x == 0) {
+            cdst[j*stride_col_dst + row] = tmp[j];
+        }
+    }
+}
+
+static bool fle_mmvq_short_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("FLE_MMVQ_SHORT");
+        const bool a = e != nullptr && atoi(e) != 0;
+        if (a) {
+            GGML_LOG_INFO("[fle-mmvq-short] enabled (FLE_MMVQ_SHORT=%s)\n", e);
+        }
+        return a;
+    }();
+    return on;
+}
+
+template <ggml_type type, int c_ncols_dst>
+static void mul_mat_vec_q_short_launch(
+        const void * vx, const void * vy, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 channel_ratio, const uint32_t stride_row_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
+    const dim3 block_nums((nrows_x + mmvq_short_rows_per_block - 1) / mmvq_short_rows_per_block, nchannels_dst, nsamples_dst);
+    const dim3 block_dims(32, mmvq_short_rows_per_block, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    ggml_cuda_kernel_launch(mul_mat_vec_q_short_rows<type, c_ncols_dst>, launch_params,
+        vx, vy, dst, ncols_x, nrows_x, channel_ratio, stride_row_x, stride_col_y, stride_col_dst,
+        stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
+        stride_sample_x, stride_sample_y, stride_sample_dst);
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
@@ -1285,6 +1375,33 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
         return idle * 8 <= iters_wide * 2;
     };
+
+    // FLE_MMVQ_SHORT (ik_llama.cpp PR 3108): one warp per short row, dense case without fusion
+    if (fle_mmvq_short_enabled() && !has_ids && fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+            fusion.x_scale == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr &&
+            warp_size == 32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ncols_dst >= 1 && ncols_dst <= 8 &&
+            ncols_x <= mmvq_short_blocks_per_warp<type>()*qk) {
+        {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("[fle-mmvq-short] one warp per short row in use (type %s, ncols_x %d, nrows_x %d, ncols_dst %d)\n",
+                              ggml_type_name(type), (int) ncols_x, (int) nrows_x, (int) ncols_dst);
+            }
+        }
+#define FLE_MMVQ_SHORT_CASE(N) \
+        case N: \
+            mul_mat_vec_q_short_launch<type, N>(vx, vy, dst, ncols_x, nrows_x, channel_ratio_fd, stride_row_x, stride_col_y, stride_col_dst, \
+                stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, \
+                nchannels_dst, nsamples_dst, stream); \
+            return;
+        switch (ncols_dst) {
+            FLE_MMVQ_SHORT_CASE(1) FLE_MMVQ_SHORT_CASE(2) FLE_MMVQ_SHORT_CASE(3) FLE_MMVQ_SHORT_CASE(4)
+            FLE_MMVQ_SHORT_CASE(5) FLE_MMVQ_SHORT_CASE(6) FLE_MMVQ_SHORT_CASE(7) FLE_MMVQ_SHORT_CASE(8)
+            default: break;
+        }
+#undef FLE_MMVQ_SHORT_CASE
+    }
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
@@ -1637,12 +1754,16 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    // [TAG_NORM_Q8_SCRATCH] the fused RMS_NORM*w producing src1 may have written the q8_1 rows already
+    const void * src1_q8_1_d = ggml_cuda_norm_q8_lookup(ctx, src1);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    if (src1_q8_1_d == nullptr) {
+        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        src1_q8_1_d = src1_q8_1.get();
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1668,7 +1789,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

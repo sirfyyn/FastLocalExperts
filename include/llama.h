@@ -593,6 +593,20 @@ extern "C" {
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
+    // counters of the MoE cache since the context was created (the ones that are logged on exit)
+    // not thread-safe: call it from the thread that decodes, between two decodes
+    struct llama_moe_cache_stats {
+        uint64_t hits;           // expert lookups served from the device cache
+        uint64_t misses;         // expert lookups not in the cache (uploaded or computed on the CPU)
+        uint64_t misses_cpu;     // of the misses, computed on the CPU
+        uint64_t uploaded_bytes; // host to device bytes uploaded for misses
+        uint64_t copied_experts; // experts copied from the cache for large batches
+        uint64_t copied_bytes;
+    };
+
+    // returns false (and zeroes out) if the context has no MoE cache
+    LLAMA_API bool llama_moe_cache_get_stats(const struct llama_context * ctx, struct llama_moe_cache_stats * out);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
@@ -1221,6 +1235,26 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+    // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): ask Basalt to compute the whole greedy MTP draft chain of n drafts in the next draft
+    // step of ctx_dft (shortlist argmax on the device), and fetch it afterwards. get returns the number of drafts (0: no chain; the caller drafts as usual).
+    // Without the Basalt build both are no-ops.
+    LLAMA_API void    llama_fle_mtp_chain_request(struct llama_context * ctx_dft, int32_t n);
+    LLAMA_API int32_t llama_fle_mtp_chain_get(struct llama_context * ctx_dft, int32_t * tokens, int32_t n_max);
+
+    // FLE Marble V2f (FLE_BASALT_KAND=1): the candidate list of output i of the last decode, built on the device by Basalt's window: token ids and logits,
+    // logit descending, the smaller id first on equal logits (the order of FLE_SAMPLE_TOPK's scan). Returns the count, 0 = no list (read the logits row instead).
+    // The logits row itself stays on the device until llama_get_logits / llama_get_logits_ith asks for it. Without the Basalt build always 0.
+    LLAMA_API int32_t llama_fle_candidates_ith(struct llama_context * ctx, int32_t i, const int32_t ** ids, const float ** vals);
+
+    // FLE_MTP_ARGMAX_GPU=1 (default off): the greedy draft token of output i of the last decode of the MTP draft context, computed on the device (argmax over
+    // the FLE_MTP_VOCAB shortlist); the logits row then stays on the device until llama_get_logits(_ith) asks for it. -1 = none (read the logits row instead).
+    LLAMA_API int32_t llama_fle_mtp_argmax_ith(struct llama_context * ctx, int32_t i);
+
+    // FLE: FLE_* switches were set in the process environment after libllama was loaded (--recipe sets [run.env] while the arguments
+    // are parsed). Reads again what libllama read when it was loaded: today FLE_BASALT (loads libfle-basalt.so if it is on now and not
+    // loaded yet). Call once, before the first model is loaded. Without the Basalt build a no-op.
+    LLAMA_API void    llama_fle_env_changed(void);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.

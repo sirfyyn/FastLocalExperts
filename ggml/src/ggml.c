@@ -177,6 +177,12 @@ void ggml_print_backtrace(void) {
     }
 #endif
 #if defined(__linux__)
+    // FLE: gdb is opt-in. Its output used to be dumped into the log, and ~/.gdbinit made it print Python errors.
+    // The native backtrace is what the FLE crash report (common/fle-crash.cpp) uses as well.
+    if (!getenv("GGML_BACKTRACE_GDB")) {
+        ggml_print_backtrace_symbols();
+        return;
+    }
     FILE * f = fopen("/proc/self/status", "r");
     size_t size = 0;
     char * line = NULL;
@@ -1101,6 +1107,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TOP_K_MASK",
     "FLE_HC_LR_A",
     "FLE_HC_LR_B",
+    "FLE_HC_PF_A",
+    "FLE_HC_PF_B",
 
     "UNARY",
 
@@ -1122,7 +1130,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1220,6 +1228,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "fle_hc_lr_a(xn, w_down_inject)",
     "fle_hc_lr_b(xn, a, w_up)",
+    "fle_hc_pf_a(residual, x, inject, w_norm)",
+    "fle_hc_pf_b(residual, x, inject, w_norm, gate)",
 
     "unary(x)",
 
@@ -1241,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6676,6 +6686,64 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[2] = post;
     result->src[3] = comb;
 
+    return result;
+}
+
+// ggml_fle_hc_pf_a / ggml_fle_hc_pf_b (Tess prefill, FLE_HC_PF)
+
+static void ggml_fle_hc_pf_check(const struct ggml_tensor * residual, const struct ggml_tensor * x,
+        const struct ggml_tensor * inject, const struct ggml_tensor * w_norm) {
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && inject->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32);
+    const int64_t n_embd = residual->ne[0];
+    const int64_t hc     = residual->ne[1];
+    const int64_t nt     = residual->ne[2];
+    GGML_ASSERT(hc > 0 && hc <= 4 && residual->ne[3] == 1 && ggml_is_contiguous(residual));
+    GGML_ASSERT(x->ne[0] == n_embd && x->ne[1] == nt && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(inject->ne[0] == hc && inject->ne[1] == nt && inject->ne[2] == 1 && inject->ne[3] == 1 && inject->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_nelements(w_norm) == n_embd*hc && ggml_is_contiguous(w_norm));
+}
+
+struct ggml_tensor * ggml_fle_hc_pf_a(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * inject,
+        struct ggml_tensor  * w_norm,
+        float                 eps) {
+    ggml_fle_hc_pf_check(residual, x, inject, w_norm);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, residual->ne[0]*residual->ne[1], residual->ne[2]);
+    ggml_set_op_params_f32(result, 0, eps);
+    result->op     = GGML_OP_FLE_HC_PF_A;
+    result->src[0] = residual;
+    result->src[1] = x;
+    result->src[2] = inject;
+    result->src[3] = w_norm;
+    return result;
+}
+
+struct ggml_tensor * ggml_fle_hc_pf_b(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * inject,
+        struct ggml_tensor  * w_norm,
+        struct ggml_tensor  * gate,
+        float                 eps,
+        float                 scale) {
+    ggml_fle_hc_pf_check(residual, x, inject, w_norm);
+    const int64_t n_embd = residual->ne[0];
+    const int64_t hc     = residual->ne[1];
+    const int64_t nt     = residual->ne[2];
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && gate->ne[0] == n_embd*hc && gate->ne[1] == nt && gate->nb[0] == sizeof(float));
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd*hc*nt + n_embd*nt);
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_f32(result, 1, scale);
+    result->op     = GGML_OP_FLE_HC_PF_B;
+    result->src[0] = residual;
+    result->src[1] = x;
+    result->src[2] = inject;
+    result->src[3] = w_norm;
+    result->src[4] = gate;
     return result;
 }
 

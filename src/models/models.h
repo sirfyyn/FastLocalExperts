@@ -3163,6 +3163,50 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // QSA indexer, once per ubatch: key store and pooling; returns the indexer queries, *pooled_out the pooled keys
+        ggml_tensor * build_qsa_idx(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                    ggml_tensor ** pooled_out,
+                            int   il);
+
+        // FLE_QSA_ROWS: one row view of the host inputs pool_mask and tail_idxs per slice, shared by all QSA layers of the graph.
+        // The scheduler copies every distinct view of a host input into the device buffer at the start of its split; with a view per
+        // layer and slice those copies of the pool mask (n_qsa_layers x ubatch rows) were all allocated at once on CUDA.
+        struct qsa_row_view {
+            ggml_tensor * pool_mask;
+            ggml_tensor * tail_idxs;
+        };
+        std::map<std::pair<const ggml_tensor *, int64_t>, qsa_row_view> qsa_row_views;
+
+        // FLE_QSA_KURZ: the pool mask as f32 score and the pool numbers per row, built once per graph for all QSA layers
+        ggml_tensor * qsa_kurz_score = nullptr;
+        ggml_tensor * qsa_kurz_top   = nullptr;
+
+        // QSA selection of the query rows t0 .. t0 + n_rows - 1: the additive mask [n_kv, n_rows]
+        ggml_tensor * build_qsa_sel_rows(
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_all,
+                    ggml_tensor * pooled,
+                        int64_t   t0,
+                        int64_t   n_rows,
+                            int   il);
+
+        // FLE_QSA_ROWS: build_attn_qsa with selection and attention in slices of `rows` query rows
+        ggml_tensor * build_attn_qsa_rows(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * idx_q,
+                    ggml_tensor * idx_pooled,
+                        int64_t   rows,
+                          float   kq_scale,
+                            int   il);
+
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,

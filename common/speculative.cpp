@@ -2521,6 +2521,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         int i = 0;
 
+        // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): one drafting sequence on the greedy path without effective penalties: Basalt computes the
+        // whole chain in the first draft step on the device (same argmax rule); the loop takes it after that step if its first draft matches (else drafts as usual).
+        int32_t fle_chain_n = 0;
+        if (n_drafting == 1 && !chain_heads && !is_mem_shared && params.n_max > 1 && params.n_max <= 8 && fle_mtp_argmax_enabled() && params.p_min <= 0.0f) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!drafting[seq_id]) {
+                    continue;
+                }
+                const auto & dp = dparams[seq_id];
+                const bool neutral = !fle_mtp_penalties_enabled() || dp.sampling == nullptr || dp.sampling->penalty_last_n == 0 ||
+                        (dp.sampling->penalty_repeat == 1.0f && dp.sampling->penalty_freq == 0.0f && dp.sampling->penalty_present == 0.0f);
+                if (neutral && backend_chains[seq_id] == nullptr && dp.result_q == nullptr) {
+                    llama_fle_mtp_chain_request(ctx_dft, params.n_max);
+                    fle_chain_n = params.n_max;
+                }
+            }
+        }
+
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
             // KV is per layer. process() filled this layer's KV only for positions < pos0
@@ -2560,8 +2578,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const bool fle_greedy = fle_mtp_argmax_enabled() && backend_chains[seq_id] == nullptr &&
                         dparams.at(seq_id).result_q == nullptr && params.p_min <= 0.0f;
 
+                // FLE_MTP_ARGMAX_GPU=1: with neutral penalties (fle_mtp_penalties_apply would return 0 without touching the row) the row is not fetched at all;
+                // the greedy token then comes from the device (llama_fle_mtp_argmax_ith), the logits row stays there
+                static const bool fle_am_gpu = [] { const char * e = std::getenv("FLE_MTP_ARGMAX_GPU"); return e != nullptr && *e == '1'; }();
+                const common_params_sampling * fle_ps = dparams.at(seq_id).sampling;
+                const bool fle_pen_neutral = fle_ps == nullptr || fle_ps->penalty_last_n == 0 ||
+                        (fle_ps->penalty_repeat == 1.0f && fle_ps->penalty_freq == 0.0f && fle_ps->penalty_present == 0.0f);
+
                 // FLE_MTP_STRAFEN: main-path penalties on the draft logits (before the greedy path and the sampler chain)
-                if (fle_mtp_penalties_enabled() && backend_chains[seq_id] == nullptr) {
+                if (fle_mtp_penalties_enabled() && backend_chains[seq_id] == nullptr && !(fle_am_gpu && fle_greedy && fle_pen_neutral)) {
                     const auto & fle_dp = dparams.at(seq_id);
                     float * fle_x = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
                     if (fle_dp.sampling && fle_dp.prompt && fle_dp.result && fle_x) {
@@ -2578,8 +2603,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 if (fle_greedy) {
-                    const llama_token id = fle_mtp_argmax(llama_get_logits_ith(ctx_dft, i_last[seq_id]),
-                            llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))));
+                    llama_token id = (fle_am_gpu && fle_pen_neutral) ? llama_fle_mtp_argmax_ith(ctx_dft, i_last[seq_id]) : -1;
+                    static bool fle_am_reported = false;
+                    if (!fle_am_reported && fle_am_gpu) {
+                        fle_am_reported = true;
+                        LOG_INF("[fle-mtp-argmax-gpu] first draft token %s (FLE_MTP_ARGMAX_GPU=1, penalties %s)\n",
+                                id >= 0 ? "from the device" : "from the host row (no device result)", fle_pen_neutral ? "neutral" : "active");
+                    }
+                    if (id < 0) {
+                        id = fle_mtp_argmax(llama_get_logits_ith(ctx_dft, i_last[seq_id]),
+                                llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))));
+                    }
                     const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                     SPC_DBG(" - seq_id %d, draft argmax, pos %3d: %6d '%s'\n",
@@ -2591,6 +2625,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     auto & result = *dp.result;
 
                     result.push_back(id);
+
+                    if (fle_chain_n > 0) {   // FLE Marble V2c-B: the rest of the chain from Basalt
+                        int32_t fle_ct[8];
+                        const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
+                        fle_chain_n = 0;
+                        if (fle_nc == params.n_max && fle_ct[0] == id && result.size() == 1) {
+                            for (int32_t k = 1; k < fle_nc; ++k) {
+                                common_sampler_accept(smpl, fle_ct[k], true);
+                                result.push_back(fle_ct[k]);
+                            }
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                    }
 
                     if (params.n_max <= (int) result.size()) {
                         drafting[seq_id] = false;
