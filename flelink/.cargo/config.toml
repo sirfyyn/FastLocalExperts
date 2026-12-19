@@ -1,0 +1,7 @@
+# Windows: the C runtime goes into the program. Linked dynamically (Rust's default), flelink.exe needed VCRUNTIME140.dll,
+# which a fresh Windows does not have ("VCRUNTIME140.dll was not found" before anything else happened).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

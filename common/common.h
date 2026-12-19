@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <cstring>
 #include <list>
 #include <set>
 #include <sstream>
@@ -710,6 +711,8 @@ struct common_params {
     bool endpoint_slots   = true;
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
+    bool fit_report       = false; // FLE: --fit-report, estimate and exit
+    int  status_every     = 0;     // FLE: log a status line every N seconds, 0 = off (--status-every)
 
     // enable built-in tools
     std::vector<std::string> server_tools;
@@ -1298,16 +1301,21 @@ inline std::string llm_ffn_block_regex(int idx, const char * ffn_regex) {
     return string_format("blk\\.%d%s", idx, ffn_regex);
 }
 
+// the host buffer type of the MoE experts kept in host memory (--cpu-moe, --n-cpu-moe): the CPU buffer type, or with
+// FLE_MOE_PINNED=1 the page-locked host buffer type of the first GPU (Marble V5, see common.cpp)
+ggml_backend_buffer_type_t llm_ffn_exps_host_buft();
+
 inline llama_model_tensor_buft_override llm_ffn_exps_cpu_override() {
-    return { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() };
+    return { LLM_FFN_EXPS_REGEX, llm_ffn_exps_host_buft() };
 }
 
 inline void llm_add_n_cpu_ffn_overrides(int n, const char * ffn_regex, std::vector<llama_model_tensor_buft_override> & overrides) {
     // keep strings alive and avoid leaking memory by storing them in a static list
     static std::list<std::string> buft_override_strings;
+    ggml_backend_buffer_type_t buft = strcmp(ffn_regex, LLM_FFN_EXPS_REGEX) == 0 ? llm_ffn_exps_host_buft() : ggml_backend_cpu_buffer_type();
     for (int i = 0; i < n; ++i) {
         buft_override_strings.push_back(llm_ffn_block_regex(i, ffn_regex));
-        overrides.push_back({buft_override_strings.back().c_str(), ggml_backend_cpu_buffer_type()});
+        overrides.push_back({buft_override_strings.back().c_str(), buft});
     }
 }
 

@@ -126,10 +126,47 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
-    // FLE_SAMPLE_TOPK (Nr. 1103, M3 Teil 2): nur die besten fle_k Kandidaten bauen, wenn vor top_k nichts wirkt.
+    // FLE_SAMPLE_TOPK (M3 Teil 2): nur die besten fle_k Kandidaten bauen, wenn vor top_k nichts wirkt.
     // Hinter rng, damit die Aggregat-Erzeugung (init, clone) ihre Reihenfolge behält; init und clone setzen fle_k danach.
     int  fle_k    = 0;      // 0 = Schnellweg aus (bei der Erzeugung des Samplers entschieden)
     bool fle_frei = false;  // nur für den nächsten set_logits-Aufruf aus common_sampler_sample ohne vorgezogene Grammatik
+
+    // FLE Marble V2g: Sperren vor top_k (Bias -INFINITY: ignore_eos legt die EOG-Token in logit_bias, dazu die Unterdrückungs-Token des Modells), sortiert.
+    // Der Schnellweg nimmt dann die ersten fle_k NICHT gesperrten Einträge der Ordnung; das sind genau die fle_k besten der Zeile mit Bias (gesperrte stehen dort
+    // mit -INFINITY hinten, die übrigen Werte ändert der Bias nicht).  Leer = keine Sperren (Normalweg, keine Mehrarbeit).
+    std::vector<llama_token> fle_bann = {};
+
+    bool fle_gebannt(llama_token id) const {
+        return std::binary_search(fle_bann.begin(), fle_bann.end(), id);
+    }
+
+    // FLE Marble V2f (FLE_BASALT_KAND=1): hat das Basalt-Fenster für diese Ausgabe eine Kandidatenliste mit mindestens fle_k Einträgen gebaut, sind ihre ersten
+    // fle_k Einträge genau das Ergebnis des Durchgangs in set_logits (Logit absteigend, bei Gleichstand die kleinere Id zuerst, -0 == +0, Werte bitgleich):
+    // cur kommt daraus, die Logitzeile bleibt auf dem Gerät.  false = keine Liste (der Durchgang liest die Zeile wie bisher).
+    // V2g: mit Sperren die ersten fle_k nicht gesperrten Einträge der Liste; bleiben weniger als fle_k übrig, liest der Durchgang die Zeile.
+    bool fle_kand(struct llama_context * ctx, int idx, int n_vocab) {
+        const int k = std::min(fle_k, n_vocab);
+        const llama_token * k_ids  = nullptr;
+        const float *       k_vals = nullptr;
+        const int n = llama_fle_candidates_ith(ctx, idx, &k_ids, &k_vals);
+        if (n < k) {
+            return false;
+        }
+        cur.resize(k);
+        if (fle_bann.empty()) {
+            for (int i = 0; i < k; ++i) {
+                cur[i] = llama_token_data{k_ids[i], k_vals[i], 0.0f};
+            }
+            return true;
+        }
+        int m = 0;
+        for (int i = 0; i < n && m < k; ++i) {
+            if (!fle_gebannt(k_ids[i])) {
+                cur[m++] = llama_token_data{k_ids[i], k_vals[i], 0.0f};
+            }
+        }
+        return m == k;
+    }
 
     void reset() {
         prev.clear();
@@ -159,11 +196,14 @@ struct common_sampler {
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
+        } else if (fle_k > 0 && fle_frei && fle_kand(ctx, idx, n_vocab)) {
+            // FLE Marble V2f: cur kommt aus der Kandidatenliste des Basalt-Fensters (dieselben fle_k Token in derselben Reihenfolge wie der Durchgang unten)
         } else if (fle_k > 0 && fle_frei) {
             // ein Durchgang über die Logits, die fle_k besten in einem kleinen absteigend sortierten Feld
+            // (V2g, mit Sperren: die fle_k + Anzahl Sperren besten, die gesperrten fallen danach heraus)
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            const int k = std::min(fle_k, n_vocab);
+            const int k = std::min(fle_k + (int) fle_bann.size(), n_vocab);
             cur.resize(k);
             int n = 0;
             float schwelle = -INFINITY;
@@ -201,6 +241,12 @@ struct common_sampler {
                 nimm(token_id);
             }
             cur.resize(n);
+            if (!fle_bann.empty()) {
+                cur.erase(std::remove_if(cur.begin(), cur.end(), [this](const llama_token_data & t) { return fle_gebannt(t.id); }), cur.end());
+                if ((int) cur.size() > fle_k) {
+                    cur.resize(fle_k);
+                }
+            }
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
@@ -503,8 +549,27 @@ struct common_sampler * common_sampler_init(
     // FLE_SAMPLE_TOPK: Schnellweg nur, wenn vor top_k nichts den ganzen Wortschatz braucht
     {
         static const bool fle_an = fle_default_on("FLE_SAMPLE_TOPK");  // v1.5.1: on by default
-        bool ok = fle_an && params.top_k >= 1 && params.top_k <= 128 && params.mirostat == 0 &&
-                  params.logit_bias.empty();  // logit_bias_eog ist vorgerechnet und wirkt nur über ignore_eos (dann in logit_bias)
+        // FLE Marble V2g: ein Bias, der nur sperrt (-INFINITY; ignore_eos legt die EOG-Token so in logit_bias), lässt den Schnellweg an (fle_bann); ein endlicher
+        // Bias verschiebt die Ordnung, dann aus wie bisher.  Die Unterdrückungs-Token des Modells sperrt die Kette ebenfalls, sie gehören mit in fle_bann.
+        std::vector<llama_token> bann;
+        bool nur_bann = true;
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY) {
+                bann.push_back(b.token);
+            } else if (b.bias != 0.0f) {
+                nur_bann = false;
+            }
+        }
+        {
+            int32_t n_suppress = 0;
+            const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+            for (int32_t i = 0; i < n_suppress; ++i) {
+                bann.push_back(suppress[i]);
+            }
+        }
+        std::sort(bann.begin(), bann.end());
+        bann.erase(std::unique(bann.begin(), bann.end()), bann.end());
+        bool ok = fle_an && params.top_k >= 1 && params.top_k <= 128 && params.mirostat == 0 && nur_bann;
         if (ok) {
             for (const auto s : params.samplers) {
                 if (s == COMMON_SAMPLER_TYPE_TOP_K) {
@@ -527,11 +592,17 @@ struct common_sampler * common_sampler_init(
             ok = ok && hat_top_k;
         }
         result->fle_k = ok ? params.top_k : 0;
+        if (ok) {
+            result->fle_bann = std::move(bann);
+        }
         if (fle_an) {
-            static bool gemeldet = false;
-            if (!gemeldet) {
-                gemeldet = true;
-                fprintf(stderr, "FLE_SAMPLE_TOPK: Schnellweg %s (top_k %d, rbudget %d, grammar %d)\n", ok ? "an" : "aus", params.top_k, rbudget != nullptr, grmr != nullptr);
+            // gemeldet wird jeder Wechsel (an / an mit Sperren / aus), nicht nur der erste Sampler: der erste ist der des Slots ohne Anfrage-Parameter
+            static int gemeldet = -1;
+            const int zustand = ok ? (result->fle_bann.empty() ? 1 : 2) : 0;
+            if (zustand != gemeldet) {
+                gemeldet = zustand;
+                fprintf(stderr, "FLE_SAMPLE_TOPK: Schnellweg %s (top_k %d, %zu Sperren, rbudget %d, grammar %d)\n", ok ? "an" : "aus", params.top_k,
+                        result->fle_bann.size(), rbudget != nullptr, grmr != nullptr);
             }
         }
     }
@@ -566,9 +637,13 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
-// FLE_SAMPLE_ZEIT=N (Nr. 1103, M3 Teil 2): wo die Host-Zeit beim Sampling hingeht
+// FLE_SAMPLE_ZEIT=N (M3 Teil 2): wo die Host-Zeit beim Sampling hingeht
+static int64_t fle_sample_zeit_env() {
+    const char * v = getenv("FLE_SAMPLE_ZEIT");
+    return (int64_t) (v ? atoi(v) : 0);
+}
 struct fle_sample_zeit {
-    int64_t alle = [] { const char * v = getenv("FLE_SAMPLE_ZEIT"); return (int64_t) (v ? atoi(v) : 0); }();
+    int64_t alle = fle_sample_zeit_env();
     int64_t n = 0, sync = 0, logits = 0, kette = 0, gram = 0, accept = 0, na = 0, ncur = 0;
     void melde() {
         if (alle <= 0 || n == 0 || n % alle != 0) {
@@ -580,6 +655,11 @@ struct fle_sample_zeit {
     }
 };
 static fle_sample_zeit g_fle_sz;
+
+// --recipe sets [run.env] after g_fle_sz was built (libllama-common loaded): read FLE_SAMPLE_ZEIT again (before the first sampler)
+void common_fle_sample_zeit_env_changed() {
+    g_fle_sz.alle = fle_sample_zeit_env();
+}
 
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
     if (!gsmpl) {
@@ -638,6 +718,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
         /* .fle_k   = */ gsmpl->fle_k,
+        /* .fle_frei = */ false,
+        /* .fle_bann = */ gsmpl->fle_bann,
     };
 }
 

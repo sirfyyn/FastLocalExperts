@@ -1,0 +1,72 @@
+id = "swift-qwen4-35b-a3b"
+title = "Swift Qwen4 35B A3B (UkisAI) - GSQ-RCO IQ3_XXS - GGUF (all on a 16 GB card, MTP)"
+name = "Swift Qwen 4 35B (UkisAI, 3-bit)"
+summary = "Qwen 4 retrained by UkisAI to think less, entirely on a 16 GB card."
+license = "Apache-2.0"  # checked on the model pages, 16 Dec 2026
+# Newsticker #2 (YouTube HCzIV8wGINM, 12.12.2026; Max „1-4“, Punkt 4): UkisAIs Swift-Qwen4-35B-A3B in derselben Dateiform
+# wie qwen4-35b-a3b-ista (ISTAs GSQ-RCO-Bitverteilung IQ3_XXS; laut UkisAI nur die 100 Attention-Tensoren neu, Experten und
+# MTP-Kopf bytegleich mit ISTA). Rezept genau wie qwen4-35b-a3b-ista. Gemessen [M] auf Titan GPU1 (RTX PRO 2000 Blackwell
+# 16 GB, Ryzen 9 9950X3D, 128 GB RAM), FLE v1.5.0 (Quellbau des Releases), 12.12.2026, Messordner nt2-modelle/qwen4:
+#  - abba-swift: 12 Agent-Aufgaben ohne Denken, T 1,0, je 4 Laeufe A-B-B-A, Kontext 24.576: Swift 120,0 tok/s Decode gegen
+#    ISTA 123,5 (-2,9 %, 95 % -12,2 bis +4,9, im Rauschen); Annahme 0,679 gegen 0,704. fle_ab nannte den Vergleich UNGUELTIG,
+#    nur weil der Schalterbeleg "draft-mtp" so nicht im Log steht; die Logs zeigen den MTP-Entwurfskontext.
+#  - denk/ (denk_test.sh, 32.768 Kontext): 12 Agent-Aufgaben mit Denken (Vorgabe high), eine Saat: Denk-Token Median 396
+#    gegen 822 bei ISTA, Mittel 1.609 gegen 2.128; Decode im Mittel 105,9 gegen 106,9 tok/s. Ein Lauf, kein A-B-B-A.
+# KLD gegen Qwens BF16 (nicht gegen Swifts BF16, misst also auch das gewollte Nachtraining): 0,143 (ISTA 0,140).
+note = "Swift Qwen4-35B-A3B is UkisAI's retraining of Qwen4-35B-A3B to think less (UkisAI reports 54 % fewer thinking tokens on Terminal-Bench 2.1, median), quantized by UkisAI in the file layout of ISTA DASLab's 3-bit GSQ-RCO quant (IQ3_XXS, 15.5 GB). It runs entirely on one 16 GB card, drafting with the MTP layer that ships in the same file (three tokens ahead). On a 16 GB RTX PRO 2000: 120.0 tok/s decode on agent tasks without thinking (temperature 1.0), paired against the ISTA quant of the original at 123.5, a difference within the noise. In our single run with thinking on 12 agent tasks it thought for a median of 396 tokens where the ISTA quant thought for 822 (one seed, so a hint, not a verdict). The model and its 32k context take about 15,600 of the card's 16,311 MiB: on a card that also drives your screen, close other programs that use the GPU first. The n-gram (PLE) table (41 GB) and the draft vocabulary are the same files Tess uses and are read from your disk, so put the models folder on a fast NVMe. Needs FLE v1.5.0 or newer. Licence: Apache-2.0, see the model page."
+
+[model]
+repo = "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF"
+files = ["Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"]
+size = 15537914080
+
+# die gemessene Datei (vor der Messung gegen UkisAIs SHA256SUMS geprueft)
+[model.sha256]
+"Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" = "f16bc2bd2fec98d1b9157920e7d02cd7aa7aa5f6d7fa950d97e5a02ca3ec1a8c"
+
+# wie gemessen die n-Gramm-Tabelle und Vokabelliste der Tess-Rezepte (UkisAIs eigener Teil 2 ist dieselbe Tabelle wie ISTAs
+# ngram/Qwen4-35B-A3B-ngram-BF16.gguf, eine 2.688 Byte kleinere Datei, nicht gemessen)
+[[extra]]
+key = "ple"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-PLE-BF16.gguf"
+sha256 = "d63e4a872574f6d4154392f41d77d3ec28d350681bf92b1860396824df48166f"
+size = 40960920384
+
+[[extra]]
+key = "vocab"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "tess-mtp-vocab.txt"
+sha256 = "523116cf2fa9405961a6a641741a361b87cf1e1b91b7a739e907bee261667061"
+size = 404594
+
+[engine]
+prefer = ["fle"]
+strict = true
+line = "dense"
+min_version = "v1.5.0"
+
+[run]
+# wie qwen4-35b-a3b-ista und wie im Video (duell.sh swift, denk_test.sh)
+context = 32768
+args = [
+  "--jinja", "-ngl", "99", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1", "-ctk", "f16", "-ctv", "f16",
+  "-fit", "off", "--cache-ram", "0",
+  "--ple", "{extra:ple}",
+  "--spec-type", "draft-mtp", "-ngld", "99", "--spec-draft-n-max", "3",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
+]
+unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
+  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_PREFILL_LEAN", "FLE_SLOT_EARLY_SAVE",
+  "FLE_CACHE_GUARD_SLOT", "FLE_UBATCH_LEND", "FLE_UBATCH_PREFETCH", "FLE_UBATCH_PREFETCH_SLOTS"]
+
+[run.env]
+FLE_MTP_VOCAB = "{extra:vocab}"
+FLE_MTP_VOCAB_N = "32768"
+FLE_SAMPLE_TOPK = "1"
+
+[requires]
+# wie qwen4-35b-a3b-ista: Grafikspeicher gemessen, RAM nicht. {{PENDING: RSS im ruhigen Lauf messen und ram_gib danach setzen}}
+ram_gib = 16
+vram_gib = 16
+vram_is_minimum = true

@@ -83,6 +83,10 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    // FLE Marble V2f: the candidate list of output i (token ids and logits, logit descending, smaller id first); 0 = none (the caller reads the logits row)
+    int32_t fle_candidates_ith(int32_t i, const int32_t ** ids, const float ** vals);
+    // FLE_MTP_ARGMAX_GPU=1: the draft token of output i computed on the device; -1 = none (the caller reads the logits row)
+    int32_t fle_mtp_argmax_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -137,6 +141,8 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    // FLE status: read-only access to the expert cache counters
+    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -346,6 +352,21 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
+    // FLE_UBATCH_LEND (Marble, ubatch lend of the MoE line): -ub is the large ubatch of long calls, the compute buffers
+    // are sized for FLE_UBATCH_SMALL; a call of at least fle_lend_min tokens borrows the difference from the lend groups of the
+    // MoE cache, the next shorter call gives it back (see llama_moe_cache::lend)
+    uint32_t fle_ub_big    = 0;     // > 0: lending is on, the configured -ub
+    uint32_t fle_ub_small  = 0;
+    uint32_t fle_lend_min  = 0;
+    size_t   fle_lend_rsv  = 0;     // asked on top of the measured need: device pools, cuBLAS workspaces of the large ubatch
+    bool     fle_lent      = false;
+    bool     fle_measured  = false;
+    std::vector<size_t> fle_need;   // [backend] what the large ubatch needs beyond the small one
+    uint64_t fle_lend_n = 0, fle_lend_skip = 0;
+    double   fle_lend_ms = 0.0;
+    void fle_lend_begin(uint32_t n_tokens_all);
+    void fle_lend_end();
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
@@ -510,4 +531,20 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // FLE Marble V2f (FLE_BASALT_KAND=1): the last ubatch's logits rows stayed on the device (fle_lazy_n rows of fle_lazy_t, read on demand by fle_lazy_flush),
+    // the candidate lists of its output rows are here.  Unconditional members at the end (the header is the same with and without FLE_BASALT_DECODE,
+    // the offsets of the members above do not move); the code that uses them is #ifdef FLE_BASALT_DECODE in llama-context.cpp.
+    int64_t              fle_lazy_n    = 0;
+    ggml_tensor *        fle_lazy_t    = nullptr;
+    int32_t              fle_kand_n    = 0;
+    int64_t              fle_kand_rows = 0;
+    uint32_t             fle_kand_bad  = 0;
+    std::vector<int32_t> fle_kand_ids;
+    std::vector<float>   fle_kand_vals;
+    void fle_lazy_flush();
+    // FLE_MTP_ARGMAX_GPU=1: the greedy draft token per output row of the last decode, computed in the draft graph ("fle_mtp_argmax"); 0 rows = none
+    // (host buffer of the device, i.e. pinned: the copy stays asynchronous like the logits copy it replaces)
+    int32_t                 fle_am_n   = 0;
+    ggml_backend_buffer_ptr fle_am_buf;
 };

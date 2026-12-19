@@ -628,3 +628,110 @@ void ggml_cuda_op_fle_hc_lr_b(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             (int64_t) (dst->nb[1] / sizeof(float)),
             scale);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// FLE_HC_PF (Tess prefill, 10.12.2026): one block per token, r' in shared memory (hc*n_embd floats), the norm per stream reduced in a fixed order.
+// A: xn as F16 for the cuBLAS GEMM. B: r' (F32) and the gated stream mean (as dsv4_hc_pre_gated).
+
+template <bool is_b>
+static __global__ void __launch_bounds__(256) fle_hc_pf_f32(
+        const float * residual, const float * x, const float * inject, const float * w_norm, const float * gate,
+        void * dst, const int n_embd, const int hc, const int nt,
+        const int64_t sr2, const int64_t sx1, const int64_t si0, const int64_t si1, const int64_t sg1,
+        const float eps, const float scale) {
+    extern __shared__ float s_r[];               // hc*n_embd
+    __shared__ float s_part[4][8];               // per stream, per warp
+    __shared__ float s_rs[4];
+
+    ggml_cuda_pdl_lc();
+    const int t    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    ggml_cuda_pdl_sync();
+
+    const float * rt = residual + t*sr2;
+    const float * xt = x + t*sx1;
+
+    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int h = 0; h < hc; ++h) {
+        const float raw = inject[h*si0 + t*si1];
+        const float p   = 2.0f * (1.0f / (1.0f + expf(-raw)));
+        for (int i = tid; i < n_embd; i += 256) {
+            float v = xt[i] * p;
+            v += rt[h*n_embd + i];
+            s_r[h*n_embd + i] = v;
+            part[h] += v*v;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float v = warp_reduce_sum<32>(part[h]);
+        if (lane == 0) {
+            s_part[h][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float ss = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ss += s_part[tid][w];
+        }
+        s_rs[tid] = rsqrtf(ss / n_embd + eps);
+    }
+    __syncthreads();
+
+    if constexpr (!is_b) {
+        half * d = (half *) dst + (int64_t) t*hc*n_embd;
+        for (int k = tid; k < hc*n_embd; k += 256) {
+            d[k] = __float2half((s_rs[k / n_embd] * s_r[k]) * w_norm[k]);
+        }
+    } else {
+        float * dres = (float *) dst + (int64_t) t*hc*n_embd;
+        float * dmix = (float *) dst + (int64_t) nt*hc*n_embd + (int64_t) t*n_embd;
+        const float * gt = gate + t*sg1;
+        for (int k = tid; k < hc*n_embd; k += 256) {
+            dres[k] = s_r[k];
+        }
+        for (int i = tid; i < n_embd; i += 256) {
+            float sum = 0.0f;
+            for (int h = 0; h < hc; ++h) {
+                const float xn = (s_rs[h] * s_r[h*n_embd + i]) * w_norm[h*n_embd + i];
+                sum += xn * (1.0f / (1.0f + expf(-gt[h*n_embd + i])));
+            }
+            dmix[i] = scale * sum;
+        }
+    }
+}
+
+void ggml_cuda_op_fle_hc_pf(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * res  = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * inj  = dst->src[2];
+    const ggml_tensor * wn   = dst->src[3];
+    const ggml_tensor * gate = dst->src[4];
+    const bool is_b = dst->op == GGML_OP_FLE_HC_PF_B;
+    const float eps   = ggml_get_op_params_f32(dst, 0);
+    const float scale = is_b ? ggml_get_op_params_f32(dst, 1) : 0.0f;
+    const int n_embd = (int) res->ne[0];
+    const int hc     = (int) res->ne[1];
+    const int nt     = (int) res->ne[2];
+    const size_t smem = (size_t) hc*n_embd*sizeof(float);
+    GGML_ASSERT(hc <= 4 && smem <= 48*1024);
+    const dim3 grid(nt, 1, 1);
+    const dim3 block(256, 1, 1);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, block, smem, ctx.stream());
+    auto go = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, lp, (const float *) res->data, (const float *) x->data, (const float *) inj->data,
+                (const float *) wn->data, is_b ? (const float *) gate->data : nullptr, dst->data, n_embd, hc, nt,
+                (int64_t) (res->nb[2] / sizeof(float)), (int64_t) (x->nb[1] / sizeof(float)),
+                (int64_t) (inj->nb[0] / sizeof(float)), (int64_t) (inj->nb[1] / sizeof(float)),
+                is_b ? (int64_t) (gate->nb[1] / sizeof(float)) : 0, eps, scale);
+    };
+    if (is_b) {
+        go(fle_hc_pf_f32<true>);
+    } else {
+        go(fle_hc_pf_f32<false>);
+    }
+}

@@ -1,0 +1,110 @@
+id = "rin-deepseek-v41-dspark"
+title = "Rin - Deepseek V4.1 Flash 1017 + DSpark (FLE)"
+name = "Rin (DeepSeek V4.1 Flash, split)"
+summary = "Rin: DeepSeek V4.1 Flash, split so the busy half sits on the GPU."
+note = "Rin is a 2-bit DeepSeek V4.1 Flash (763 B parameters) built from ISTA DASLab's GSQ-RCO quants and split into a hot half (resident on the GPU) and a cold half (served from RAM) along a usage profile, with FLE's DSpark draft model. About 53 tok/s decode on one 32 GB GPU with 120 GB RAM (FLE v1.2.6, 5 Nov 2026). Lossy: a bit worse than the ISTA IQ2_XXS it is made from, see the model card. Needs FLE v1.2.6 or newer and about 260 GB on a fast NVMe. Leave a few seconds between two starts: the GPU memory has to be free first."
+
+[model]
+repo = "sirfyyn/Rin-Deepseek-V4.1-Flash-1017-FLE-GGUF"
+files = [
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00001-of-00006.gguf",
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00002-of-00006.gguf",
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00003-of-00006.gguf",
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00004-of-00006.gguf",
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00005-of-00006.gguf",
+  "Rin-Deepseek-V4.1-Flash-1017-FLE-00006-of-00006.gguf",
+]
+# sum of the six parts (final, checked with the upload's sha256 list, 6 Nov 2026)
+size = 237857494656
+
+[model.sizes]
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00001-of-00006.gguf" = 5781056
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00002-of-00006.gguf" = 38977517120
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00003-of-00006.gguf" = 36045837344
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00004-of-00006.gguf" = 35484362528
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00005-of-00006.gguf" = 16748705792
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00006-of-00006.gguf" = 110595290816
+
+[model.sha256]
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00001-of-00006.gguf" = "5b48a2ff4ecc738ae50dd0984bc344586b4788778a19c0addaaedadcaa66700d"
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00002-of-00006.gguf" = "c9edbaca80ad0814656438001acc89d23c9fa1a87e6e12101acbe400df9f2116"
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00003-of-00006.gguf" = "d644980fdf83438216b127b17d34b419efb1e1ab5f70fca7fd1f6f03d19001cb"
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00004-of-00006.gguf" = "86090f92c8425e0a0f4282ac4894eee0bbed63192dda7fd31d0c229e6e50b40f"
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00005-of-00006.gguf" = "8f9c0342ab661657ad46be8a871e6d588a2db04cc040414755bf6d29610ec31a"
+"Rin-Deepseek-V4.1-Flash-1017-FLE-00006-of-00006.gguf" = "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3"
+"fle-usage-profile-ista-iq2_xxs.prof" = "9aa25b3ff20d6ea78934370c348ac47259241ac0a08c2fb8fd16de27695d01ac"
+
+[draft]
+repo = "sirfyyn/Rin-Deepseek-V4.1-Flash-1017-FLE-GGUF"
+file = "FLE-DSpark-V4.1-1017-Q2K-Q8.gguf"
+sha256 = "c223adafb9aa0e125557907165f54c555f3fa576918f9561979136bca8822482"
+size = 5216519072
+
+[engine]
+prefer = ["fle"]
+strict = true
+# the FLE engine line (moe: v1.2.x with expert cache and split experts; dense: v1.3.0 and newer)
+line = "moe"
+# v1.2.6: split hot/cold tensors (fle.expert_split.*), /fle/status, start errors with a reason
+min_version = "v1.2.6"
+# Rin stays on the engine that runs it best today (Max Nr. 2111, 13 Dec 2026): v1.2.6, the newest moe release. FLE 2.0 is a
+# dense-line release and never starts this recipe anyway; the cap also keeps a later v1.2.x off until Rin's switches are measured
+# on it (parity with the new line: Nr. 2106/2107).
+max_version = "v1.2.6"
+
+[run]
+context = 16384
+# measured and meant with 16k; no agent warning at every start
+min_context = 16384
+# the usage profile that decided the hot/cold split: copied to {profile} on the first start (the store's warm start needs it)
+profile_file = "fle-usage-profile-ista-iq2_xxs.prof"
+# -t: physical cores only (SMT threads made it much slower)
+# No FLE_MOE_CACHE_BUDGET_MIB / _FIT: the hot half is already resident on the GPU, a cache budget on top runs out of memory.
+args = [
+  "--jinja", "-ngl", "99", "-cmoe", "-t", "{physical_cores}", "-ctk", "q8_0", "-ctv", "q8_0",
+  "-fit", "on", "--fit-target", "1115", "--moe-expert-cache-inserts", "0",
+  "-md", "{draft}", "-ngld", "99", "--spec-type", "draft-dspark", "--spec-draft-p-min", "0.7", "--spec-draft-n-max", "5", "-b", "4096", "-ub", "4096",
+]
+
+unset_env = ["FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST", "FLE_MOE_OBS_MAXTOK", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_CACHE_BIAS",
+  "FLE_CKPT_TAIL", "FLE_MTP_VOCAB_N", "FLE_MTP_PENALTIES", "FLE_SLOT_EARLY_SAVE", "FLE_CACHE_GUARD_SLOT",
+  "FLE_MOE_CACHE_BUDGET_MIB", "FLE_MOE_CACHE_BUDGET_FIT"]
+ready_log = "[fle-store] warm start"
+
+[run.env]
+FLE_HC_FUSED = "1"
+FLE_MC_OVERLAP = "1"
+FLE_MMAP_NO_RANDOM = "1"
+FLE_DRAFT_UBATCH = "512"
+FLE_MOE_FUSED_CPU = "1"
+FLE_MOE_POOL = "1"
+# the profile is needed for the store warm start (without it Rin ran at 30.9 tok/s)
+FLE_MOE_PROFILE = "{profile}"
+FLE_MOE_PROFILE_READONLY = "1"   # the profile is read, never rewritten: the same start gives the same answer
+FLE_MOE_STORE_ASYNC = "1"
+FLE_MOE_STORE_GB = "90"
+FLE_MOE_STORE_UPLOAD = "1"
+FLE_MOE_WILLNEED_NOW = "1"
+FLE_PREFILL_LEAN = "1"
+FLE_PREFILL_WINDOW = "8"
+FLE_PREFILL_WINDOW_MAX = "2047"
+FLE_SCHED_ASYNC_CPU = "1"
+FLE_UBATCH_LEND = "1"
+FLE_UBATCH_PREFETCH = "1"
+FLE_UBATCH_PREFETCH_SLOTS = "3"
+
+# where it was measured, not a determined minimum
+[requires]
+ram_gib = 120
+vram_gib = 32
+
+[chat]
+thinking = false
+
+# Gemessen (12.12.2026 aus flelink.run übernommen, site/fit.js): die Oberfläche zeigt das Tempo der passenden Kartengröße.
+
+[[measured]]
+tok_s = 53.4
+gpu_gib = 30
+ram_gib = 120
+on = "32 GB card, 128 GB RAM, FLE v1.2.6; lossy, see the model card"

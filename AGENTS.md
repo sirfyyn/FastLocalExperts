@@ -248,6 +248,21 @@ Chat template and parser:
 
 FLE engine (v1.3.0, dense line):
 - [FLE environment switches](docs/fle/ENV.md)
+- [Recipes in the engine release](docs/fle/RECIPES.md): `recipes/*.toml` is the source, `.github/fle-binaries/fle_recipes.py` checks and packs it, `package.py --recipes-dir`, job `recipes` in `fle-binaries.yml`, signed through `SHA256SUMS`
+- FLE Link 2.x (`flelink/`, own Cargo workspace): `cd flelink && cargo test --all`, `cargo build --release -p flelink`.
+  Built-in recipes are `../recipes/*.toml` (compiled in, `crates/flelink-core/src/recipe.rs` `BUILTIN_TOML`; the 0.1.x recipes are only test
+  fixtures in `crates/flelink-core/tests/fixtures/recipes-0.1/`). Engine choice: the llama-server in the same package first
+  (`crates/flelink-core/src/engines.rs` `bundled`, used in `flow.rs`), FLE 2.x counts as the dense line (`recipe.rs` `EngineLine::of`).
+  CI: jobs `flelink`, `bundle-linux`, `bundle-windows`, `sums` in `fle-binaries.yml`. FLE Link 0.1.x stays in sirfyyn/flelink.
+- [FLE everyday helpers](docs/fle/QOL.md): `--recipe` (`common/fle-recipe.cpp`, `common/fle-qol.cpp`), start report and load bar (`common/fle-startup-report.cpp`, log filter in `common/log.cpp`), crash report (`common/fle-crash.cpp`), `--fit-report` (`common/fle-fit-report.cpp`), Ctrl+C and `--port auto` (`tools/server/server.cpp`, `common/arg.cpp`)
 - Verify rounds for Gated DeltaNet (`FLE_RS_WINDOW`, `FLE_GDN_REPLAY`): `src/llama-memory-recurrent.cpp`, `ggml/src/ggml-cuda/gated_delta_net.cu`, `src/models/delta-net-base.cpp`
 - DSpine draft heads: `src/models/dflash.cpp`; drafting, n-gram table v2 and `FLE_MITSCHNITT`: `common/speculative.cpp`, `common/ngram-mod.{h,cpp}`
 - Sampler fast path `FLE_SAMPLE_TOPK`: `common/sampling.cpp`; CUDA `FLE_GRAPH_FORMEN`, `FLE_IQ4_MMA`: `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/fle-iq4-mma.cu`
+
+
+## FLE Basalt decode
+
+Basalt's Qwen4 decode kernels (MIT, `third_party/basalt/`, origin and changes in `NOTICE-basalt.md`) are built as the separate shared
+library `libfle-basalt.so` (CMake `-DFLE_BASALT_DECODE=ON`, default OFF) and loaded at run time with `FLE_BASALT=1`; the C interface is
+`include/fle_basalt.h`, FLE's side is `src/fle-basalt*.{h,cpp}`, the library side `third_party/basalt/fle/`. Switches and their defaults:
+[docs/fle/ENV.md](docs/fle/ENV.md). Tests: `test-fle-basalt` (self-test of the library) and `test-fle-basalt-weights` (need a GPU).

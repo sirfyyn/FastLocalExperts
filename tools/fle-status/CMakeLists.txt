@@ -1,0 +1,5 @@
+set(TARGET fle-status)
+add_executable(${TARGET} fle_status.cpp)
+install(TARGETS ${TARGET} RUNTIME)
+target_link_libraries(${TARGET} PRIVATE vendor::nlohmann ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

@@ -5,8 +5,20 @@ name: FLE binaries
 #
 #   ubuntu-cuda-13.4-x64   fle-<sha8>-bin-ubuntu-cuda-13.4-x64.tar.gz
 #   win-cuda-13.4-x64      fle-<sha8>-bin-win-cuda-13.4-x64.zip
+#   recipes                fle-<sha8>-recipes.tar.gz   (the folder recipes/ of the source, for FLE Link)
+#   flelink-linux-x64      flelink-<sha8>-linux-x64.tar.gz    (FLE Link 2.x from flelink/, also put into the package)
+#   flelink-win-x64        flelink-<sha8>-win-x64.zip         (the same for Windows)
+#   SHA256SUMS             over every file above, for the release
 #
-# Both are built with GGML_BACKEND_DL=ON and GGML_CPU_ALL_VARIANTS=ON: the CUDA backend and 9 to 14
+# The recipes (recipes/*.toml, docs/fle/RECIPES.md) are inside both packages as recipes/ with an index.txt, and also
+# a file of their own, so FLE Link can read them without downloading the engine. All files go into the release
+# and into its SHA256SUMS, which the owner signs.
+#
+# FLE Link 2.x (folder flelink/) is built in its own jobs and then put next to llama-server into both
+# engine packages ("bundle-*"), so `flelink run tess-35b-a3b-16gb` in the unpacked package starts the engine beside it
+# without a download. Its built-in recipes are recipes/ of this repository (one source, compiled in).
+#
+# Both binary packages are built with GGML_BACKEND_DL=ON and GGML_CPU_ALL_VARIANTS=ON: the CUDA backend and 9 to 14
 # CPU variants are separate modules next to llama-server. Without an NVIDIA driver the CUDA module
 # is skipped and the best CPU variant computes, which is what the smoke test in each job checks.
 # The CUDA runtime (cudart, cublas, cublasLt) is not part of the packages: the launcher puts the
@@ -110,6 +122,46 @@ jobs:
           overwrite: true
 
   # ---------------------------------------------------------------------------------------------
+  # The recipes of the release as one archive. Checked here (Python 3.12 has tomllib), packed here; the same files
+  # go into the binary packages below.
+  recipes:
+    name: recipes
+    needs: [ui]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+    steps:
+      - name: Check out the recipes
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.ui.outputs.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            recipes
+            .github/fle-binaries
+
+      - name: Check the recipes
+        run: python3 .github/fle-binaries/fle_recipes.py check --dir recipes
+
+      - name: Pack the recipes
+        id: pack
+        run: |
+          python3 .github/fle-binaries/fle_recipes.py pack \
+            --dir recipes \
+            --out-dir dist \
+            --commit "${{ needs.ui.outputs.sha }}"
+
+      - name: Upload the recipe archive
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ steps.pack.outputs.file }}
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  # ---------------------------------------------------------------------------------------------
   linux:
     name: ubuntu-cuda-13.4-x64
     needs: [ui]
@@ -191,6 +243,9 @@ jobs:
 
       - name: Configure
         run: |
+          # Basalt's decode kernels (libfle-basalt.so, loaded with FLE_BASALT=1) where the source has them; Linux only
+          basalt=""
+          if [ -f third_party/basalt/CMakeLists.txt ]; then basalt="-DFLE_BASALT_DECODE=ON"; fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
@@ -207,6 +262,7 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
+            $basalt \
             -DLLAMA_BUILD_APP=OFF 2>&1 | tee configure.log
 
       - name: Build
@@ -237,7 +293,8 @@ jobs:
             --build-os "Ubuntu 22.04 (glibc 2.35)" \
             --cuobjdump "$(command -v cuobjdump)" \
             --cmake-cache build/CMakeCache.txt \
-            --configure-log configure.log
+            --configure-log configure.log \
+            --recipes-dir recipes
 
       - name: Unpack the package (as a user would)
         run: |
@@ -264,6 +321,8 @@ jobs:
             --work-dir smoke \
             --expect-commit "$SRC_SHA" \
             --cuda-stub-dir stub \
+            $( [ -f third_party/basalt/CMakeLists.txt ] && echo --expect-basalt ) \
+            --require-recipes \
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the package
@@ -441,7 +500,8 @@ jobs:
             --build-os "Windows Server 2022" `
             --cuobjdump (Get-Command cuobjdump).Source `
             --cmake-cache build\CMakeCache.txt `
-            --configure-log configure.log
+            --configure-log configure.log `
+            --recipes-dir recipes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Unpack the package (as a user would)
@@ -459,6 +519,7 @@ jobs:
             --bin-dir package-check `
             --work-dir smoke `
             --expect-commit $env:SRC_SHA `
+            --require-recipes `
             --summary $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -554,6 +615,7 @@ jobs:
             --bin-dir pkg \
             --work-dir smoke \
             --expect-commit "$(python3 -c 'import json; print(json.load(open("pkg/fle-build-info.json"))["commit"])')" \
+            --require-recipes \
             --summary "$GITHUB_STEP_SUMMARY"
 
   verify-windows:
@@ -612,5 +674,155 @@ jobs:
             --bin-dir pkg `
             --work-dir smoke `
             --expect-commit $commit `
+            --require-recipes `
             --summary $env:GITHUB_STEP_SUMMARY
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # ---------------------------------------------------------------------------------------------
+  # FLE Link 2.x (folder flelink/): the program that finds the engine, downloads a recipe's files from
+  # Hugging Face, checks the fit and starts llama-server with the recipe. Built from the same commit as the engine; its
+  # built-in recipes are recipes/ (compiled in from ../recipes, so the check out needs both folders).
+  flelink:
+    name: flelink ${{ matrix.label }}
+    needs: [ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc 2.35 like the engine package (Ubuntu 22.04): FLE Link never runs where the engine cannot
+          - { label: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux }
+          - { label: win-x64, os: windows-2022, target: x86_64-pc-windows-msvc, platform: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    # no job outputs (a matrix job's outputs are the last leg's): the bundle jobs find the files by name pattern
+    steps:
+      - name: Check out FLE Link and the recipes
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.ui.outputs.sha }}
+          fetch-depth: 1
+          sparse-checkout: |
+            flelink
+            recipes
+
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}", components: "clippy" }
+
+      - name: Tests
+        working-directory: flelink
+        run: |
+          cargo test --locked --all --no-fail-fast
+          node --test tests/loop-guard.test.mjs tests/pick.test.mjs
+
+      - name: Build
+        working-directory: flelink
+        run: cargo build --locked --release -p flelink --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          sha8="$(echo '${{ needs.ui.outputs.sha }}' | cut -c1-8)"
+          out="$GITHUB_WORKSPACE/dist"; mkdir -p "$out"
+          rel="flelink/target/${{ matrix.target }}/release"
+          if [ "${{ matrix.platform }}" = windows ]; then
+            # the C runtime is inside (flelink/.cargo/config.toml): a fresh Windows has no VCRUNTIME140.dll
+            if grep -q VCRUNTIME140 "$rel/flelink.exe"; then echo "flelink.exe still needs VCRUNTIME140.dll"; exit 1; fi
+            "$rel/flelink.exe" --version
+            7z a -tzip "$out/flelink-$sha8-win-x64.zip" "./$rel/flelink.exe" "./$rel/fle.exe" > /dev/null
+          else
+            "$rel/flelink" --version
+            tar -czf "$out/flelink-$sha8-linux-x64.tar.gz" -C "$rel" flelink fle
+          fi
+          ls -l "$out"
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/*
+          archive: false
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  # FLE Link into the engine packages: flelink next to llama-server, so the unpacked package needs nothing else
+  # (`engines::bundled`). Same file name as before; the smoke test above ran on the engine part.
+  bundle-linux:
+    name: bundle flelink into ubuntu-cuda-13.4-x64
+    needs: [linux, flelink, verify-linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: "${{ needs.linux.outputs.file }}", path: dl, skip-decompress: true }
+      - uses: actions/download-artifact@v8
+        with: { pattern: "flelink-*-linux-x64.tar.gz", path: dl, merge-multiple: true, skip-decompress: true }
+      - name: Put flelink next to llama-server and check that it finds the engine and the recipes
+        run: |
+          pkg="${{ needs.linux.outputs.file }}"; name="${{ needs.linux.outputs.name }}"
+          mkdir work
+          tar -xzf "dl/$pkg" -C work
+          tar -xzf dl/flelink-*-linux-x64.tar.gz -C "work/$name"
+          ls -l "work/$name"
+          "work/$name/flelink" --version
+          FLE_NO_UPDATE=1 FLE_HOME="$PWD/home" "work/$name/flelink" recipes | tee recipes.txt
+          grep -q tess-35b-a3b-16gb recipes.txt
+          mkdir dist
+          tar -czf "dist/$pkg" -C work "$name"
+      - uses: actions/upload-artifact@v7
+        with: { path: "dist/*", archive: false, retention-days: 30, if-no-files-found: error, overwrite: true }
+
+  bundle-windows:
+    name: bundle flelink into win-cuda-13.4-x64
+    needs: [windows, flelink, verify-windows]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: "${{ needs.windows.outputs.file }}", path: dl, skip-decompress: true }
+      - uses: actions/download-artifact@v8
+        with: { pattern: "flelink-*-win-x64.zip", path: dl, merge-multiple: true, skip-decompress: true }
+      - name: Put flelink.exe next to llama-server.exe (files at the root of the zip, as the engine package)
+        run: |
+          $pkg = "${{ needs.windows.outputs.file }}"
+          7z x -y -owork "dl\$pkg" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'cannot unpack the engine package' }
+          $fl = (Get-ChildItem dl -Filter 'flelink-*-win-x64.zip' | Select-Object -First 1).FullName
+          7z x -y -owork $fl | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'cannot unpack flelink' }
+          if (-not (Test-Path work\llama-server.exe)) { throw 'no llama-server.exe at the root of the package' }
+          & work\flelink.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist | Out-Null
+          Push-Location work
+          7z a -tzip "..\dist\$pkg" * | Out-Null
+          Pop-Location
+          if ($LASTEXITCODE -ne 0) { throw 'cannot pack' }
+      - uses: actions/upload-artifact@v7
+        with: { path: "dist/*", archive: false, retention-days: 30, if-no-files-found: error, overwrite: true }
+
+  # SHA256SUMS over everything the release gets (engine packages with FLE Link, FLE Link alone, recipes). Signed by the
+  # owner by hand; nothing here publishes.
+  sums:
+    name: SHA256SUMS
+    needs: [recipes, flelink, bundle-linux, bundle-windows]
+    if: ${{ always() && needs.recipes.result == 'success' && needs.flelink.result == 'success' && needs.bundle-linux.result != 'failure' && needs.bundle-windows.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download every file of this run
+        uses: actions/download-artifact@v8
+        with: { path: all, merge-multiple: true, skip-decompress: true }
+      - name: SHA256SUMS
+        run: |
+          cd all
+          rm -rf fle-ui-dist index.html assets logs-* 2>/dev/null || true
+          ls -l
+          sha256sum fle-*-recipes.tar.gz fle-*-bin-* flelink-* 2>/dev/null | tee ../SHA256SUMS
+          test -s ../SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with: { name: SHA256SUMS, path: SHA256SUMS, retention-days: 30, if-no-files-found: error, overwrite: true }

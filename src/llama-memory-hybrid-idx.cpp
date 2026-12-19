@@ -4,6 +4,10 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#ifdef FLE_BASALT_DECODE
+#include "fle-basalt.h"
+#endif
+#line 7
 
 #include <algorithm>
 #include <cassert>
@@ -145,6 +149,10 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
 }
 
 void llama_memory_hybrid_idx::clear(bool data) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 148
     llama_memory_hybrid::clear(data);
 
     if (mem_idx) {
@@ -181,6 +189,10 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_SEQ_RM, (int) seq_id, (int) p0, (int) p1); }   // S2b/S4: lazy write-back of Basalt's state before FLE touches its memory (a cut inside an open window keeps it)
+#endif
+#line 184
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -196,6 +208,10 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 199
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
@@ -210,6 +226,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
 }
 
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 213
     llama_memory_hybrid::seq_keep(seq_id);
 
     if (mem_idx) {
@@ -220,6 +240,10 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 223
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (mem_idx) {
@@ -231,6 +255,10 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 234
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
 
     if (mem_idx) {
@@ -252,6 +280,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_STATE_WRITE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 255
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
@@ -261,6 +293,10 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 }
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_memory_event(this, FLE_BASALT_EV_CHANGE); }   // S2b: lazy write-back of Basalt's state before FLE touches its memory
+#endif
+#line 264
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
 

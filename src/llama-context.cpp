@@ -22,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#ifdef FLE_BASALT_DECODE
+#include "fle-basalt.h"
+#endif
+#line 25
 
 //
 // llama_context
@@ -622,9 +626,47 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        // FLE_UBATCH_LEND=1 (Marble, ubatch lend of the MoE line, default off): see fle_lend_begin
+        // FLE_UBATCH_SMALL (default 512): the ubatch outside a lend; FLE_UBATCH_LEND_MIN (default FLE_UBATCH_SMALL + 1): calls of
+        // at least this many tokens lend, so every call is split as with -ub alone; FLE_UBATCH_LEND_MIB: the size of the lend groups
+        // (default 0.3 MiB per token of -ub above FLE_UBATCH_SMALL plus the reserve); FLE_UBATCH_LEND_RESERVE_MIB (default 512)
+        size_t lend_bytes = 0;
+        if (const char * e = getenv("FLE_UBATCH_LEND"); e != nullptr && atoi(e) != 0 && cparams.moe_cache_size > 0 && !model.no_alloc()) {
+            auto env_u = [](const char * name, long dflt) { const char * v = getenv(name); return v != nullptr && *v != '\0' ? std::max(0L, atol(v)) : dflt; };
+            const uint32_t small = (uint32_t) std::max(1L, env_u("FLE_UBATCH_SMALL", 512));
+            if (cparams.n_ubatch <= small) {
+                LLAMA_LOG_INFO("%s: [fle-lend] -ub %u is not above FLE_UBATCH_SMALL %u: nothing to lend\n", __func__, cparams.n_ubatch, small);
+            } else if (cparams.n_seq_max > 1 || !cparams.causal_attn || cparams.embeddings) {
+                LLAMA_LOG_WARN("%s: [fle-lend] only for one sequence, causal attention and no embeddings: off\n", __func__);
+            } else {
+                fle_ub_small = small;
+                fle_lend_min = (uint32_t) std::max(33L, env_u("FLE_UBATCH_LEND_MIN", (long) small + 1)); // a lent group must not see ubatches <= 32
+                fle_lend_rsv = (size_t) env_u("FLE_UBATCH_LEND_RESERVE_MIB", 512) << 20;
+                // Tess iq4xs 40k on 16 GB [M]: compute buffer 223 MiB at ub 512, 1,083 at ub 4096 (FLE_MOE_ROWS 1024), 2,422 at ub 8192
+                // (FLE_MOE_ROWS 2048), i.e. 0.24-0.29 MiB per token
+                const long mib_dflt = (long) std::ceil(0.33*(cparams.n_ubatch - small)) + (long) (fle_lend_rsv >> 20);
+                lend_bytes = (size_t) env_u("FLE_UBATCH_LEND_MIB", mib_dflt) << 20;
+            }
         }
+
+        if (cparams.moe_cache_size > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
+                    lend_bytes);
+        }
+
+        if (fle_ub_small > 0) {
+            if (moe_cache && moe_cache->lend_enabled()) {
+                fle_ub_big       = cparams.n_ubatch;
+                cparams.n_ubatch = fle_ub_small;
+                LLAMA_LOG_INFO("%s: [fle-lend] on: ubatch %u for calls of >= %u tokens with memory lent by the MoE cache, else %u "
+                        "(lend groups %.0f MiB asked, reserve %zu MiB)\n", __func__, fle_ub_big, fle_lend_min, fle_ub_small,
+                        lend_bytes/1048576.0, fle_lend_rsv >> 20);
+            } else {
+                fle_ub_small = 0;
+            }
+        }
+
+        llm_graph_fle_moe_rows(true); // logs FLE_MOE_ROWS for this context
 
         sched_reserve();
 
@@ -962,6 +1004,102 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+// FLE_UBATCH_LEND (Marble, ubatch lend of the MoE line, as FLE 1.2.6 Patch 48): outside a lend the compute buffers
+// are sized for FLE_UBATCH_SMALL; a call of at least FLE_UBATCH_LEND_MIN tokens frees lend groups of the MoE cache, a new
+// scheduler takes the large compute buffers (-ub), and the next shorter call shrinks them again and refills the groups.
+// Lossless: large ubatches do not read the cache (they copy cached experts, a lent group's experts come over the bus).
+void llama_context::fle_lend_begin(uint32_t n_tokens_all) {
+    const int64_t t0 = ggml_time_us();
+    synchronize();
+
+    // the first lend measures what the large ubatch needs beyond the small one (sizes only, nothing allocated)
+    if (!fle_measured) {
+        fle_measured = true;
+        fle_need.assign(backend_ptrs.size(), 0);
+        std::vector<size_t> big(backend_ptrs.size(), 0);
+        llama_memory_context_ptr mctx = memory ? memory->init_full() : nullptr;
+        const uint32_t n_tokens = std::min(cparams.n_ctx, fle_ub_big);
+        const uint32_t n_seqs   = cparams.n_seq_max;
+        if (graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx.get(), /*split_only =*/ true, big.data()) == nullptr) {
+            LLAMA_LOG_WARN("%s: [fle-lend] the large ubatch could not be measured: lend off\n", __func__);
+            fle_ub_big = 0;
+            sched_need_reserve = true;
+            return;
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue; // host buffers are not lent
+            }
+            const size_t cur = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            fle_need[i] = big[i] > cur ? big[i] - cur : 0;
+            LLAMA_LOG_INFO("%s: [fle-lend] %s compute buffer %.1f MiB at ubatch %u, %.1f MiB at ubatch %u: %.1f MiB to lend + %.0f MiB reserve, "
+                    "lend groups %.1f MiB\n", __func__, ggml_backend_buft_name(backend_buft[i]), cur/1048576.0, fle_ub_small, big[i]/1048576.0,
+                    n_tokens, fle_need[i]/1048576.0, fle_lend_rsv/1048576.0, moe_cache->lend_size(backend_ptrs[i])/1048576.0);
+        }
+        sched_need_reserve = true; // the measurement reset the scheduler's graph, not its buffers
+    }
+
+    // each device must be able to lend what it needs (all or nothing, checked before anything is freed); the reserve is asked,
+    // but a device whose groups came back smaller (the pools of an earlier large ubatch stay allocated) may lend less of it
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t need = fle_need[i] > 0 ? fle_need[i] + std::min<size_t>(fle_lend_rsv, (size_t) 64 << 20) : 0;
+        const size_t have = need > 0 ? moe_cache->lend_size(backend_ptrs[i]) : 0;
+        if (have < need) {
+            if (fle_lend_skip++ == 0) {
+                LLAMA_LOG_WARN("%s: [fle-lend] %s: the lend groups hold %.1f of %.1f MiB - long calls stay at ubatch %u (raise FLE_UBATCH_LEND_MIB)\n",
+                        __func__, ggml_backend_buft_name(backend_buft[i]), have/1048576.0, need/1048576.0, fle_ub_small);
+            }
+            sched_reserve();
+            return;
+        }
+    }
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (fle_need[i] > 0) {
+            moe_cache->lend(backend_ptrs[i], fle_need[i] + fle_lend_rsv);
+        }
+    }
+
+    // a new scheduler: the small compute buffers go before the large ones are allocated
+    sched.reset();
+    cparams.n_ubatch   = fle_ub_big;
+    sched_need_reserve = true;
+    try {
+        sched_reserve();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: [fle-lend] large ubatch failed (%s) - back to ubatch %u\n", __func__, err.what(), fle_ub_small);
+        sched.reset();
+        cparams.n_ubatch   = fle_ub_small;
+        sched_need_reserve = true;
+        sched_reserve();
+        moe_cache->lend_return();
+        fle_lend_skip++;
+        return;
+    }
+    fle_lent = true;
+    fle_lend_n++;
+    const double ms = (ggml_time_us() - t0)/1000.0;
+    fle_lend_ms += ms;
+    LLAMA_LOG_INFO("%s: [fle-lend] lend %" PRIu64 ": ubatch %u for a call of %u tokens, switch took %.1f ms\n", __func__,
+            fle_lend_n, fle_ub_big, n_tokens_all, ms);
+}
+
+void llama_context::fle_lend_end() {
+    const int64_t t0 = ggml_time_us();
+    synchronize();
+    // first the small compute buffers (they fit, they fitted before), then the cache groups take the rest back
+    sched.reset();
+    cparams.n_ubatch   = fle_ub_small;
+    sched_need_reserve = true;
+    sched_reserve();
+    moe_cache->lend_return();
+    fle_lent = false;
+    const double ms = (ggml_time_us() - t0)/1000.0;
+    fle_lend_ms += ms;
+    LLAMA_LOG_INFO("%s: [fle-lend] back to ubatch %u, switch and refill took %.1f ms (lends %" PRIu64 ", skipped %" PRIu64 ", %.0f ms in switches)\n",
+            __func__, fle_ub_small, ms, fle_lend_n, fle_lend_skip, fle_lend_ms);
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -1021,7 +1159,7 @@ uint32_t llama_context::n_batch() const {
 }
 
 uint32_t llama_context::n_ubatch() const {
-    return cparams.n_ubatch;
+    return fle_ub_big > 0 ? fle_ub_big : cparams.n_ubatch; // FLE_UBATCH_LEND: callers see -ub, not the current size
 }
 
 uint32_t llama_context::n_seq_max() const {
@@ -1103,6 +1241,10 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+#ifdef FLE_BASALT_DECODE
+    fle_lazy_flush();   // FLE Marble V2f: rows left on the device
+#endif
+#line 1106
     output_reorder();
 
     return logits.data;
@@ -1138,6 +1280,10 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+#ifdef FLE_BASALT_DECODE
+    fle_lazy_flush();   // FLE Marble V2f: rows left on the device
+#endif
+#line 1141
     output_reorder();
 
     try {
@@ -1825,6 +1971,11 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+#ifdef FLE_BASALT_DECODE
+    bool fle_basalt_replaced = false;
+    if (fle_basalt_shadow_on()) { fle_basalt_replaced = fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied; S2b: true = Basalt replaces this ubatch
+#endif
+#line 1828
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1880,13 +2031,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_replaced) { fle_basalt_replaced = fle_basalt_replace_run(*this, ubatch, res); }   // S2b: Basalt computes this step (true) instead of graph_compute
+    const auto status = fle_basalt_replaced ? GGML_STATUS_SUCCESS : graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#else
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#endif
+#line 1884
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
     }
 
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_shadow_post(*this, ubatch, res); }   // S2a: Basalt recomputes the step and is compared (FLE_BASALT=schatten)
+#endif
+#line 1890
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -2235,6 +2396,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
+    // FLE_UBATCH_LEND: a long call borrows the large compute buffer from the MoE cache, the next shorter call gives it back
+    // (before the tokens of this call are queued: the switch synchronizes, which books the queued tokens)
+    // a ubatch of at most 32 tokens would compute the layers of a lent group on the CPU: such a tail ends the lend instead
+    if (fle_ub_big > 0) {
+        const uint32_t tail = n_tokens_all % fle_ub_big;
+        if (n_tokens_all >= fle_lend_min && (n_tokens_all <= fle_ub_big || tail == 0 || tail > 32)) {
+            if (!fle_lent) {
+                fle_lend_begin(n_tokens_all);
+            }
+        } else if (fle_lent) {
+            fle_lend_end();
+        }
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty()) {
@@ -2428,6 +2603,64 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+#ifdef FLE_BASALT_DECODE
+                // FLE Marble V2f (FLE_BASALT_KAND=1): Basalt's window built the candidate lists of these rows on the device; the rows stay there (read on demand by
+                // fle_lazy_flush) when this ubatch holds all outputs of the batch.  FLE_BASALT_KAND_PRUEF=1 reads them anyway and checks every list.
+                bool fle_lazy = false;
+                if (fle_basalt_shadow_on() && n_outputs_prev == 0 && (int64_t) n_outputs == (int64_t) n_outputs_all) {
+                    const int32_t * k_ids  = nullptr;
+                    const float   * k_vals = nullptr;
+                    uint32_t        k_bad  = 0;
+                    const int32_t   k_n    = fle_basalt_kand_get(this, n_outputs, &k_ids, &k_vals, &k_bad);
+                    if (k_n > 0) {
+                        fle_kand_n    = k_n;
+                        fle_kand_rows = n_outputs;
+                        fle_kand_bad  = k_bad;
+                        fle_kand_ids.assign(k_ids, k_ids + (size_t) n_outputs*k_n);
+                        fle_kand_vals.assign(k_vals, k_vals + (size_t) n_outputs*k_n);
+                        if (fle_basalt_kand_pruef()) {
+                            ggml_backend_tensor_get(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                            fle_basalt_kand_check(logits_out, n_outputs, (int32_t) n_vocab, k_n, k_ids, k_vals, k_bad);
+                            fle_lazy = true;   // already read
+                        } else {
+                            fle_lazy_t = t_logits;
+                            fle_lazy_n = n_outputs;
+                            fle_lazy   = true;
+                        }
+                    }
+                }
+                // FLE_MTP_ARGMAX_GPU=1: the draft graph computed the greedy token of each row ("fle_mtp_argmax", one of the last nodes); copy those 4 bytes per row
+                // into a pinned buffer and leave the logits rows on the device (read on demand by fle_lazy_flush, e.g. for penalties or the sampler chain).
+                static const bool fle_am_gpu = [] { const char * e = std::getenv("FLE_MTP_ARGMAX_GPU"); return e != nullptr && *e == '1'; }();
+                if (fle_am_gpu && !fle_lazy && n_outputs_prev == 0 && (int64_t) n_outputs == (int64_t) n_outputs_all && n_outputs <= 16) {
+                    ggml_cgraph * gf_am = res->get_gf();
+                    ggml_tensor * t_am  = nullptr;
+                    for (int k = ggml_graph_n_nodes(gf_am) - 1, k_end = std::max(0, k - 32); k >= k_end; --k) {
+                        ggml_tensor * t = ggml_graph_node(gf_am, k);
+                        if (t->type == GGML_TYPE_I32 && std::strcmp(t->name, "fle_mtp_argmax") == 0) {
+                            t_am = t;
+                            break;
+                        }
+                    }
+                    if (t_am != nullptr && ggml_nelements(t_am) == (int64_t) n_outputs) {
+                        ggml_backend_t backend_am = ggml_backend_sched_get_tensor_backend(sched.get(), t_am);
+                        if (!fle_am_buf) {
+                            ggml_backend_dev_t         dev = backend_am ? ggml_backend_get_device(backend_am) : nullptr;
+                            ggml_backend_buffer_type_t hbt = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                            fle_am_buf.reset(ggml_backend_buft_alloc_buffer(hbt ? hbt : ggml_backend_cpu_buffer_type(), 16*sizeof(int32_t)));
+                        }
+                        if (backend_am != nullptr && fle_am_buf) {
+                            ggml_backend_tensor_get_async(backend_am, t_am, ggml_backend_buffer_get_base(fle_am_buf.get()), 0, n_outputs*sizeof(int32_t));
+                            fle_am_n   = (int32_t) n_outputs;
+                            fle_lazy_t = t_logits;
+                            fle_lazy_n = n_outputs;
+                            fle_lazy   = true;
+                        }
+                    }
+                }
+                if (!fle_lazy)
+#endif
+#line 2431
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
         }
@@ -2625,6 +2858,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
+#ifdef FLE_BASALT_DECODE
+    // FLE Marble V2f: a new batch: rows left on the device and their lists belong to the last one
+    fle_lazy_n = 0;
+    fle_lazy_t = nullptr;
+    fle_kand_n = 0;
+    fle_am_n   = 0;
+#endif
+#line 2628
     const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
 
     const auto n_batch    = cparams.n_batch;
@@ -2824,6 +3065,14 @@ void llama_context::output_reorder() {
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
+#ifdef FLE_BASALT_DECODE
+    if (!output_swaps.empty()) {
+        fle_lazy_flush();   // FLE Marble V2f: rows on the device come to the host before they are swapped; the lists follow the old order, so they are dropped
+        fle_kand_n = 0;
+        fle_am_n   = 0;     // FLE_MTP_ARGMAX_GPU: likewise
+    }
+#endif
+#line 2827
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
@@ -3167,6 +3416,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     const ggml_tensor * ids = node->src[2];
+    // FLE_MOE_ROWS: the first slice of a sliced MoE layer reads a view of the ids of the whole ubatch, and its copy of the
+    // experts is the one all slices read, so it copies the experts of the whole ubatch (see fle_moe_rows in llama-graph.cpp)
+    if (ids->view_src != nullptr && strncmp(ids->view_src->name, "fle_moe_rows_ids", 16) == 0) {
+        ids = ids->view_src;
+    }
     if (ggml_nelements(ids) == 0) {
         return true;
     }
@@ -4749,6 +5003,16 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+bool llama_moe_cache_get_stats(const struct llama_context * ctx, struct llama_moe_cache_stats * out) {
+    *out = {};
+    const llama_moe_cache * mc = ctx ? ctx->get_moe_cache() : nullptr;
+    if (!mc) {
+        return false;
+    }
+    *out = mc->get_stats();
+    return true;
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;
@@ -5175,4 +5439,112 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+// FLE Marble V2c-B: the MTP draft chain on Basalt (fle-basalt-shadow.cpp); no-ops without the Basalt build
+void llama_fle_mtp_chain_request(llama_context * ctx_dft, int32_t n) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_mtp_chain_request(ctx_dft, n);
+#else
+    (void) ctx_dft; (void) n;
+#endif
+}
+
+int32_t llama_fle_mtp_chain_get(llama_context * ctx_dft, int32_t * tokens, int32_t n_max) {
+#ifdef FLE_BASALT_DECODE
+    return fle_basalt_mtp_chain_get(ctx_dft, tokens, n_max);
+#else
+    (void) ctx_dft; (void) tokens; (void) n_max;
+    return 0;
+#endif
+}
+
+// FLE: --recipe set FLE_* after libllama was loaded; the Basalt autoload (fle-basalt.cpp) had read FLE_BASALT before that
+void llama_fle_env_changed(void) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_env_changed();
+#endif
+}
+
+// FLE Marble V2f (FLE_BASALT_KAND=1): the rows the last decode left on the device to the host, once (get_logits, get_logits_ith, output_reorder)
+void llama_context::fle_lazy_flush() {
+#ifdef FLE_BASALT_DECODE
+    if (fle_lazy_n <= 0) {
+        return;
+    }
+    const int64_t n = fle_lazy_n;
+    fle_lazy_n = 0;
+    if (fle_lazy_t != nullptr && logits.data != nullptr) {
+        ggml_backend_tensor_get(fle_lazy_t, logits.data, 0, (size_t) n*model.vocab.n_tokens()*sizeof(float));
+    }
+    fle_lazy_t = nullptr;
+    if (fle_am_n == 0) {   // (FLE_MTP_ARGMAX_GPU rows of the draft context are not Basalt's candidate rows)
+        fle_basalt_kand_note_flush();
+    }
+#endif
+}
+
+// FLE_MTP_ARGMAX_GPU=1: the draft token of output i of the last decode, computed in the draft graph; -1 = none
+int32_t llama_context::fle_mtp_argmax_ith(int32_t i) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_am_n <= 0 || !fle_am_buf || !output_swaps.empty()) {
+        return -1;
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return -1;
+    }
+    if (j < 0 || j >= fle_am_n) {
+        return -1;
+    }
+    synchronize();   // the copy was queued behind the graph (and the same accounting as llama_get_logits_ith)
+    const int32_t id = ((const int32_t *) ggml_backend_buffer_get_base(fle_am_buf.get()))[j];
+    return (id >= 0 && id < (int32_t) model.vocab.n_tokens()) ? id : -1;
+#else
+    (void) i;
+    return -1;
+#endif
+}
+
+int32_t llama_fle_mtp_argmax_ith(llama_context * ctx, int32_t i) {
+    return ctx->fle_mtp_argmax_ith(i);
+}
+
+// FLE Marble V2f: the candidate list of output i of the last decode (Basalt's window); 0 = none
+int32_t llama_context::fle_candidates_ith(int32_t i, const int32_t ** ids, const float ** vals) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_kand_n <= 0) {
+        return 0;
+    }
+    output_reorder();
+    if (fle_kand_n <= 0) {
+        return 0;
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return 0;
+    }
+    if (j < 0 || j >= fle_kand_rows || j >= 32 || ((fle_kand_bad >> j) & 1u)) {
+        return 0;
+    }
+    *ids  = fle_kand_ids.data()  + j*fle_kand_n;
+    *vals = fle_kand_vals.data() + j*fle_kand_n;
+    return fle_kand_n;
+#else
+    (void) i; (void) ids; (void) vals;
+    return 0;
+#endif
+}
+
+int32_t llama_fle_candidates_ith(llama_context * ctx, int32_t i, const int32_t ** ids, const float ** vals) {
+    // no list (the switch is off): return before any wait, the caller reads the row through llama_get_logits_ith as before
+    const int32_t n = ctx->fle_candidates_ith(i, ids, vals);
+    if (n > 0) {
+        ctx->synchronize();   // the same accounting as llama_get_logits_ith (the lists themselves are host data already)
+    }
+    return n;
 }

@@ -11842,6 +11842,62 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_compute_forward_fle_hc_pf (FLE_HC_PF_A and FLE_HC_PF_B, reference for test-backend-ops)
+
+void ggml_compute_forward_fle_hc_pf(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * res  = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * inj  = dst->src[2];
+    const ggml_tensor * wn   = dst->src[3];
+    const ggml_tensor * gate = dst->src[4];
+    const bool is_b = dst->op == GGML_OP_FLE_HC_PF_B;
+    const float eps   = ggml_get_op_params_f32(dst, 0);
+    const float scale = is_b ? ggml_get_op_params_f32(dst, 1) : 0.0f;
+    const int64_t n_embd = res->ne[0];
+    const int64_t hc     = res->ne[1];
+    const int64_t nt     = res->ne[2];
+    std::vector<float> r(n_embd*hc);
+    std::vector<float> rs(hc);
+    for (int64_t t = params->ith; t < nt; t += params->nth) {
+        const float * rt = (const float *) ((const char *) res->data + t*res->nb[2]);
+        const float * xt = (const float *) ((const char *) x->data + t*x->nb[1]);
+        for (int64_t h = 0; h < hc; ++h) {
+            const float raw = *(const float *) ((const char *) inj->data + h*inj->nb[0] + t*inj->nb[1]);
+            const float p = 2.0f * (1.0f / (1.0f + expf(-raw)));
+            double ss = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                float v = xt[i] * p;
+                v += rt[h*n_embd + i];
+                r[h*n_embd + i] = v;
+                ss += (double) v*v;
+            }
+            rs[h] = 1.0f / sqrtf((float) (ss / n_embd) + eps);
+        }
+        const float * w = (const float *) wn->data;
+        if (!is_b) {
+            ggml_fp16_t * d = (ggml_fp16_t *) ((char *) dst->data + t*dst->nb[1]);
+            for (int64_t k = 0; k < n_embd*hc; ++k) {
+                d[k] = GGML_CPU_FP32_TO_FP16((rs[k / n_embd] * r[k]) * w[k]);
+            }
+        } else {
+            float * dres = (float *) dst->data + t*n_embd*hc;
+            float * dmix = (float *) dst->data + nt*n_embd*hc + t*n_embd;
+            const float * gt = (const float *) ((const char *) gate->data + t*gate->nb[1]);
+            for (int64_t k = 0; k < n_embd*hc; ++k) {
+                dres[k] = r[k];
+            }
+            for (int64_t i = 0; i < n_embd; ++i) {
+                float sum = 0.0f;
+                for (int64_t h = 0; h < hc; ++h) {
+                    const float xn = (rs[h] * r[h*n_embd + i]) * w[h*n_embd + i];
+                    sum += xn * (1.0f / (1.0f + expf(-gt[h*n_embd + i])));
+                }
+                dmix[i] = scale * sum;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_fle_hc_lr_a
 
 // Reference computation: dequantize the weight row (Q8_0 or BF16) to F32, F32 activation, sum in element order.

@@ -1,0 +1,2635 @@
+// fle_shadow.cu - FLE code (MIT like the rest of FLE), M2d step S2a: shadow mode of the Basalt decode path.
+//
+// S5 (11.12.2026): with FLE's caches in q8_0 (-ctk q8_0 -ctv q8_0: K/V rows 544 bytes, indexer rows 272 bytes) the arena holds no K/V at all;
+// Basalt's attention reads FLE's q8_0 rows (qsa_dec_attn mode 7), kv_post quantizes the new rows into them, the hand-over converts no K/V.  f16 caches keep the
+// int8-64 arena below.  The shadow step (S2a) needs the f16 arena (it must not write FLE's cells).
+//
+//   fle_basalt_shadow_handover   copies FLE's cell state of ONE sequence into Basalt's arena (GDN state with transposition, conv history, K/V f16 -> int8-64 pages,
+//                                indexer raw keys -> idx_pooled / idx_tail / idx_dead, PLE history of layer 1).  Everything, before every step (slow is allowed).
+//   fle_basalt_shadow_step       one decode step T = 1 with Basalt's kernels on that arena and FLE's embedding row / PLE row (host rows, passed in);
+//                                the logits go to a host buffer, FLE compares them with its own.  Basalt's own writes to the arena are thrown away by the next handover.
+//   fle_basalt_check_handover    the handover kernels against host references (bit-exact).
+//
+// The chain is the call sequence of the M2c standalone program m2_full.cpp (Basalt-Port M2c, 10.12.2026), itself Basalt's record_layer / record_qsa / record_moe /
+// record_head @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT); kv_f16_to_q8 is Basalt's kv_append_q8_kernel with an f16 source
+// (src/models/qwen4exp/kernels/kv_q8.cu, same rule) - see m2_hand.cu of the port.
+#include "fle_weights.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/wait_abort.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"   // V2: native_qsa_rms_norm_weighted
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "models/qwen4exp/kernels/resident_plan.cuh"   // V5c: resident_plan_block<true>
+#include "basalt/models/qwen4exp/shape.hpp"
+
+#define FLE_BASALT_EXPORT extern "C" __attribute__((visibility("default")))
+
+namespace K = basalt::kernels;
+using namespace fle_basalt;
+
+// S5: FLE's q8_0 indexer rows (fle_q8.cu, built with --use_fast_math like ggml-cuda)
+namespace fle_basalt_q8 {
+void idx_cell_write_q8(const float* raw, const float* pooled_base, void* dst_base, long long row_bytes, const int32_t* d_pos, int t, cudaStream_t s);
+void idx_raw_q8(const void* src, long long row_bytes, float* dst, long long n, cudaStream_t s);
+}  // namespace fle_basalt_q8
+
+namespace {
+
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256, NE = 256, KT = 8, MT = 8, NL = 40;
+constexpr int NH = 16, NKV = 2, HD = 256, IQ = 4, ID = 128, S_ = 128, HV = 32, HK = 16, C = 8192, ZV = 4096, VOCAB = 248320;
+constexpr float EPS = 1e-6f;
+constexpr size_t GDN_FLOATS = (size_t) S_ * HV * S_ + (size_t) C * 3;   // 548.864: [r][h][c] state, then the conv history [C][3]
+constexpr size_t GDN_S_FLOATS = (size_t) S_ * HV * S_;                  // 524.288
+constexpr size_t PLE_HIST_FLOATS = 73728;                               // 9 rows x 8192
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+#define CK(x) ck((x), #x)
+
+template <class X>
+X* dalloc_zero(size_t n) {
+    X* p = nullptr;
+    CK(cudaMalloc((void**) &p, n * sizeof(X) + 64));
+    CK(cudaMemset(p, 0, n * sizeof(X) + 64));
+    return p;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- handover kernels
+// FLE cache_s row [h][c][r] (flat h*16384 + c*128 + r) -> Basalt [r][h][c] (flat r*4096 + h*128 + c).  One 32 x 32 tile of one head per block.
+__global__ void gdn_state_transpose_kernel(const float* __restrict__ src, float* __restrict__ dst) {
+    __shared__ float tile[32][33];
+    const int h = blockIdx.z, c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 32 x 8
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) tile[ty + j][tx] = src[(size_t) h * 16384 + (size_t) (c0 + ty + j) * 128 + (r0 + tx)];   // [c][r]
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) dst[(size_t) (r0 + ty + j) * 4096 + (size_t) h * 128 + (c0 + tx)] = tile[tx][ty + j];      // r = r0+ty+j, c = c0+tx
+}
+
+// K/V f16 -> int8-64 pages: Basalt's kv_append_q8 rule (scale = fp16(max|x| / 127), code = clamp(rint(x / stored scale), -127, 127)).
+// One block = one 64-value group of one KV head of one cell, K (z even) or V (z odd); 64 threads.
+__global__ void kv_f16_to_q8_kernel(const __half* __restrict__ k_src, const __half* __restrict__ v_src, int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
+                                    uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale, const int32_t* __restrict__ table, int kv_heads,
+                                    int head_dim, int page_size) {
+    const long long pos = blockIdx.x;
+    const int h = blockIdx.y, g = blockIdx.z >> 1, t = threadIdx.x;
+    const bool is_v = (blockIdx.z & 1) != 0;
+    const int groups = head_dim / 64;
+    const float x = __half2float((is_v ? v_src : k_src)[pos * kv_heads * head_dim + h * head_dim + g * 64 + t]);   // FLE cell row: [kv_head][head_dim]
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const __half hs = __float2half_rn(amax / 127.0f);
+    const float sf = __half2float(hs);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) table[pos / page_size];
+    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+    (is_v ? v_q : k_q)[row * head_dim + g * 64 + t] = (int8_t) q;
+    if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = __half_as_ushort(hs);
+}
+
+// indexer raw keys: FLE row = [raw 128 | pooled 128] f16 per cell (row stride `ld` halves) -> f32 [cell][128]
+__global__ void idx_raw_f16_to_f32_kernel(const __half* __restrict__ src, long long ld, float* __restrict__ dst, long long n_cells) {
+    const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= n_cells * ID) return;
+    const long long cell = i / ID, e = i % ID;
+    dst[i] = __half2float(src[cell * ld + e]);
+}
+
+// the way back (S2b write-back): Basalt [r][h][c] (flat r*4096 + h*128 + c) -> FLE cache_s row [h][c][r] (flat h*16384 + c*128 + r)
+__global__ void gdn_state_untranspose_kernel(const float* __restrict__ src, float* __restrict__ dst) {
+    __shared__ float tile[32][33];
+    const int h = blockIdx.z, c0 = blockIdx.x * 32, r0 = blockIdx.y * 32;
+    const int tx = threadIdx.x, ty = threadIdx.y;   // 32 x 8
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) tile[ty + j][tx] = src[(size_t) (r0 + ty + j) * 4096 + (size_t) h * 128 + (c0 + tx)];   // tile[r][c]
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) dst[(size_t) h * 16384 + (size_t) (c0 + ty + j) * 128 + (r0 + tx)] = tile[tx][ty + j];    // c = c0+ty+j, r = r0+tx
+}
+
+// S2b double write: the new token's K (normed and rotated, in place in kcur) and V as f16 into FLE's cell row [kv_head][256]
+__global__ void kv_cell_write_kernel(const float* __restrict__ kcur, const float* __restrict__ vcur, __half* __restrict__ k_dst, __half* __restrict__ v_dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < NKV * HD) {
+        k_dst[i] = __float2half_rn(kcur[i]);
+        v_dst[i] = __float2half_rn(vcur[i]);
+    }
+}
+
+// S2b double write: the indexer raw key (first half of FLE's cell row), and the pooled key of a block that closes (second half of the block's last cell)
+__global__ void idx_cell_write_kernel(const float* __restrict__ raw, const float* __restrict__ pooled, __half* __restrict__ dst) {
+    const int e = threadIdx.x;
+    dst[e] = __float2half_rn(raw[e]);
+    if (pooled != nullptr) dst[ID + e] = __float2half_rn(pooled[e]);
+}
+
+// S4, rs_replay rows: FLE keeps the conv / PLE history as [column][channel] (channel fastest), the committed window in columns 0..ncol-1 and the pending columns behind it;
+// Basalt keeps [channel][ncol] (time fastest).  The two copies convert in each direction (only the window columns; the pending columns are not touched).
+__global__ void hist_from_replay_kernel(const float* __restrict__ src, float* __restrict__ dst, int channels, int ncol) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= channels * ncol) return;
+    const int ch = i / ncol, t = i % ncol;
+    dst[i] = src[(size_t) t * channels + ch];
+}
+__global__ void hist_to_replay_kernel(const float* __restrict__ src, float* __restrict__ dst, int channels, int ncol) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= channels * ncol) return;
+    const int ch = i / ncol, t = i % ncol;
+    dst[(size_t) t * channels + ch] = src[i];
+}
+void k_hist_from_replay(const void* src, float* dst, int channels, int ncol, cudaStream_t s) {
+    hist_from_replay_kernel<<<(unsigned) ((channels * ncol + 255) / 256), 256, 0, s>>>((const float*) src, dst, channels, ncol);
+}
+void k_hist_to_replay(const float* src, void* dst, int channels, int ncol, cudaStream_t s) {
+    hist_to_replay_kernel<<<(unsigned) ((channels * ncol + 255) / 256), 256, 0, s>>>(src, (float*) dst, channels, ncol);
+}
+
+// S4: the same two writes with the position read from device memory (*d_pos + t): the chain of a window can then be captured once per row count and launched as a CUDA graph
+__global__ void kv_cell_write_dev_kernel(const float* __restrict__ kcur, const float* __restrict__ vcur, char* __restrict__ k_base, char* __restrict__ v_base, long long row_bytes,
+                                         const int32_t* __restrict__ d_pos, int t) {
+    if (t < d_pos[1]) return;   // rows FLE left pending were computed by FLE: their cells stay as FLE wrote them
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < NKV * HD) {
+        const long long pos = (long long) *d_pos + t;
+        ((__half*) (k_base + pos * row_bytes))[i] = __float2half_rn(kcur[i]);
+        ((__half*) (v_base + pos * row_bytes))[i] = __float2half_rn(vcur[i]);
+    }
+}
+__global__ void idx_cell_write_dev_kernel(const float* __restrict__ raw, const float* __restrict__ pooled_base, char* __restrict__ dst_base, long long row_bytes, const int32_t* __restrict__ d_pos, int t) {
+    if (t < d_pos[1]) return;
+    const int e = threadIdx.x;
+    const long long pos = (long long) *d_pos + t;
+    __half* dst = (__half*) (dst_base + pos * row_bytes);
+    dst[e] = __float2half_rn(raw[e]);
+    if (pos % 4 == 3) dst[ID + e] = __float2half_rn(pooled_base[(pos / 4) * (long long) ID + e]);
+}
+
+// S4 test aid (FLE_BASALT_TEST_HOG=<ms>): a kernel that holds `n_blocks` SMs completely for the given time, launched right before the first window.  mid_chain / hc_fused then cannot get all their CTAs
+// resident; their bounded waits must give up with the sticky word (wait_abort) and the host must fail the window instead of hanging.
+__global__ void hog_kernel(unsigned long long ns) {
+    extern __shared__ unsigned char dyn[];
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    } while (t - t0 < ns);
+    if (threadIdx.x == 1023 && ns == 0) dyn[0] = 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- V2f: candidate lists of the window's output rows
+// FLE_SAMPLE_TOPK's host scan keeps the first k elements of the total order "logit descending, smaller token id first on equal logits" (the float compare treats -0 == +0).
+// The same order as one 64-bit key per element: the high word is the logit's bits mapped to an unsigned order (-0 folded onto +0), the low word ~id.  Keys are unique (ids are),
+// key 0 never occurs for a real element (low word >= 1 for id < 2^32 - 1) and marks an empty slot.  Only integer compares: no float rounding, no fast-math effects.
+// Pass 1 (kand_part_kernel): block b of a row takes 2048 logits (8 warps x 256), each warp keeps its top k by a tournament (k rounds of a warp-wide max), warp 0 merges the 8 lists
+// into the block's top k.  Pass 2 (kand_final_kernel, one block per row): 32 -> 8 -> 1 warps merge the block lists into the row's top k; the values are read back from the
+// logits row itself (the exact bits, -0 included).
+constexpr int KAND_MAX = FLE_BASALT_CAND_MAX;   // 64
+constexpr int KAND_CH = 2048;                   // logits per block of pass 1
+constexpr int KAND_STRIDE = 2 * KAND_MAX + 4;   // int32 words per output row in the read-back block: ids, values, NaN word, padding
+constexpr int KAND_NB_MAX = 128;                // pass 2 holds at most 128 block lists (n_vocab <= 262144)
+
+__device__ __forceinline__ unsigned long long kand_key(unsigned int u, int id) {
+    if ((u & 0x7fffffffu) == 0u) u = 0u;                         // -0 -> +0
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);               // float order -> unsigned order
+    return ((unsigned long long) u << 32) | (unsigned long long) (0xffffffffu - (unsigned int) id);
+}
+
+// the warp's top k of the PER keys each lane holds (k <= KAND_MAX); lane 0 writes out[0..k) in descending order (0 = fewer than k keys)
+template <int PER>
+__device__ __forceinline__ void kand_warp_top(unsigned long long (&v)[PER], int k, unsigned long long* out) {
+    const int lane = threadIdx.x & 31;
+    unsigned long long best = 0ull;
+    int bi = 0;
+#pragma unroll
+    for (int e = 0; e < PER; ++e) if (v[e] > best) { best = v[e]; bi = e; }
+    for (int r = 0; r < k; ++r) {
+        unsigned long long m = best;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const unsigned long long t = __shfl_xor_sync(0xffffffffu, m, o);
+            m = t > m ? t : m;
+        }
+        if (lane == 0) out[r] = m;
+        if (m != 0ull && best == m) {   // the one lane that holds it (keys are unique)
+#pragma unroll
+            for (int e = 0; e < PER; ++e) if (e == bi) v[e] = 0ull;
+            best = 0ull;
+            bi = 0;
+#pragma unroll
+            for (int e = 0; e < PER; ++e) if (v[e] > best) { best = v[e]; bi = e; }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) kand_part_kernel(const float* __restrict__ logits, int n_vocab, int k, unsigned long long* __restrict__ part, int32_t* __restrict__ nan_rows) {
+    __shared__ unsigned long long sm[8 * KAND_MAX];
+    const int row = blockIdx.y;
+    const unsigned int* l = (const unsigned int*) (logits + (size_t) row * n_vocab);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int base = blockIdx.x * KAND_CH + warp * 256;
+    unsigned long long v[8];
+    bool nan = false;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int id = base + e * 32 + lane;
+        v[e] = 0ull;
+        if (id < n_vocab) {
+            const unsigned int u = l[id];
+            nan |= (u & 0x7fffffffu) > 0x7f800000u;
+            v[e] = kand_key(u, id);
+        }
+    }
+    if (nan) nan_rows[row] = 1;
+    kand_warp_top<8>(v, k, sm + warp * KAND_MAX);
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long w[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const int s = e * 32 + lane;   // slot of sm: warp s / KAND_MAX, rank s % KAND_MAX
+            w[e] = (s & (KAND_MAX - 1)) < k ? sm[s] : 0ull;
+        }
+        kand_warp_top<16>(w, k, part + ((size_t) row * gridDim.x + blockIdx.x) * KAND_MAX);
+    }
+}
+
+__global__ void __launch_bounds__(1024) kand_final_kernel(const float* __restrict__ logits, int n_vocab, int nb, int k, const unsigned long long* __restrict__ part,
+                                                          int32_t* __restrict__ nan_rows, int32_t* __restrict__ out) {
+    __shared__ unsigned long long a[32 * KAND_MAX];
+    __shared__ unsigned long long b[8 * KAND_MAX];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const unsigned long long* p = part + (size_t) row * nb * KAND_MAX;
+    const int n_in = nb * KAND_MAX;
+    {
+        unsigned long long v[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int s = warp * 256 + e * 32 + lane;
+            v[e] = (s < n_in && (s & (KAND_MAX - 1)) < k) ? p[s] : 0ull;
+        }
+        kand_warp_top<8>(v, k, a + warp * KAND_MAX);
+    }
+    __syncthreads();
+    if (warp < 8) {
+        unsigned long long v[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int s = warp * 256 + e * 32 + lane;   // 4 lists of a per warp
+            v[e] = (s & (KAND_MAX - 1)) < k ? a[s] : 0ull;
+        }
+        kand_warp_top<8>(v, k, b + warp * KAND_MAX);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        unsigned long long v[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const int s = e * 32 + lane;
+            v[e] = (s & (KAND_MAX - 1)) < k ? b[s] : 0ull;
+        }
+        kand_warp_top<16>(v, k, a);
+    }
+    __syncthreads();
+    int32_t* o = out + (size_t) row * KAND_STRIDE;
+    if ((int) threadIdx.x < k) {
+        const unsigned long long key = a[threadIdx.x];
+        int32_t id = -1;
+        float val = -INFINITY;
+        if (key != 0ull) {
+            id = (int32_t) (0xffffffffu - (unsigned int) (key & 0xffffffffull));
+            val = logits[(size_t) row * n_vocab + id];
+        }
+        o[threadIdx.x] = id;
+        ((float*) o)[KAND_MAX + threadIdx.x] = val;
+    }
+    if (threadIdx.x == 0) {
+        o[2 * KAND_MAX] = nan_rows[row];
+        nan_rows[row] = 0;   // pass 1 of the next window starts clean
+    }
+}
+
+// V2f bundled head: one upload of [segments] into a device staging block, this kernel places the segments (int32 words)
+struct KopfSeg {
+    void* dst;
+    int32_t off;
+    int32_t n;
+};
+struct KopfArgs {
+    KopfSeg seg[5];
+};
+__global__ void kopf_scatter_kernel(const uint32_t* __restrict__ src, KopfArgs a) {
+    const KopfSeg sg = a.seg[blockIdx.y];
+    uint32_t* d = (uint32_t*) sg.dst;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < sg.n; i += gridDim.x * blockDim.x) d[i] = src[sg.off + i];
+}
+
+void k_gdn_transpose(const float* src, float* dst, cudaStream_t s) {
+    gdn_state_transpose_kernel<<<dim3(4, 4, HV), dim3(32, 8), 0, s>>>(src, dst);
+}
+void k_gdn_untranspose(const float* src, float* dst, cudaStream_t s) {
+    gdn_state_untranspose_kernel<<<dim3(4, 4, HV), dim3(32, 8), 0, s>>>(src, dst);
+}
+void k_kv_to_q8(const void* k, const void* v, int ncell, int8_t* kq, int8_t* vq, uint16_t* ks, uint16_t* vs, const int32_t* table, cudaStream_t s) {
+    if (ncell <= 0) return;
+    kv_f16_to_q8_kernel<<<dim3((unsigned) ncell, NKV, (unsigned) (HD / 64 * 2)), 64, 0, s>>>((const __half*) k, (const __half*) v, kq, vq, ks, vs, table, NKV, HD, 4);
+}
+void k_idx_raw(const void* src, long long ld, float* dst, long long n, cudaStream_t s) {
+    if (n <= 0) return;
+    idx_raw_f16_to_f32_kernel<<<(unsigned) ((n * ID + 255) / 256), 256, 0, s>>>((const __half*) src, ld, dst, n);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------- the shadow
+namespace fle_basalt {
+
+struct Qst {
+    int8_t *k_q = nullptr, *v_q = nullptr;
+    uint16_t *k_scale = nullptr, *v_scale = nullptr;
+    int32_t* page_table = nullptr;
+    float *idx_tail = nullptr, *idx_dead = nullptr, *idx_pooled = nullptr;
+    int32_t* idx_block_pos = nullptr;
+    float *w_raw = nullptr, *w_snap = nullptr;   // S4 window: raw indexer keys of the window rows [MT][128] and the tail snapshot [3][128] (the commit reads them)
+};
+
+struct Shadow {
+    int gpu = 0;
+    int64_t max_cells = 0, n_pages = 0, max_blocks = 0, cap = 0;
+    const Weights* W = nullptr;
+    K::QsaShapes S;
+    cudaStream_t cs = nullptr, qs[3] = {}, side = nullptr;
+    cudaEvent_t qev[5] = {}, ev_pair = nullptr, ev_join = nullptr;
+    cudaEvent_t ev_t0 = nullptr, ev_t1 = nullptr;   // S4: GPU time of the chain of a window
+    double ms_launch = 0, ms_gpu = 0;
+    int32_t* d_pos0 = nullptr;                      // S4: device word, position of the first row of the running step (read by the double-write kernels)
+    std::vector<int32_t> h_pos0;                    // host staging of it
+    // S4: the chain of a window of T rows as a CUDA graph (FLE_BASALT_GRAPH=0: off).  gstate: 0 never run, 1 run once (warm: lazy module loads are done), 2 graph ready, -1 capture failed
+    cudaGraphExec_t gexec[MT + 1] = {};
+    int gstate[MT + 1] = {};
+    bool use_graph = true;
+    const void* gsig[6] = {};                       // FLE cache pointers the graphs were captured with
+    uint64_t n_graph_launch = 0, n_graph_capture = 0;
+    bool explicit_apply = false;   // FLE_BASALT_EXPLICIT=1: the explicit apply after every layer (M2c check form) instead of the fused form
+
+    // arena
+    float* gdn = nullptr;          // 30 x GDN_FLOATS
+    int gi[NL], qi[NL];
+    Qst q[NL];
+    uint16_t* dummy = nullptr;
+    float* raw32 = nullptr;        // [max_cells][128] scratch of the indexer hand-over
+
+    // window buffers (shared by all layers: they run one after the other on cs)
+    float *R, *inj, *inj2, *inj3, *mixed, *mixed2, *mixed3, *lo, *rs, *xn, *bo, *z, *logits, *sh_g, *wts, *parts, *shared, *moe_out, *sh_gate, *sh_up;
+    float *qkv, *hh, *gate, *beta;
+    void *xq, *nat_xq, *scratch;
+    int32_t *ids, *plan;
+    uint32_t* plan_err;
+    long long capx, ptr_off;
+    float *qfull, *qcur, *kcur, *vcur, *idx_raw, *qidx, *scores, *attn, *attn32, *attn_scratch, *tail_snap;
+    int32_t *sel, *step, *pos;
+    float *emb, *ple_emb, *ple_hist, *ple_key, *ple_value, *ple_gate, *ple_gated, *ple_norm, *ple_conv;
+    void* ple_scratch;
+    float *head_mixed, *head_logits;
+    float* zero;
+    float* ple_snap;               // [MT][73728]
+    float* ple_win;                // 2*MT*D
+
+    int valid_pos = -1;            // position the arena is valid for (= number of tokens whose state it holds)
+    uint64_t n_handover = 0, n_step = 0, n_writeback = 0;
+    double ms_handover = 0, ms_step = 0, ms_writeback = 0;
+
+    // S2b
+    fle_basalt_cells fc{};         // FLE's cell pointers of the last hand-over (K/V/indexer rows are written there by the double write)
+    bool dbl = false;              // the running step writes the f16 cells of FLE as well
+    // S5: FLE's K/V and indexer caches are q8_0 (rows 544 / 272 bytes).  Then the arena holds no K/V: the attention reads FLE's q8_0 rows, kv_post
+    // writes the new rows straight into them (ggml's quantize rule), the indexer rows are written as q8_0.  Fixed by the first hand-over (the arena is made then).
+    bool fq8 = false;
+    int rot = 0;                   // S5: FLE's Hadamard rotation of the q8_0 cells (fle_basalt_cells::rot): bit 0 K and the query (256), bit 1 V and the output (64)
+    int cur_pos = 0;               // position of the running step
+    const void* dev_checked = nullptr;   // the last logits_dev pointer that was checked to be device memory of this GPU
+    std::vector<int32_t> hs, hp;   // step rows (host, reused)
+
+    // S4: windows of 2..8 rows (the verification window of the MTP draft, plus the rows FLE left pending)
+    int T = 1;                     // rows of the running step (1: in place as in S2b, 2..8: window, state written only by the commit)
+    float *wg_qkv = nullptr, *wg_hh = nullptr, *wg_gate = nullptr, *wg_beta = nullptr;   // per GDN layer: [MT][C], [MT][C], [MT][HV], [MT][HV]
+    int32_t *d_nkeep = nullptr, *d_cpos = nullptr;
+    float* ple_hist0 = nullptr;    // PLE history before the window (a commit with n_keep = 0 restores it)
+    int n_gdn = 0, n_qsa = 0;
+    int win_rows = 0;              // rows of the uncommitted window: GDN / conv / PLE state is the one BEFORE them, K/V and the indexer already hold them
+    int win_pos0 = 0;
+    K::GdnCommitLayers cga;
+    K::QsaCommitLayers cqa;
+    std::vector<int32_t> hcp, hnk;
+    uint64_t n_window = 0, n_commit = 0, n_commit_partial = 0;
+    // S6: a window that hits a wait_abort is rolled back and run again
+    uint64_t n_wait = 0;           // windows that hit a wait_abort (each rolled back)
+    uint64_t n_retry = 0;          // reruns after a rollback
+
+    // V2 (Marble): the MTP draft layer's own indexer state and input buffers (allocated at the first draft step)
+    Qst mq;
+    bool mq_ready = false;
+    float *mtp_en = nullptr, *mtp_hn = nullptr, *mtp_ye = nullptr, *mtp_yh = nullptr;
+    float* mtp_hin = nullptr;         // V2c: the rows' h input on the device [MT][8192]
+    float* mtp_lrow = nullptr;        // V2c: the step's logits row on the device [248320] (then copied to FLE's output tensor)
+    void* mtp_xq = nullptr;
+    uint64_t n_mtp = 0;
+    // V2c: the draft layer's indexer state across calls, like the main window: committed up to mq_valid (cells 0..mq_valid-1); a catch-up window of mq_win_rows rows at mq_win_pos0
+    // appended on top (snapshot of the tail before it in mq.w_snap, raw keys in mq.w_raw); or a chain of mq_chain_n draft steps from mq_chain_pos0 (snapshot in mq.w_snap)
+    int mq_valid = -1, mq_win_pos0 = -1, mq_win_rows = 0, mq_chain_pos0 = -1, mq_chain_n = 0;
+    int32_t* d_mcpos = nullptr;
+    std::vector<int32_t> hmcp;
+    const void* voc_w = nullptr;      // FLE's shortlist head fle_mtp_vocab_w (Q8_0 [n][2048], device, in place)
+    const int32_t* voc_ids = nullptr; // FLE's fle_mtp_vocab_ids (device, ascending token ids)
+    int voc_n = 0;
+    float* voc_logits = nullptr;      // [MT][voc_n]
+    uint8_t* voc_emb = nullptr;       // V2c-B: the shortlist's token_embd rows (Q8_0, [voc_n][2176]) on the device: the chain feeds its own tokens back without the host
+    int32_t* d_tok = nullptr;         // V2c-B: [8] token ids of the chain, [8..15] their shortlist rows
+    std::vector<int32_t> h_tok;
+    int32_t* d_chain_in = nullptr;    // V2c-B: step / pos / d_pos0 rows of the chain's later steps, uploaded once before the chain (then device copies, no host wait)
+    std::vector<int32_t> h_chain_in;
+    uint64_t n_mtp_catchup = 0, n_mtp_step = 0, n_mtp_rebuild = 0, n_mtp_commit = 0, n_mtp_chain = 0;
+    double ms_mtp_catchup = 0, ms_mtp_step = 0;
+    double ms_window = 0, ms_commit = 0;
+    // V2w (Marble, Pruefrunde, 14.12.2026): the commit of a window on its own low-priority stream, issued as soon as the host knows n_keep (the server's seq_rm right after the
+    // acceptance), so it runs beside the draft instead of in front of the next window (FLE_BASALT_COMMIT_NEBEN=1, default off; Basalt's verify/commit.cpp: the commit graph
+    // "trickles beside the draft").  Same kernels, same inputs: the committed state is bit-identical, only its place on the timeline moves.  Every entry that reads or
+    // writes the committed state joins it first (commit_join); the draft layer's steps touch none of it (own indexer state s.mq, own d_mcpos, scratch rows only).
+    cudaStream_t cm = nullptr;
+    cudaEvent_t ev_cfork = nullptr, ev_cjoin = nullptr;
+    bool commit_neben = false, cjoin_open = false;
+    uint64_t n_commit_neben = 0, n_cjoin = 0;
+    double ms_wsync = 0;           // V2w: host time of the device wait at the start of a window (the commit, when it ran in front of the window, sits in it)
+    // V2w, FLE_BASALT_PDL=1 (default off): the chain recorded as Basalt's verify window records it (verify/record_layer.cpp): programmatic dependent launch (pdl.hpp) for
+    // the hc reads, the mid chain and the router of the GDN layers' and every layer's FFN read, the read in front of a mid chain lets it in early (next_early), and the mid
+    // chains of one chain count their ordinal (mid_ord: only the first zeroes the hand-off counters, the others alternate the two sets) instead of a memset in front of
+    // each.  pdl_wait() in every such kernel keeps the bits of the plain launch; the QSA layers, the PLE rows, the experts, the combine and the head stay plain launches.
+    bool pdl = false;
+    bool pdl_run = false;          // set by run_step for its chain only (the MTP draft's ffn_part calls stay plain)
+    int mid_ord = 0;
+    // V2f: candidate lists of the output rows and the bundled head (allocated at the first window that asks for them)
+    unsigned long long* kand_part = nullptr;   // device [MT][KAND_NB_MAX][KAND_MAX]: the block lists of pass 1
+    int32_t* kand_nan = nullptr;               // device [MT]: a row held a NaN (pass 1 sets, pass 2 reads and clears)
+    int32_t* kand_out = nullptr;               // device [MT][KAND_STRIDE]
+    int32_t* kand_host = nullptr;              // pinned [MT][KAND_STRIDE]
+    uint32_t* kopf_dev = nullptr;              // device staging of the bundled head
+    uint32_t* kopf_host = nullptr;             // pinned staging of the bundled head
+    size_t kopf_words = 0;
+    uint64_t n_kand = 0, n_kopf = 0;
+
+    ~Shadow() {
+        cudaSetDevice(gpu);
+        auto fr = [](void* p) { if (p) cudaFree(p); };
+        fr(kand_part); fr(kand_nan); fr(kand_out); fr(kopf_dev);   // V2f
+        if (kand_host) cudaFreeHost(kand_host);
+        if (kopf_host) cudaFreeHost(kopf_host);
+        fr(gdn); fr(raw32); fr(dummy);
+        fr(wg_qkv); fr(wg_hh); fr(wg_gate); fr(wg_beta); fr(d_nkeep); fr(d_cpos); fr(ple_hist0); fr(d_pos0);
+        for (auto& g : gexec) if (g) cudaGraphExecDestroy(g);
+        for (auto& x : q) { fr(x.k_q); fr(x.v_q); fr(x.k_scale); fr(x.v_scale); fr(x.page_table); fr(x.idx_tail); fr(x.idx_dead); fr(x.idx_pooled); fr(x.idx_block_pos); fr(x.w_raw); fr(x.w_snap); }
+        fr(mq.idx_tail); fr(mq.idx_dead); fr(mq.idx_pooled); fr(mq.idx_block_pos); fr(mq.w_raw); fr(mq.w_snap);   // V2
+        fr(mtp_en); fr(mtp_hn); fr(mtp_ye); fr(mtp_yh); fr(mtp_xq); fr(d_mcpos); fr(voc_logits); fr(voc_emb); fr(d_tok); fr(d_chain_in); fr(mtp_hin); fr(mtp_lrow);
+        for (void* p : {(void*) R, (void*) inj, (void*) inj2, (void*) inj3, (void*) mixed, (void*) mixed2, (void*) mixed3, (void*) lo, (void*) rs, (void*) xn, (void*) bo,
+                        (void*) z, (void*) logits, (void*) sh_g, (void*) wts, (void*) parts, (void*) shared, (void*) moe_out, (void*) sh_gate, (void*) sh_up, (void*) qkv,
+                        (void*) hh, (void*) gate, (void*) beta, xq, nat_xq, scratch, (void*) ids, (void*) plan, (void*) plan_err, (void*) qfull, (void*) qcur, (void*) kcur,
+                        (void*) vcur, (void*) idx_raw, (void*) qidx, (void*) scores, (void*) attn, (void*) attn32, (void*) attn_scratch, (void*) tail_snap, (void*) sel,
+                        (void*) step, (void*) pos, (void*) emb, (void*) ple_emb, (void*) ple_hist, (void*) ple_key, (void*) ple_value, (void*) ple_gate, (void*) ple_gated,
+                        (void*) ple_norm, (void*) ple_conv, ple_scratch, (void*) head_mixed, (void*) head_logits, (void*) zero, (void*) ple_snap, (void*) ple_win})
+            fr(p);
+        for (cudaStream_t s : {cs, qs[0], qs[1], qs[2], side, cm}) if (s) cudaStreamDestroy(s);
+        for (cudaEvent_t e : {qev[0], qev[1], qev[2], qev[3], qev[4], ev_pair, ev_join, ev_t0, ev_t1, ev_cfork, ev_cjoin}) if (e) cudaEventDestroy(e);
+    }
+};
+
+void shadow_free(Shadow* s) { delete s; }
+
+}  // namespace fle_basalt
+
+namespace {
+
+// V2w: everything after this on cs waits for the window commit that runs on s.cm (no host wait; a no-op when no commit is open there)
+void commit_join(Shadow& s) {
+    if (!s.cjoin_open) return;
+    CK(cudaStreamWaitEvent(s.cs, s.ev_cjoin, 0));
+    s.cjoin_open = false;
+    ++s.n_cjoin;
+}
+
+Shadow* make_shadow(fle_basalt_ctx* ctx, bool fq8) {
+    std::unique_ptr<Shadow> up(new Shadow());
+    Shadow& s = *up;
+    s.gpu = ctx->gpu;
+    s.fq8 = fq8;
+    s.W = ctx->w;
+    CK(cudaSetDevice(s.gpu));
+    {
+        static bool done = false;
+        if (!done) {
+            K::hc_fused_init();
+            K::mid_chain_init();
+            done = true;
+        }
+    }
+    if (!K::hc_fused_supported()) throw std::runtime_error("hc_fused_supported() = false");
+    const Weights& W = *ctx->w;
+    if ((int) W.layers.size() != NL || W.head.w == nullptr || W.ple1.key_bf16 == nullptr) throw std::runtime_error("weights not built for the whole model (40 layers, head, PLE)");
+    s.explicit_apply = std::getenv("FLE_BASALT_EXPLICIT") != nullptr && std::strcmp(std::getenv("FLE_BASALT_EXPLICIT"), "0") != 0;
+
+    K::QsaShapes& Sh = s.S;
+    Sh.n_head = NH; Sh.n_head_kv = NKV; Sh.head_dim = HD; Sh.n_rot = 64; Sh.idx_n_head = IQ; Sh.idx_dim = ID; Sh.idx_block = 4; Sh.idx_top_k = 2048; Sh.page_size = 4;
+    int lo_prio = 0, hi_prio = 0;
+    CK(cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio));
+    CK(cudaStreamCreateWithPriority(&s.cs, cudaStreamNonBlocking, hi_prio));
+    for (auto& q : s.qs) CK(cudaStreamCreateWithPriority(&q, cudaStreamNonBlocking, hi_prio));
+    CK(cudaStreamCreateWithPriority(&s.side, cudaStreamNonBlocking, hi_prio));
+    for (auto& e : s.qev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&s.ev_pair, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&s.ev_join, cudaEventDisableTiming));
+    CK(cudaEventCreate(&s.ev_t0));
+    CK(cudaEventCreate(&s.ev_t1));
+    // V2w: the commit stream at the lowest priority (the draft's kernels on cs win the SMs; the commit's 32 grid-stride blocks fill what is left)
+    s.commit_neben = std::getenv("FLE_BASALT_COMMIT_NEBEN") != nullptr && std::strcmp(std::getenv("FLE_BASALT_COMMIT_NEBEN"), "0") != 0;
+    if (s.commit_neben) {
+        CK(cudaStreamCreateWithPriority(&s.cm, cudaStreamNonBlocking, lo_prio));
+        CK(cudaEventCreateWithFlags(&s.ev_cfork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&s.ev_cjoin, cudaEventDisableTiming));
+        std::fprintf(stderr, "fle-basalt: V2w commit beside the draft on (FLE_BASALT_COMMIT_NEBEN): window commits run on their own stream (priority %d)\n", lo_prio);
+    }
+    s.pdl = std::getenv("FLE_BASALT_PDL") != nullptr && std::strcmp(std::getenv("FLE_BASALT_PDL"), "0") != 0;
+    if (s.pdl) std::fprintf(stderr, "fle-basalt: V2w chain with programmatic dependent launch on (FLE_BASALT_PDL): hc reads, mid chains (ordinals), routers as in Basalt's verify window\n");
+
+    s.max_cells = ((ctx->n_cells + 7) / 4) * 4 + 8;
+    s.n_pages = s.max_cells / 4;
+    s.max_blocks = s.max_cells / Sh.idx_block + 2;
+    s.cap = K::qsa_selection_width(K::kTopkMaxCells, Sh);
+
+    s.R = dalloc_zero<float>(D * MT); s.inj = dalloc_zero<float>(HC * MT); s.inj2 = dalloc_zero<float>(HC * MT); s.inj3 = dalloc_zero<float>(HC * MT);
+    s.mixed = dalloc_zero<float>(N * MT); s.mixed2 = dalloc_zero<float>(N * MT); s.mixed3 = dalloc_zero<float>(N * MT);
+    s.lo = dalloc_zero<float>(LR * MT); s.rs = dalloc_zero<float>(HC * MT); s.xn = dalloc_zero<float>(D * MT); s.bo = dalloc_zero<float>(N * MT);
+    s.xq = dalloc_zero<uint8_t>((size_t) (4096 / 32) * 36 * MT + 4096);
+    s.z = dalloc_zero<float>(ZV * MT);
+    s.logits = dalloc_zero<float>(NE * MT); s.sh_g = dalloc_zero<float>(MT); s.wts = dalloc_zero<float>(KT * MT); s.ids = dalloc_zero<int32_t>(KT * MT);
+    s.capx = 8 * KT;
+    s.ptr_off = ((4 + (s.capx + 1) + 2 * s.capx) + 1) & ~1ll;
+    s.plan = dalloc_zero<int32_t>((size_t) (s.ptr_off + 4 * s.capx + (s.capx + 1) + 1) + 16);
+    s.plan_err = dalloc_zero<uint32_t>(16);
+    s.parts = dalloc_zero<float>((size_t) KT * N * MT); s.shared = dalloc_zero<float>(N * MT); s.moe_out = dalloc_zero<float>(N * MT);
+    s.sh_gate = dalloc_zero<float>(512 * MT); s.sh_up = dalloc_zero<float>(512 * MT);
+    s.nat_xq = dalloc_zero<uint8_t>((size_t) (N / 32) * 36 * MT);
+    size_t sc = 0;
+    for (const Layer& L : W.layers) sc = std::max(sc, (size_t) K::native_expert_scratch_bytes(L.experts.L, KT * MT));
+    s.scratch = dalloc_zero<uint8_t>(sc);
+    s.qfull = dalloc_zero<float>((size_t) NH * 2 * HD * MT); s.qcur = dalloc_zero<float>((size_t) NH * HD * MT);
+    s.kcur = dalloc_zero<float>((size_t) NKV * HD * MT); s.vcur = dalloc_zero<float>((size_t) NKV * HD * MT);
+    s.qidx = dalloc_zero<float>((size_t) IQ * ID * MT);
+    s.scores = dalloc_zero<float>((size_t) MT * s.max_blocks);
+    s.sel = dalloc_zero<int32_t>((size_t) MT * s.cap);
+    s.attn_scratch = dalloc_zero<float>((size_t) MT * K::qsa_decode_attn_scratch_floats(s.cap, Sh));
+    s.attn = dalloc_zero<float>((size_t) NH * HD * MT); s.attn32 = dalloc_zero<float>((size_t) NH * HD * MT);
+    s.step = dalloc_zero<int32_t>(MT * K::kStepCount);
+    s.pos = dalloc_zero<int32_t>((size_t) MT * (NH + NKV + IQ));
+    s.emb = dalloc_zero<float>(N * MT);
+    s.ple_emb = dalloc_zero<float>(N * MT); s.ple_hist = dalloc_zero<float>(PLE_HIST_FLOATS); s.ple_key = dalloc_zero<float>(D * MT); s.ple_value = dalloc_zero<float>(N * MT);
+    s.ple_snap = dalloc_zero<float>((size_t) PLE_HIST_FLOATS * MT); s.ple_win = dalloc_zero<float>((size_t) 2 * MT * D);
+    s.ple_gate = dalloc_zero<float>(HC); s.ple_gated = dalloc_zero<float>(D); s.ple_norm = dalloc_zero<float>(D); s.ple_conv = dalloc_zero<float>(D);
+    s.ple_scratch = dalloc_zero<uint8_t>(K::ple_block_scratch_bytes() + (size_t) K::native_q8_1_bytes(N, MT) + 4096);
+    s.zero = dalloc_zero<float>(N * MT); s.head_mixed = dalloc_zero<float>(N * MT); s.head_logits = dalloc_zero<float>((size_t) VOCAB * MT);
+    // GDN window buffers (T = 1 in place; shared by all layers) and the indexer window rows
+    s.qkv = dalloc_zero<float>((size_t) MT * C); s.hh = dalloc_zero<float>((size_t) MT * C);
+    s.gate = dalloc_zero<float>((size_t) MT * HV); s.beta = dalloc_zero<float>((size_t) MT * HV);
+    s.idx_raw = dalloc_zero<float>((size_t) ID * MT); s.tail_snap = dalloc_zero<float>(3 * ID);
+    s.raw32 = dalloc_zero<float>((size_t) s.max_cells * ID);
+    s.hs.assign((size_t) MT * K::kStepCount, 0);
+    s.hp.assign((size_t) MT * (NH + NKV + IQ), 0);
+
+    int n_gdn = 0, n_qsa = 0;
+    for (int il = 0; il < NL; ++il) {
+        s.gi[il] = W.layers[il].qsa ? -1 : n_gdn++;
+        s.qi[il] = W.layers[il].qsa ? n_qsa++ : -1;
+    }
+    s.gdn = dalloc_zero<float>(GDN_FLOATS * std::max(n_gdn, 1));
+    std::vector<int32_t> pt((size_t) s.n_pages);
+    for (size_t i = 0; i < pt.size(); ++i) pt[i] = (int32_t) i;
+    for (int il = 0; il < NL; ++il) {
+        if (!W.layers[il].qsa) continue;
+        Qst& st = s.q[il];
+        if (!s.fq8) {   // S5: with FLE's q8_0 cache the arena holds no K/V
+            st.k_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD); st.v_q = dalloc_zero<int8_t>((size_t) s.max_cells * NKV * HD);
+            st.k_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4); st.v_scale = dalloc_zero<uint16_t>((size_t) s.max_cells * NKV * 4);
+            st.page_table = dalloc_zero<int32_t>(s.n_pages);
+            CK(cudaMemcpy(st.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice));
+        }
+        st.idx_tail = dalloc_zero<float>(3 * ID); st.idx_dead = dalloc_zero<float>(ID);
+        st.idx_pooled = dalloc_zero<float>((size_t) (s.max_cells / 4 + 2) * ID); st.idx_block_pos = dalloc_zero<int32_t>(4);
+        st.w_raw = dalloc_zero<float>((size_t) ID * MT); st.w_snap = dalloc_zero<float>(3 * ID);
+    }
+    // S4: window buffers per GDN layer (the commit replays them), commit arguments
+    s.n_gdn = n_gdn; s.n_qsa = n_qsa;
+    s.wg_qkv = dalloc_zero<float>((size_t) MT * C * std::max(n_gdn, 1)); s.wg_hh = dalloc_zero<float>((size_t) MT * C * std::max(n_gdn, 1));
+    s.wg_gate = dalloc_zero<float>((size_t) MT * HV * std::max(n_gdn, 1)); s.wg_beta = dalloc_zero<float>((size_t) MT * HV * std::max(n_gdn, 1));
+    s.d_nkeep = dalloc_zero<int32_t>(4); s.d_cpos = dalloc_zero<int32_t>(MT);
+    s.ple_hist0 = dalloc_zero<float>(PLE_HIST_FLOATS);
+    s.d_pos0 = dalloc_zero<int32_t>(4);
+    s.h_pos0.assign(4, 0);
+    s.use_graph = std::getenv("FLE_BASALT_GRAPH") == nullptr || std::strcmp(std::getenv("FLE_BASALT_GRAPH"), "0") != 0;
+    s.hcp.assign(MT, -1); s.hnk.assign(1, 0);
+    {
+        K::GdnCommitLayers& g = s.cga;
+        g.state = s.gdn; g.h = s.wg_hh; g.qkv = s.wg_qkv; g.gate = s.wg_gate; g.beta = s.wg_beta;
+        g.state_stride = GDN_FLOATS; g.h_stride = (size_t) MT * C; g.gb_stride = (size_t) MT * HV;
+        g.C = C; g.h_k = HK; g.h_v = HV; g.n_layers = n_gdn; g.n_keep = s.d_nkeep;
+        K::QsaCommitLayers& a = s.cqa;
+        a.pos = s.d_cpos; a.rope_pos = nullptr; a.rope_stride = 0; a.epsilon = EPS; a.n_tok = 0; a.n_layers = n_qsa;
+        for (int il = 0; il < NL; ++il) {
+            if (!W.layers[il].qsa) continue;
+            const Qst& st = s.q[il];
+            K::QsaCommitLayer& q = a.layer[s.qi[il]];
+            q.raw = st.w_raw; q.tail_snap = st.w_snap; q.gamma = W.layers[il].ik_norm;
+            q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
+            q.max_cells = (int) s.max_cells; q.pooled_stride = ID;
+        }
+    }
+    CK(cudaDeviceSynchronize());
+    return up.release();
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the step (T = 1), after m2_full.cpp
+void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
+    const int mask = K::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
+    if ((mask & bit) && K::dense_tc_supported(type, n_in, n_out, w) && K::dense_tc_type_on(type)) K::dense_tc(type, w, xq, y, n_in, n_out, n, s);
+    else K::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
+}
+
+void apply_pending(Shadow& c, const HcHalf& W) {
+    K::HcFusedArgs h;
+    h.n_embd = N; h.T = c.T; h.R = c.R; h.R_out = c.R; h.apply = true; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
+    h.w_norm = W.norm;
+    h.w_down = (const uint16_t*) W.down.key; h.w_up = (const uint16_t*) W.up.key; h.w_inject = (const uint16_t*) W.inject.key;
+    h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj3; h.mixed = c.mixed3; h.xn = c.xn;
+    K::hc_fused_read(h, c.cs);
+}
+
+void gdn_mid(Shadow& c, const Layer& L, int il) {
+    const int T = c.T;
+    K::MidChainArgs ma;
+    ma.T = T; ma.xq = c.xq; ma.wq = L.wq; ma.wz = L.wz; ma.wo = L.wo;
+    ma.type_q = L.t_q; ma.type_z = L.t_z; ma.type_o = L.t_o;   // P3: FLE's types (checked against the mid chain's at build time)
+    K::DecRecArgs& ra = ma.rec;
+    // T = 1: in place (state and conv history are written by the step).  T > 1: a window with its own rows per layer, the commit replays them over the first n_keep rows
+    ra.state = c.gdn + GDN_FLOATS * c.gi[il]; ra.qkv = T > 1 ? c.wg_qkv + (size_t) MT * C * c.gi[il] : c.qkv; ra.conv_w = L.conv_w; ra.x = c.mixed;
+    ra.w_alpha = L.w_alpha; ra.w_beta = L.w_beta; ra.dt = L.dt; ra.ssm_a = L.ssm_a; ra.z = c.z; ra.gamma = L.gamma;
+    ra.h = T > 1 ? c.wg_hh + (size_t) MT * C * c.gi[il] : c.hh;
+    ra.gate = T > 1 ? c.wg_gate + (size_t) MT * HV * c.gi[il] : c.gate;
+    ra.beta = T > 1 ? c.wg_beta + (size_t) MT * HV * c.gi[il] : c.beta;
+    ra.yq = c.xq;
+    ra.C = C; ra.n_embd = N; ra.h_k = HK; ra.h_v = HV; ra.eps = EPS; ra.gate_act = K::GdnGate::Sigmoid;
+    ma.bo = c.bo; ma.out = K::mid_chain_out_exact(L.t_o, L.wo, ZV, N); ma.in_place = (T == 1); ma.ord = 0;
+    {
+        // V2w (FLE_BASALT_PDL): Basalt's record_layer: the ordinal within the chain (0 zeroes the counters with a memset, so its launch is plain), later ones are programmatic
+        // dependents of the hc read in front of them
+        if (c.pdl_run) ma.ord = c.mid_ord++;
+        K::PdlScope ps(c.pdl_run, ma.ord == 0);
+        K::mid_chain(ma, c.cs);
+    }
+    if (!ma.out) {
+        K::PdlScope po(false);   // V2w: a plain launch (the chain needs every SM until it ends)
+        if (K::dense_tc_supported(L.t_o, ZV, N, L.wo)) K::dense_tc(L.t_o, L.wo, c.xq, c.bo, ZV, N, T, c.cs);
+        else K::native_mmvq(L.t_o, L.wo, c.xq, c.bo, ZV, N, T, c.cs);
+    }
+}
+
+// V2: the cells a QSA layer reads and (double write) writes: FLE's cache rows of that layer.  For the 40 layers they come from the last hand-over (c.fc); the MTP
+// draft layer (V2) passes the draft context's rows.
+struct QsaCells {
+    const void *k = nullptr, *v = nullptr, *idx = nullptr;
+    long long kv_row_bytes = 0, idx_row_bytes = 0;
+    bool fq8 = false;
+    int rot = 0;
+    // V2c: the indexer raw keys and the tail snapshot go here instead of the defaults (T > 1: the layer's w_raw / w_snap, T = 1: the shared scratch); kv_only: only K/V and
+    // the indexer (no query, no selection, no attention, no output projection: the draft's catch-up rows, whose outputs nobody reads)
+    float* raw = nullptr;
+    float* snap = nullptr;
+    bool kv_only = false;
+};
+
+void qsa_mid_x(Shadow& c, const Layer& QA, const Qst& st, const QsaCells& cl, bool dbl);
+
+void qsa_mid(Shadow& c, const Layer& QA, int il) {
+    QsaCells cl;
+    cl.k = c.fc.k[il]; cl.v = c.fc.v[il]; cl.idx = c.fc.idx[il]; cl.kv_row_bytes = c.fc.kv_row_bytes; cl.idx_row_bytes = c.fc.idx_row_bytes; cl.fq8 = c.fq8; cl.rot = c.rot;
+    qsa_mid_x(c, QA, c.q[il], cl, c.dbl);
+}
+
+void qsa_mid_x(Shadow& c, const Layer& QA, const Qst& st, const QsaCells& cl, bool dbl) {
+    const int T = c.T;
+    const K::QsaShapes& S = c.S;
+    const K::RopeScaling& rs_ = K::rope_scaling();
+    cudaStream_t cs = c.cs;
+    float* const raw = cl.raw ? cl.raw : T > 1 ? st.w_raw : c.idx_raw;           // the indexer's raw keys of the window rows (the commit re-appends the kept ones)
+    float* const snap = cl.snap ? cl.snap : T > 1 ? st.w_snap : c.tail_snap;
+    const bool full = !cl.kv_only;
+    CK(cudaEventRecord(c.qev[0], cs));
+    for (cudaStream_t q : c.qs) CK(cudaStreamWaitEvent(q, c.qev[0], 0));
+    if (full) {
+        K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, QA.iq_proj, c.qidx, IQ * ID, N, IQ * ID, T, c.qs[1]);
+        K::QsaDecQPost qi;
+        qi.q_full = c.qfull; qi.qcur = c.qcur; qi.pos_q = c.pos; qi.q_norm = QA.q_norm; qi.q_idx = c.qidx;
+        qi.pos_i = c.pos + MT * (NH + NKV); qi.idx_q_norm = QA.iq_norm; qi.eps = EPS; qi.rot = false; qi.part = 2;
+        K::qsa_dec_q_post(qi, T, S, rs_, c.qs[1]);
+    }
+    CK(cudaEventRecord(c.qev[4], c.qs[1]));
+    if (QA.t_v == kBF16) K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, (const uint16_t*) QA.wv, c.vcur, NKV * HD, N, NKV * HD, T, c.qs[1]);   // P3: as the indexer
+    else dense_proj(32, QA.t_v, QA.wv, c.xq, c.vcur, N, NKV * HD, T, c.qs[1]);
+    CK(cudaEventRecord(c.qev[1], c.qs[1]));
+    auto kv_args = [&]() {
+        K::QsaDecKvPost kp;
+        kp.kcur = c.kcur; kp.vcur = c.vcur; kp.pos_k = c.pos + MT * NH; kp.k_norm = QA.k_norm; kp.steps = c.step;
+        if (cl.fq8) {   // S5: K/V straight into FLE's q8_0 rows (rows FLE left pending are skipped: d_pos0[1])
+            kp.k_fq8 = (uint8_t*) cl.k; kp.v_fq8 = (uint8_t*) cl.v; kp.fq8_row_bytes = cl.kv_row_bytes; kp.fq8_skip = c.d_pos0 + 1; kp.fq8_rot = cl.rot;
+        } else {
+            kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale; kp.page_table = st.page_table;
+        }
+        kp.idx_raw = raw; kp.idx_k_norm = QA.ik_norm;
+        kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = ID;
+        kp.block_pos = st.idx_block_pos; kp.tail_snap = snap;
+        kp.max_cells = (int) c.max_cells; kp.eps = EPS;
+        return kp;
+    };
+    K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, QA.ik_proj, raw, ID, N, ID, T, c.qs[2]);
+    {
+        K::QsaDecKvPost ia = kv_args();
+        ia.part = 2;
+        K::qsa_dec_kv_post(ia, T, S, rs_, c.qs[2]);
+    }
+    CK(cudaStreamWaitEvent(c.qs[2], c.qev[4], 0));
+    if (full) {
+        K::qsa_block_scores(st.idx_pooled, (int64_t) ID, st.idx_dead, c.qidx, c.step, T, c.max_blocks, S, c.scores, c.qs[2], -1, true);
+        K::qsa_block_topk(c.scores, c.step, T, c.max_blocks, c.cap, S, c.sel, c.qs[2]);
+    }
+    CK(cudaEventRecord(c.qev[2], c.qs[2]));
+    if (QA.t_k == kBF16) K::bf16_gemv_fp32_mmvf_multi(c.mixed, N, (const uint16_t*) QA.wk, c.kcur, NKV * HD, N, NKV * HD, T, c.qs[0]);   // P3: as the indexer
+    else dense_proj(32, QA.t_k, QA.wk, c.xq, c.kcur, N, NKV * HD, T, c.qs[0]);
+    CK(cudaStreamWaitEvent(c.qs[0], c.qev[1], 0));
+    {
+        K::QsaDecKvPost ka = kv_args();
+        ka.part = 1;
+        K::qsa_dec_kv_post(ka, T, S, rs_, c.qs[0]);
+    }
+    CK(cudaEventRecord(c.qev[3], c.qs[0]));
+    if (full) {
+        dense_proj(8, QA.t_q, QA.wq, c.xq, c.qfull, N, NH * 2 * HD, T, cs);
+        K::QsaDecQPost qp;
+        qp.q_full = c.qfull; qp.qcur = c.qcur; qp.pos_q = c.pos; qp.q_norm = QA.q_norm; qp.q_idx = c.qidx;
+        qp.pos_i = c.pos + MT * (NH + NKV); qp.idx_q_norm = QA.iq_norm; qp.eps = EPS; qp.rot = (cl.rot & 1) != 0; qp.part = 1;   // S5: the query rotated like FLE's K cells
+        K::qsa_dec_q_post(qp, T, S, rs_, cs);
+    }
+    CK(cudaStreamWaitEvent(cs, c.qev[3], 0));
+    CK(cudaStreamWaitEvent(cs, c.qev[2], 0));
+    if (dbl) {   // S2b: FLE's cells at the cell index = position get this token's f16 K/V, raw indexer key and (block closes) pooled key (S4: every row of the window).  The position is read
+                 // from the device word d_pos0, so the chain can be captured in a CUDA graph (only FLE's cache base pointers are baked in)
+        for (int t = 0; t < T; ++t) {
+            if (cl.fq8) {   // S5: K/V are already in FLE's q8_0 rows (kv_post); the indexer row as q8_0
+                fle_basalt_q8::idx_cell_write_q8(raw + (size_t) t * ID, st.idx_pooled, (void*) cl.idx, cl.idx_row_bytes, c.d_pos0, t, cs);
+                continue;
+            }
+            kv_cell_write_dev_kernel<<<2, 256, 0, cs>>>(c.kcur + (size_t) t * NKV * HD, c.vcur + (size_t) t * NKV * HD, (char*) cl.k, (char*) cl.v, cl.kv_row_bytes, c.d_pos0, t);
+            idx_cell_write_dev_kernel<<<1, ID, 0, cs>>>(raw + (size_t) t * ID, st.idx_pooled, (char*) cl.idx, cl.idx_row_bytes, c.d_pos0, t);
+        }
+        CK(cudaGetLastError());
+    }
+    if (!full) return;
+    {
+        K::QsaAttnPools pools;
+        if (cl.fq8) {   // S5: FLE's q8_0 rows (cell = position)
+            pools.k_fq8 = (const uint8_t*) cl.k; pools.v_fq8 = (const uint8_t*) cl.v; pools.fq8_row_bytes = cl.kv_row_bytes; pools.fq8_vrot = (cl.rot & 2) != 0;
+        }
+        pools.page_table = st.page_table;
+        pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale;
+        K::qsa_dec_attn(c.qcur, pools, c.sel, c.step, c.cap, S, c.attn_scratch, c.attn, T, cs, c.qfull, c.attn32, c.xq, nullptr);
+    }
+    dense_proj(16, QA.t_o, QA.wo, c.xq, c.bo, NH * HD, N, T, cs);
+}
+
+// Marble MoE (FLE_BASALT_MOE_CACHE=1, 14.12.2026): a layer whose experts live in FLE's MoE cache.  The router's ids are planned in two
+// steps: moe_stage_kernel gives each selected expert that has no slot (res[e] < 0) a slot of the group (CLOCK with second chance over the
+// group's slots; slots the layer reads stay), records it in the device mirror (res, own) and in the log for FLE's LRU; moe_stage_copy_kernel
+// copies those experts from the page-locked host tensors into their slots (the device reads host memory over the bus); resident_plan then
+// plans every entry as a hit.  The expert kernels read the same bytes as from a fully resident layer: the rows are those of Basalt with all
+// experts in VRAM (lossless), whichever slots they came from.
+struct MoeStageK {
+    int32_t* res;        // the layer's row of res_all
+    int32_t* res_all;
+    int32_t* own;
+    uint8_t* ref;
+    uint32_t* hand;
+    int32_t* copy_list;
+    int32_t* dlog;
+    uint32_t* dlog_n;
+    uint32_t log_cap;
+    int own_off, n_slots, grp, il;
+    // V5c, Basalt side (LOSSY): box == nullptr = off
+    uint8_t* box;
+    int32_t* res_plan;
+    uint32_t* hyb_ctr;
+    int32_t* hyb_ent;
+    const float* mixed;
+    int T, max_rows, max_ent;
+};
+
+__global__ void __launch_bounds__(256) moe_stage_kernel(const int32_t* __restrict__ ids, int n, MoeStageK a) {
+    __shared__ int s_sel[256];
+    __shared__ int s_n;
+    __shared__ int s_nc;
+    __shared__ uint8_t s_cpu[256];
+    const int e = threadIdx.x;
+    s_sel[e] = 0;
+    if (e == 0) {
+        s_n = 0;
+        s_nc = 0;
+    }
+    __syncthreads();
+    for (int j = e; j < n; j += blockDim.x) {
+        const int x = ids[j];
+        if (x >= 0 && x < 256) atomicAdd(&s_sel[x], 1);   // V5c: rows per expert (the staging only asks != 0)
+    }
+    __syncthreads();
+    const bool sel = s_sel[e] != 0;
+    const int r = sel ? a.res[e] : -1;
+    // V5c (LOSSY): a miss of at most max_rows rows (0 = any) is computed by FLE's CPU pool instead of being staged
+    const bool cpu = a.box != nullptr && sel && r < 0 && (a.max_rows == 0 || s_sel[e] <= a.max_rows);
+    if (sel && r >= 0) a.ref[a.own_off + r] = 1;   // a hit: second chance for its slot
+    __syncthreads();
+    if (sel && r < 0 && !cpu) {
+        const int key = a.il * 256 + e;
+        int got = -1;
+        for (int t = 0; t < 4 * a.n_slots && got < 0; ++t) {
+            const int s = (int) (atomicAdd(&a.hand[a.grp], 1u) % (unsigned) a.n_slots);
+            volatile uint8_t* rf = a.ref + a.own_off + s;
+            if (*rf) {
+                *rf = 0;
+                continue;
+            }
+            const int old = ((volatile int32_t*) a.own)[a.own_off + s];
+            if (old >= 0 && old / 256 == a.il && s_sel[old % 256]) continue;   // this layer reads it
+            if (atomicCAS(&a.own[a.own_off + s], old, key) != old) continue;
+            got = s;
+            if (old >= 0) a.res_all[old] = -1;   // its expert (an earlier layer of this window, or one not selected now) is a miss from now on
+        }
+        // 15.12.2026: a linear pass when the CLOCK found nothing.  The hand is shared by all miss threads (atomicAdd), so one thread sees
+        // only every k-th slot; with a small group (65 slots for up to 64 selected experts) its 4 x n_slots tries can all land on protected
+        // slots.  This pass ignores the second chance: it takes the first slot that no selected expert of this layer owns.  A slot it skips
+        // or loses (CAS) stays protected until the window ends, so finding none means all n_slots are protected by at most 63 others:
+        // impossible with n_slots >= 64 (checked at init).  The CLOCK result is unchanged whenever it found a slot.
+        for (int s = 0; s < a.n_slots && got < 0; ++s) {
+            const int old = ((volatile int32_t*) a.own)[a.own_off + s];
+            if (old >= 0 && old / 256 == a.il && s_sel[old % 256]) continue;   // this layer reads it
+            if (atomicCAS(&a.own[a.own_off + s], old, key) != old) continue;
+            got = s;
+            if (old >= 0) a.res_all[old] = -1;
+        }
+        if (got >= 0) {
+            a.res[e] = got;
+            a.ref[a.own_off + got] = 1;
+            const int m = atomicAdd(&s_n, 1);
+            a.copy_list[1 + 2 * m] = e;
+            a.copy_list[2 + 2 * m] = got;
+            const uint32_t q = atomicAdd(&a.dlog_n[0], 1u);
+            if (q < a.log_cap) {
+                a.dlog[2 * q] = key;
+                a.dlog[2 * q + 1] = a.own_off + got;
+            } else {
+                atomicOr(&a.dlog_n[1], 1u);
+            }
+        } else {
+            atomicAdd(&a.dlog_n[2], 1u);   // no slot: res[e] stays -1, resident_plan empties the plan and sets plan_err
+        }
+    }
+    __syncthreads();
+    if (e == 0) a.copy_list[0] = s_n;
+    if (a.box == nullptr) return;
+    // V5c: the plan's view of res (-2 = CPU), the job's entries and the layer's expert input rows into the box, then seq_post
+    a.res_plan[e] = cpu ? -2 : a.res[e];
+    s_cpu[e] = cpu ? 1 : 0;
+    __syncthreads();
+    int32_t* b_ent = (int32_t*) (a.box + FLE_BASALT_MOEHYBRID_HDR);
+    int32_t* b_eid = b_ent + a.max_ent;
+    float4* b_x = (float4*) (b_eid + a.max_ent);
+    for (int j = e; j < n; j += blockDim.x) {
+        const int x = ids[j];
+        if (x >= 0 && x < 256 && s_cpu[x]) {
+            const int m = atomicAdd(&s_nc, 1);
+            b_ent[m] = j;
+            b_eid[m] = x;
+            a.hyb_ent[m] = j;
+        }
+    }
+    __syncthreads();
+    const int nc = s_nc;
+    if (nc > 0) {
+        const float4* src = (const float4*) a.mixed;
+        for (int i = e; i < a.T * (N / 4); i += blockDim.x) b_x[i] = src[i];
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (e == 0) {
+        if (nc > 0) {
+            auto* hb = (fle_basalt_moehybrid_box*) a.box;
+            hb->il = (uint32_t) a.il;
+            hb->n_tok = (uint32_t) a.T;
+            hb->n_ent = (uint32_t) nc;
+            __threadfence_system();
+            const uint32_t job = a.hyb_ctr[0] + 1u;
+            a.hyb_ctr[0] = job;
+            a.hyb_ctr[1] = job;
+            a.hyb_ctr[2] = (uint32_t) nc;
+            hb->seq_post = job;
+            __threadfence_system();
+        } else {
+            a.hyb_ctr[1] = 0u;
+        }
+    }
+}
+
+// V5c, Basalt side: wait for FLE's CPU pool (bounded) and copy its rows into the entries' rows of `parts`, before the combine
+__global__ void moe_hybrid_join_kernel(const uint8_t* box, const uint32_t* __restrict__ ctr, const int32_t* __restrict__ ent, const float* out_rows,
+                                       float* __restrict__ parts, uint32_t* plan_err, unsigned long long timeout_ns) {
+    const uint32_t job = ctr[1];
+    if (job == 0u) return;
+    __shared__ int s_ok;
+    if (threadIdx.x == 0) {
+        const auto* hb = (const fle_basalt_moehybrid_box*) box;
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        int ok = 1;
+        while ((int32_t) (hb->seq_done - job) < 0) {
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > timeout_ns) {
+                ok = 0;
+                break;
+            }
+            __nanosleep(256);
+        }
+        if (!ok) {
+            *(volatile uint32_t*) plan_err = 3u;   // FLE stops: the CPU pool did not answer
+            __threadfence_system();
+        }
+        __threadfence();
+        s_ok = ok;
+    }
+    __syncthreads();
+    if (!s_ok) return;
+    const int nc = (int) ctr[2];
+    for (int q = blockIdx.x; q < nc; q += gridDim.x) {
+        float4* dst = (float4*) (parts + (size_t) ent[q] * N);
+        const float4* src = (const float4*) (out_rows + (size_t) q * N);
+        for (int i = threadIdx.x; i < N / 4; i += blockDim.x) dst[i] = __ldcv(src + i);
+    }
+}
+
+// V5c: resident_plan without the CPU entries (res_plan[e] == -2): they get no entry of the plan
+__global__ void __launch_bounds__(K::kResidentPlanMax) resident_plan_cpu_kernel(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
+                                                                                const uint8_t* cache_base, long long blob, int32_t* pl, long long capx,
+                                                                                uint32_t* plan_err) {
+    K::resident_plan_block<true>((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, nullptr, blob, pl, capx, nullptr, 0u, plan_err);
+}
+
+__global__ void moe_stage_copy_kernel(const int32_t* __restrict__ copy_list, const uint8_t* hg, const uint8_t* hu, const uint8_t* hd, uint8_t* bg,
+                                      uint8_t* bu, uint8_t* bd, unsigned long long sg, unsigned long long sd) {
+    const unsigned long long n = (unsigned long long) copy_list[0];
+    const unsigned long long ug = sg / 16, ud = sd / 16, per = 2 * ug + ud, total = n * per;
+    for (unsigned long long i = (unsigned long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (unsigned long long) gridDim.x * blockDim.x) {
+        const unsigned long long m = i / per;
+        unsigned long long w = i - m * per;
+        const unsigned long long e = (unsigned long long) copy_list[1 + 2 * m], s = (unsigned long long) copy_list[2 + 2 * m];
+        const uint4* src;
+        uint4* dst;
+        if (w < ug) {
+            src = (const uint4*) (hg + e * sg) + w;
+            dst = (uint4*) (bg + s * sg) + w;
+        } else if (w < 2 * ug) {
+            w -= ug;
+            src = (const uint4*) (hu + e * sg) + w;
+            dst = (uint4*) (bu + s * sg) + w;
+        } else {
+            w -= 2 * ug;
+            src = (const uint4*) (hd + e * sd) + w;
+            dst = (uint4*) (bd + s * sd) + w;
+        }
+        *dst = *src;
+    }
+}
+
+// Marble MoE, LOSSY ("Cache-Bias", FLE 1.2.x g_cache_bias / FLE_MOE_CACHE_BIAS_LAYERS): the experts that have a slot get `bias` added to
+// their softmax probability for the selection only; the weights are the unbiased probabilities of the selected experts, renormalised
+// (norm = true).  Fewer misses, other routing: KLD gate +0.0017 per text.  One block of 256 threads per token.
+__global__ void __launch_bounds__(256) moe_bias_route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wts,
+                                                             const int32_t* __restrict__ res, float bias, int k) {
+    __shared__ float s_v[256];
+    __shared__ int s_i[256];
+    __shared__ float s_p[256];
+    __shared__ int s_sel[KT];
+    const int t = blockIdx.x, e = threadIdx.x;
+    const float x = logits[(size_t) t * 256 + e];
+    s_v[e] = x;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (e < o) s_v[e] = fmaxf(s_v[e], s_v[e + o]);
+        __syncthreads();
+    }
+    const float m = s_v[0];
+    __syncthreads();
+    const float ex = expf(x - m);
+    s_v[e] = ex;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (e < o) s_v[e] += s_v[e + o];
+        __syncthreads();
+    }
+    const float p = ex / s_v[0];
+    s_p[e] = p;
+    float score = p + (res[e] >= 0 ? bias : 0.0f);
+    __syncthreads();
+    for (int r = 0; r < k; ++r) {
+        s_v[e] = score;
+        s_i[e] = e;
+        __syncthreads();
+        for (int o = 128; o > 0; o >>= 1) {
+            if (e < o) {
+                const float a = s_v[e], b = s_v[e + o];
+                if (b > a || (b == a && s_i[e + o] < s_i[e])) { s_v[e] = b; s_i[e] = s_i[e + o]; }
+            }
+            __syncthreads();
+        }
+        if (e == 0) s_sel[r] = s_i[0];
+        __syncthreads();
+        if (e == s_sel[r]) score = -INFINITY;
+        __syncthreads();
+    }
+    if (e == 0) {
+        float sum = 0.0f;
+        for (int r = 0; r < k; ++r) sum += s_p[s_sel[r]];
+        for (int r = 0; r < k; ++r) {
+            ids[(size_t) t * k + r] = s_sel[r];
+            wts[(size_t) t * k + r] = s_p[s_sel[r]] / sum;
+        }
+    }
+}
+
+// FLE_BASALT_MOE_CACHE_BIAS=<x> (global) and FLE_BASALT_MOE_CACHE_BIAS_LAYERS="lo-hi:x,..." (per layer range, as FLE 1.2.x): 0 = off (lossless path)
+float moe_cache_bias(int il) {
+    static const std::vector<std::pair<std::pair<int, int>, float>> table = [] {
+        std::vector<std::pair<std::pair<int, int>, float>> t;
+        const char* e = std::getenv("FLE_BASALT_MOE_CACHE_BIAS_LAYERS");
+        if (e == nullptr || *e == 0) return t;
+        std::string s(e);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t end = s.find(',', pos);
+            if (end == std::string::npos) end = s.size();
+            const std::string item = s.substr(pos, end - pos);
+            const size_t colon = item.find(':');
+            if (colon != std::string::npos) {
+                const std::string range = item.substr(0, colon);
+                const size_t dash = range.find('-');
+                const int lo = std::atoi(range.c_str());
+                const int hi = dash == std::string::npos ? lo : std::atoi(range.c_str() + dash + 1);
+                t.push_back({{lo, hi}, (float) std::atof(item.c_str() + colon + 1)});
+            }
+            pos = end + 1;
+        }
+        return t;
+    }();
+    static const float global = std::getenv("FLE_BASALT_MOE_CACHE_BIAS") != nullptr ? (float) std::atof(std::getenv("FLE_BASALT_MOE_CACHE_BIAS")) : 0.0f;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        if (global > 0.0f || !table.empty())
+            std::fprintf(stderr, "fle-basalt moe-cache: LOSSY cache bias on (FLE_BASALT_MOE_CACHE_BIAS=%g, %zu layer ranges): cached experts get the bonus on their probability for the selection\n", global,
+                         table.size());
+    }
+    for (const auto& r : table)
+        if (il >= r.first.first && il <= r.first.second) return r.second;
+    return global;
+}
+
+// the plan of a cached layer: route, stage the misses, copy them, plan every entry as resident (same ids / weights / plan as native_router_plan)
+void moe_cached_plan(Shadow& c, const Layer& L, const MoeStage& S, cudaStream_t cs) {
+    const Experts& E = L.experts;
+    const int T = c.T;
+    const float bias = moe_cache_bias(L.il);
+    if (bias > 0.0f) {
+        moe_bias_route_kernel<<<T, 256, 0, cs>>>(c.logits, c.ids, c.wts, E.res, bias, KT);
+        CK(cudaGetLastError());
+    } else {
+        K::native_router_multi(c.logits, c.ids, c.wts, T, NE, KT, cs, true);
+    }
+    MoeStageK a;
+    a.res = E.res; a.res_all = S.res_all; a.own = S.own; a.ref = S.ref; a.hand = S.hand; a.copy_list = S.copy_list;
+    a.dlog = S.dlog; a.dlog_n = S.dlog_n; a.log_cap = S.log_cap;
+    a.own_off = E.own_off; a.n_slots = E.n_slots; a.grp = E.grp; a.il = L.il;
+    a.box = S.box_dev; a.res_plan = S.res_plan; a.hyb_ctr = S.hyb_ctr; a.hyb_ent = S.hyb_ent; a.mixed = c.mixed2; a.T = T;
+    a.max_rows = S.hyb_max_rows; a.max_ent = S.hyb_max_ent;
+    moe_stage_kernel<<<1, 256, 0, cs>>>(c.ids, T * KT, a);
+    CK(cudaGetLastError());
+    static const int copy_blocks = std::getenv("FLE_BASALT_MOE_CACHE_BLOCKS") != nullptr ? std::max(1, std::atoi(std::getenv("FLE_BASALT_MOE_CACHE_BLOCKS"))) : 64;
+    moe_stage_copy_kernel<<<copy_blocks, 256, 0, cs>>>(S.copy_list, E.hg, E.hu, E.hd, const_cast<uint8_t*>(E.gate), const_cast<uint8_t*>(E.up),
+                                                       const_cast<uint8_t*>(E.down), (unsigned long long) E.g_stride, (unsigned long long) E.d_stride);
+    CK(cudaGetLastError());
+    if (S.box_dev != nullptr) {   // V5c: the CPU entries get no entry of the plan; moe_hybrid_join fills their rows
+        resident_plan_cpu_kernel<<<1, K::kResidentPlanMax, 0, cs>>>(c.ids, T * KT, KT, S.res_plan, NE, E.gate, (long long) E.g_stride, c.plan, c.capx,
+                                                                    c.plan_err);
+        CK(cudaGetLastError());
+        return;
+    }
+    K::resident_plan(c.ids, T * KT, KT, E.res, NE, E.gate, nullptr, (long long) E.g_stride, c.plan, c.capx, nullptr, 0, cs, c.plan_err);
+}
+
+// V5c: the rows FLE's CPU pool computed for this layer, into `parts` before the combine (nothing when the layer had no CPU entry)
+void moe_hybrid_join(Shadow& c, const MoeStage& S, cudaStream_t cs) {
+    const float* out = (const float*) (S.box_dev + FLE_BASALT_MOEHYBRID_HDR + 8ull * S.hyb_max_ent + 4ull * N * S.hyb_max_tok);
+    moe_hybrid_join_kernel<<<8, 256, 0, cs>>>(S.box_dev, S.hyb_ctr, S.hyb_ent, out, c.parts, c.plan_err, S.hyb_timeout_ns);
+    CK(cudaGetLastError());
+}
+
+void ffn_part(Shadow& c, const Layer& L, bool combine) {
+    cudaStream_t cs = c.cs;
+    const int T = c.T;
+    {
+        // V2w (FLE_BASALT_PDL): Basalt's record_layer: the FFN read after the out projection's kernel, the router pair and the plan after it, all programmatic dependents; the
+        // read lets the pair in early.  In a QSA layer the read's first launch stays plain (FLE's QSA middle is not Basalt's verify QSA: what precedes it is not pinned down)
+        K::PdlScope ps(c.pdl_run, L.qsa);
+        {
+            K::HcFusedArgs h;
+            h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = true;
+            h.bo_prev = c.bo; h.inj_prev = c.inj;
+            h.w_norm = L.ffn.norm;
+            h.w_down = (const uint16_t*) L.ffn.down.key; h.w_up = (const uint16_t*) L.ffn.up.key; h.w_inject = (const uint16_t*) L.ffn.inject.key;
+            h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj2; h.mixed = c.mixed2; h.xn = c.xn;
+            h.next_early = c.pdl_run;
+            K::hc_fused_read(h, cs);
+        }
+        K::bf16_gemv_fp32_mmvf_pair(c.mixed2, N, L.router, c.logits, NE, NE, L.shexp_gate, c.sh_g, 1, 1, N, T, cs);
+        CK(cudaEventRecord(c.ev_pair, cs));   // no node on cs (the fork of the side stream)
+        if (L.experts.stage) {
+            // Marble MoE (FLE_BASALT_MOE_CACHE): router and resident plan of moe_cached_plan take the scope like native_router_plan
+            // (launch_pdl kernels wait with pdl_wait); its own staging kernels launch the plain way
+            moe_cached_plan(c, L, c.W->stage, cs);
+        } else {
+            K::ResidentPlanArgs pa;
+            pa.res = L.experts.res; pa.n_expert = NE; pa.cache_base = L.experts.gate; pa.slot_off = L.experts.slot_off;
+            pa.blob = (long long) L.experts.g_stride; pa.plan = c.plan; pa.capx = c.capx; pa.plan_err = c.plan_err;
+            K::native_router_plan(c.logits, c.ids, c.wts, T, NE, KT, true, pa, cs);
+        }
+    }
+    CK(cudaStreamWaitEvent(c.side, c.ev_pair, 0));
+    K::shared_expert_multi(T, c.mixed2, L.shexp, nullptr, c.sh_gate, c.sh_up, c.sh_g, c.shared, N, 512, c.side, nullptr);
+    CK(cudaEventRecord(c.ev_join, c.side));
+    K::quantize_q8_1_rows(c.mixed2, T, N, c.nat_xq, cs);
+    {
+        const int32_t* p_counts = c.plan;
+        const int32_t* p_start = c.plan + 4;
+        const int32_t* p_dst = p_start + c.capx + 1;
+        const int32_t* p_tok = p_dst + c.capx;
+        const unsigned long long* p_ptr = (const unsigned long long*) (c.plan + c.ptr_off);
+        K::native_expert_grouped(L.experts.L, p_ptr, p_start, p_counts, p_dst, p_tok, KT * T, KT * T, c.nat_xq, c.scratch, c.parts, cs, 0);
+    }
+    if (L.experts.stage && c.W->stage.box_dev != nullptr) moe_hybrid_join(c, c.W->stage, cs);   // V5c (LOSSY): rows of the CPU entries
+    CK(cudaStreamWaitEvent(cs, c.ev_join, 0));
+    if (combine) K::native_moe_combine_multi(c.parts, c.wts, c.shared, c.moe_out, N, KT, T, cs);
+}
+
+// FLE (Basalt-Port S4b, 10.12.2026): Diagnose FLE_BASALT_DIAG_TAP=PFAD (Standard aus; nur mit FLE_BASALT_GRAPH=0, sonst ausgeschaltet).  Schreibt fuer die ersten
+// FLE_BASALT_DIAG_CALLS (Standard 3) Aufrufe von run_step je Schicht Zwischenwerte der ZEILE 0 (rohe Bytes) nach PFAD: Satz = int32 call, T, il, nbytes, namelen; name; Daten.
+// Zweck: den Rechenweg T = 1 und das Fenster T >= 2 mit gleichem Zustand (erster Aufruf nach der Uebergabe) Bit fuer Bit vergleichen und die erste abweichende Stelle finden.
+struct DiagTap {
+    bool init = false, on = false;
+    FILE* f = nullptr;
+    int n_call = -1, max_calls = 3;
+};
+DiagTap g_tap;
+
+void tap_begin(const Shadow& c) {
+    if (!g_tap.init) {
+        g_tap.init = true;
+        const char* p = std::getenv("FLE_BASALT_DIAG_TAP");
+        if (p != nullptr && *p != 0) {
+            if (c.use_graph) {
+                std::fprintf(stderr, "fle-basalt: FLE_BASALT_DIAG_TAP needs FLE_BASALT_GRAPH=0; tap off\n");
+            } else {
+                g_tap.f = std::fopen(p, "wb");
+                g_tap.on = g_tap.f != nullptr;
+                if (std::getenv("FLE_BASALT_DIAG_CALLS") != nullptr) g_tap.max_calls = std::atoi(std::getenv("FLE_BASALT_DIAG_CALLS"));
+            }
+        }
+    }
+    ++g_tap.n_call;
+}
+
+void tap(const Shadow& c, int il, const char* name, const void* p, size_t bytes) {
+    if (!g_tap.on || g_tap.n_call >= g_tap.max_calls) return;
+    CK(cudaStreamSynchronize(c.cs));
+    CK(cudaStreamSynchronize(c.side));
+    for (cudaStream_t q : c.qs) CK(cudaStreamSynchronize(q));
+    std::vector<char> h(bytes);
+    CK(cudaMemcpy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+    const int32_t head[5] = {g_tap.n_call, c.T, il, (int32_t) bytes, (int32_t) std::strlen(name)};
+    std::fwrite(head, 4, 5, g_tap.f);
+    std::fwrite(name, 1, head[4], g_tap.f);
+    std::fwrite(h.data(), 1, bytes, g_tap.f);
+    std::fflush(g_tap.f);
+}
+
+void run_step(Shadow& c) {
+    const Weights& W = *c.W;
+    cudaStream_t cs = c.cs;
+    const int T = c.T;
+    tap_begin(c);
+    // FLE (Basalt-Port S4b, 10.12.2026): Diagnose FLE_BASALT_DIAG_T1WIN=MASKE (Standard 0 = aus): T = 1 rechnet Teile des Fensterwegs.  Bit 1: PLE ueber die Fensterkerne (native_ple_window mit einer Zeile)
+    // statt apply_pending + ple_block; Bit 2: der Combine der Experten getrennt (native_moe_combine_multi) statt im naechsten hc_fused_read.
+    static const int dg = std::getenv("FLE_BASALT_DIAG_T1WIN") != nullptr ? std::atoi(std::getenv("FLE_BASALT_DIAG_T1WIN")) : 0;
+    const bool expl = c.explicit_apply && T == 1;   // the explicit apply is a T = 1 check form; windows always use the fused form
+    // V2w (FLE_BASALT_PDL): only the plain chain form (no explicit apply, no T = 1 diagnosis mask, no tap); the mid chains count from 0 in every chain (graph)
+    c.pdl_run = c.pdl && !expl && dg == 0 && !g_tap.on;
+    c.mid_ord = 0;
+    K::broadcast_streams(c.emb, c.R, N, HC, T, cs);
+    tap(c, -1, "R0", c.R, (size_t) D * 4);
+    bool pending = false;
+    for (int il = 0; il < NL; ++il) {
+        const Layer& L = W.layers[il];
+        if (il == 1 && T == 1 && !(dg & 1)) {   // PLE on R after layer 0 (explicit apply), the result replaces R
+            if (pending) { apply_pending(c, W.layers[0].attn); pending = false; }
+            K::PleOut po;
+            po.gate = c.ple_gate; po.gated = c.ple_gated; po.normalized = c.ple_norm; po.conv = c.ple_conv; po.result = c.R;
+            po.key = c.ple_key; po.value = c.ple_value;
+            K::ple_block(c.ple_emb, c.R, c.ple_hist, W.ple1, po, c.ple_scratch, cs);
+            K::ple_history_advance(c.ple_hist, c.ple_norm, cs);
+        } else if (il == 1) {   // PLE window (T rows): layer 0's pending write is applied inside native_ple_window; the history advances over all rows, hist_snap keeps the state after each
+            K::ple_key_rows(c.ple_emb, T, W.ple1, c.ple_key, c.ple_scratch, cs);
+            K::bf16_gemv_fp32_mmvf_multi(c.ple_emb, N, W.ple1.value_bf16, c.ple_value, N, N, N, T, cs);
+            static const bool win_old = std::getenv("FLE_BASALT_WINPLE") != nullptr && std::strcmp(std::getenv("FLE_BASALT_WINPLE"), "1") == 0;
+            if (T == 1 || win_old) {
+                K::PleWindowArgs pa;
+                pa.R = c.R; pa.block_out = c.moe_out; pa.inject = c.inj2; pa.key = c.ple_key; pa.value = c.ple_value;
+                pa.history = c.ple_hist; pa.hist_snap = c.ple_snap; pa.scratch = c.ple_win; pa.T = T;
+                K::native_ple_window(pa, W.ple1, cs);
+            } else {
+                // FLE (Basalt-Port S4b, 10.12.2026): the rows' PLE on the T = 1 arithmetic.  native_ple_window (pending write and postops in its own two launches) differs from the T = 1 step
+                // (apply_pending, then ple_block = the same projections and native_ple_postops) in the last bits of every window row, which the 40 layers amplify (S4b: the layer-by-layer taps of a T = 1
+                // step and of window row 0 are bit-identical everywhere else).  So: the pending write of all rows as apply_pending does it (one hc_fused launch, per row the T = 1 arithmetic), the projections
+                // batched (bitwise per row as in ple_block, see ple_key_rows), then per row native_ple_postops (ple_block_projected) on that row, the history advance and the copy of the advanced history.
+                apply_pending(c, W.layers[0].attn);
+                for (int t = 0; t < T; ++t) {
+                    K::PleOut po;
+                    po.gate = c.ple_gate; po.gated = c.ple_gated; po.normalized = c.ple_norm; po.conv = c.ple_conv; po.result = c.R + (size_t) t * D;
+                    K::ple_block_projected(c.ple_key + (size_t) t * D, c.ple_value + (size_t) t * N, c.R + (size_t) t * D, c.ple_hist, W.ple1, po, c.ple_scratch, cs);
+                    K::ple_history_advance(c.ple_hist, c.ple_norm, cs);
+                    CK(cudaMemcpyAsync(c.ple_snap + (size_t) t * PLE_HIST_FLOATS, c.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, cs));
+                }
+            }
+            pending = false;
+        }
+        {
+            // V2w (FLE_BASALT_PDL): the read follows a combine, a copy or a wait: its first launch is plain (Basalt: PdlScope(pdl, !after_kernel)); in a GDN layer it lets the mid
+            // chain in early (its first pair tiles are issued by the time the read ends)
+            K::PdlScope ps(c.pdl_run, true);
+            K::HcFusedArgs h;
+            h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending;
+            h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
+            if (pending && !expl && T == 1 && !(dg & 2)) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+            h.w_norm = L.attn.norm;
+            h.w_down = (const uint16_t*) L.attn.down.key; h.w_up = (const uint16_t*) L.attn.up.key; h.w_inject = (const uint16_t*) L.attn.inject.key;
+            h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.inject_out = c.inj; h.mixed = c.mixed; h.xn = c.xn; h.xq = c.xq;
+            h.next_early = c.pdl_run && !L.qsa;
+            K::hc_fused_read(h, cs);
+        }
+        pending = false;
+        tap(c, il, "mixed", c.mixed, (size_t) N * 4);
+        if (L.qsa) qsa_mid(c, L, il);
+        else gdn_mid(c, L, il);
+        tap(c, il, "bo", c.bo, (size_t) N * 4);
+        const bool combine = expl || il == 0 || T > 1 || (dg & 2) != 0;   // T = 1: the next read forms the combine from the parts (c_parts); windows combine in the layer
+        ffn_part(c, L, combine);
+        tap(c, il, "mixed2", c.mixed2, (size_t) N * 4);
+        tap(c, il, "router", c.logits, (size_t) NE * 4);
+        tap(c, il, "ids", c.ids, (size_t) KT * 4);
+        tap(c, il, "wts", c.wts, (size_t) KT * 4);
+        tap(c, il, "shared", c.shared, (size_t) N * 4);
+        tap(c, il, "parts", c.parts, (size_t) KT * N * 4);
+        pending = true;
+        if (expl) { apply_pending(c, L.attn); pending = false; }
+    }
+    {
+        K::HcFusedArgs h;
+        h.n_embd = N; h.T = T; h.R = c.R; h.R_out = c.R; h.apply = pending; h.bo_prev = c.moe_out; h.inj_prev = c.inj2;
+        if (pending && T == 1 && !(dg & 2)) { h.c_parts = c.parts; h.c_w = c.wts; h.c_shared = c.shared; h.c_k = KT; }
+        h.w_norm = W.head.hc.norm;
+        h.w_down = (const uint16_t*) W.head.hc.down.key; h.w_up = (const uint16_t*) W.head.hc.up.key;
+        h.eps = EPS; h.lo = c.lo; h.rs = c.rs; h.mixed = c.head_mixed; h.xn = c.xn;
+        K::hc_fused_read(h, cs);
+    }
+    K::native_quantize_q8_1(c.head_mixed, c.xq, N, T, cs);
+    K::native_mmvq(W.head.t_out, W.head.w, c.xq, c.head_logits, N, VOCAB, T, cs);   // P3: FLE's type (Q8_0 on the production quant)
+    c.pdl_run = false;   // V2w: nothing outside the chain launches with the attribute
+    tap(c, NL, "head_mixed", c.head_mixed, (size_t) N * 4);
+    tap(c, NL, "head_logits", c.head_logits, (size_t) VOCAB * 4);
+}
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+thread_local std::string g_err;
+
+int fail(const std::string& s) {
+    g_err = s;
+    set_last_error(s);
+    return FLE_BASALT_E_CUDA;
+}
+int fail_code(int code, const std::string& s) {   // S6: a failure the host can recover from (FLE_BASALT_E_WAIT)
+    g_err = s;
+    set_last_error(s);
+    return code;
+}
+
+}  // namespace
+
+namespace {
+// Diagnostic (FLE_BASALT_CHECKPOOL=1): Basalt's pooled keys of the closed blocks (built from the raw keys at the hand-over) against the pooled keys FLE's own graph wrote
+// (second half of the last cell of each block, f16).  S2b writes Basalt's pooled key into that place when a block closes, so the two must be the same quantity.
+void pool_diag(Shadow& s, const fle_basalt_cells& cells, int pos) {
+    const int nb = pos / 4;
+    double worst_abs = 0, worst_ref = 0, sum_d2 = 0, sum_r2 = 0;
+    for (int il = 0; il < NL; ++il) {
+        if (!s.W->layers[il].qsa) continue;
+        std::vector<float> bp((size_t) nb * ID);
+        CK(cudaMemcpy(bp.data(), s.q[il].idx_pooled, bp.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<__half> fp((size_t) nb * ID);
+        CK(cudaMemcpy2D(fp.data(), ID * 2, (const char*) cells.idx[il] + 3 * (size_t) cells.idx_row_bytes + ID * 2, 4 * (size_t) cells.idx_row_bytes, ID * 2, (size_t) nb, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < bp.size(); ++i) {
+            const double f = __half2float(fp[i]), b = bp[i];
+            worst_abs = std::max(worst_abs, std::fabs(f - b));
+            worst_ref = std::max(worst_ref, std::fabs(f));
+            sum_d2 += (f - b) * (f - b);
+            sum_r2 += f * f;
+        }
+    }
+    std::fprintf(stderr, "fle-basalt: pooled-key check at position %d (%d blocks x 10 layers): max |FLE - Basalt| = %.5f (max |FLE| = %.3f), relative L2 = %.3e\n", pos, nb, worst_abs, worst_ref,
+                 std::sqrt(sum_d2 / std::max(sum_r2, 1e-30)));
+}
+}  // namespace
+
+FLE_BASALT_EXPORT int fle_basalt_shadow_handover(fle_basalt_ctx* ctx, const fle_basalt_cells* cells) {
+    if (ctx == nullptr || ctx->w == nullptr || cells == nullptr || cells->pos < 0) return FLE_BASALT_E_ARG;
+    try {
+        // S5: the cache format from the row strides: f16 (K/V 1024, indexer 512 bytes) or q8_0 (544, 272), the same for both
+        const int64_t kv_f16 = (int64_t) NKV * HD * 2, kv_q8 = (int64_t) NKV * HD / 32 * 34, ix_f16 = (int64_t) 2 * ID * 2, ix_q8 = (int64_t) 2 * ID / 32 * 34;
+        const bool cq8 = cells->kv_row_bytes == kv_q8;
+        if (!(cells->kv_row_bytes == kv_f16 && cells->idx_row_bytes == ix_f16) && !(cq8 && cells->idx_row_bytes == ix_q8))
+            return fail("handover: K/V and indexer cell rows are neither f16 (1024 / 512 bytes) nor q8_0 (544 / 272 bytes): " + std::to_string(cells->kv_row_bytes) + " / " +
+                        std::to_string(cells->idx_row_bytes));
+        if (ctx->sh == nullptr) {
+            size_t f0 = 0, f1 = 0, tot = 0;
+            CK(cudaSetDevice(ctx->gpu));
+            cudaMemGetInfo(&f0, &tot);
+            ctx->sh = make_shadow(ctx, cq8);
+            cudaMemGetInfo(&f1, &tot);
+            std::fprintf(stderr, "fle-basalt: arena and window buffers for %lld cells (%s): %.1f MiB device memory\n", (long long) ctx->n_cells,
+                         cq8 ? "FLE's q8_0 K/V shared, no K/V in the arena" : "int8-64 K/V in the arena", ((double) f0 - (double) f1) / 1048576.0);
+        }
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        commit_join(s);   // V2w: a commit still running beside the draft is ordered before the hand-over's writes
+        if (cq8 != s.fq8) return fail("handover: the cache format changed since the arena was made");
+        if ((cells->rot & ~3) != 0 || (!cq8 && cells->rot != 0)) return fail("handover: unknown K/V rotation " + std::to_string(cells->rot));
+        if (s.n_handover > 0 && cells->rot != s.rot) return fail("handover: the K/V rotation changed since the first hand-over");
+        s.rot = cells->rot;   // read by the chain (the graphs were captured with it)
+        if (cells->pos + 1 > s.max_cells) return fail("handover: position " + std::to_string(cells->pos) + " exceeds the arena (" + std::to_string(s.max_cells) + " cells)");
+        const double t0 = now_ms();
+        const int pos = cells->pos;
+        const Weights& W = *s.W;
+        for (int il = 0; il < NL; ++il) {
+            if (!W.layers[il].qsa) {
+                if (cells->s[il] == nullptr || cells->r[il] == nullptr) return fail("handover: GDN row missing, layer " + std::to_string(il));
+                float* st = s.gdn + GDN_FLOATS * s.gi[il];
+                k_gdn_transpose((const float*) cells->s[il], st, s.cs);
+                if (cells->replay) k_hist_from_replay(cells->r[il], st + GDN_S_FLOATS, C, 3, s.cs);
+                else CK(cudaMemcpyAsync(st + GDN_S_FLOATS, cells->r[il], (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
+            } else {
+                if (cells->k[il] == nullptr || cells->v[il] == nullptr || cells->idx[il] == nullptr) return fail("handover: QSA cells missing, layer " + std::to_string(il));
+                Qst& q = s.q[il];
+                if (!s.fq8) k_kv_to_q8(cells->k[il], cells->v[il], pos, q.k_q, q.v_q, q.k_scale, q.v_scale, q.page_table, s.cs);   // S5: q8_0 is read in place
+                // indexer state is rebuilt from the raw keys of cells 0..pos-1
+                CK(cudaMemsetAsync(q.idx_tail, 0, 3 * ID * 4, s.cs));
+                CK(cudaMemsetAsync(q.idx_dead, 0, ID * 4, s.cs));
+                CK(cudaMemsetAsync(q.idx_pooled, 0, (size_t) (s.max_cells / 4 + 2) * ID * 4, s.cs));
+                CK(cudaMemsetAsync(q.idx_block_pos, 0, 16, s.cs));
+                if (pos > 0) {
+                    if (s.fq8) fle_basalt_q8::idx_raw_q8(cells->idx[il], cells->idx_row_bytes, s.raw32, pos, s.cs);
+                    else k_idx_raw(cells->idx[il], cells->idx_row_bytes / 2, s.raw32, pos, s.cs);
+                    const K::QsaIndexerBuffers ib{q.idx_tail, q.idx_dead, q.idx_pooled, ID, q.idx_block_pos};
+                    K::native_qsa_indexer_append_batch(s.raw32, pos, 0, 0, W.layers[il].ik_norm, EPS, ib, s.S, s.max_cells, K::rope_scaling(), s.cs);
+                }
+            }
+        }
+        if (cells->ple_hist == nullptr) return fail("handover: PLE history missing");
+        if (cells->replay) k_hist_from_replay(cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS / 9, 9, s.cs);
+        else CK(cudaMemcpyAsync(s.ple_hist, cells->ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        s.valid_pos = pos;
+        s.win_rows = 0;
+        s.fc = *cells;
+        ++s.n_handover;
+        s.ms_handover += now_ms() - t0;
+        if (!s.fq8 && pos >= 8 && std::getenv("FLE_BASALT_CHECKPOOL") != nullptr && s.n_handover <= 3) pool_diag(s, *cells, pos);
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        return fail(std::string("handover: ") + e.what());
+    }
+}
+
+namespace {
+
+// One decode step T = 1.  replace == false: S2a shadow (logits to the host buffer, the arena is spent afterwards).  replace == true: S2b (the arena stays valid for pos + 1,
+// the logits go to a device pointer when given, FLE's f16 cells are written as well).
+int do_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a, bool replace) {
+    if (ctx == nullptr || ctx->sh == nullptr || a == nullptr || a->embd == nullptr || a->ple_embd == nullptr) return FLE_BASALT_E_ARG;
+    if (a->logits == nullptr && a->logits_dev == nullptr && !replace) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        commit_join(s);   // V2w
+        if (a->pos != s.valid_pos) return fail("step: the arena holds the state for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
+        if (a->n_vocab != VOCAB) return fail("step: n_vocab " + std::to_string(a->n_vocab) + " != 248320");
+        if (!replace && s.fq8) return fail("step: the shadow step needs f16 caches (with FLE's q8_0 cache it would write FLE's cells)");
+        if (replace && (a->pos + 1 > s.max_cells)) return fail("step: position " + std::to_string(a->pos) + " exceeds the arena");
+        if (replace && a->logits_dev != nullptr && a->logits_dev != s.dev_checked) {
+            cudaPointerAttributes at{};
+            CK(cudaPointerGetAttributes(&at, a->logits_dev));
+            if (at.type != cudaMemoryTypeDevice || at.device != s.gpu) return fail("step: logits_dev is not device memory of the library's GPU");
+            s.dev_checked = a->logits_dev;
+        }
+        const double t0 = now_ms();
+        // step rows (T = 1): the position of the token (host vectors are members, the copies from pageable memory are staged before the call returns)
+        std::fill(s.hs.begin(), s.hs.end(), 0);
+        std::fill(s.hp.begin(), s.hp.end(), 0);
+        K::qsa_step_fill(s.hs.data(), a->pos, s.S);
+        for (int h = 0; h < NH; ++h) s.hp[(size_t) h] = a->pos;
+        for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + h] = a->pos;
+        for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + h] = a->pos;
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.emb, a->embd, N * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.ple_emb, a->ple_embd, N * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));   // the host rows (embd, ple_embd) belong to the caller: pinned or not, they are free after this call
+        if (s.win_rows != 0) return fail("step: an uncommitted window is open");
+        s.dbl = replace;
+        s.cur_pos = a->pos;
+        s.T = 1;
+        s.h_pos0[0] = a->pos;
+        s.h_pos0[1] = 0;
+        CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, s.cs));
+        stage_mirror(*ctx->w, s.cs);   // Marble MoE: FLE's slot maps, if its own graph changed them
+        run_step(s);
+        s.dbl = false;
+        if (replace && a->logits_dev != nullptr) CK(cudaMemcpyAsync(a->logits_dev, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToDevice, s.cs));
+        else if (a->logits != nullptr) CK(cudaMemcpyAsync(a->logits, s.head_logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        uint32_t perr = 0;
+        CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
+        a->plan_err = (int32_t) perr;
+        if (stage_report(*ctx->w) != 0 && a->plan_err == 0) a->plan_err = 2;   // Marble MoE: a miss found no slot
+        if (replace && !s.fq8 && s.n_step < 3 && std::getenv("FLE_BASALT_CHECKKV") != nullptr) {
+            // the double write against Basalt's own int8 row of the same position: FLE's f16 cell must equal the dequantized pool row up to the int8 rounding (< 1 %)
+            for (int il : {3, 39}) {
+                const Qst& q = s.q[il];
+                const int pg = a->pos / 4, ps = a->pos % 4;
+                std::vector<__half> fk(512), fv(512);
+                CK(cudaMemcpy(fk.data(), (const char*) s.fc.k[il] + (size_t) a->pos * (size_t) s.fc.kv_row_bytes, 1024, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(fv.data(), (const char*) s.fc.v[il] + (size_t) a->pos * (size_t) s.fc.kv_row_bytes, 1024, cudaMemcpyDeviceToHost));
+                double dk = 0, nk = 0, dv = 0, nv = 0;
+                for (int h = 0; h < NKV; ++h) {
+                    const size_t row = ((size_t) pg * NKV + h) * 4 + ps;
+                    std::vector<int8_t> kq(256), vq(256);
+                    uint16_t ksc[4], vsc[4];
+                    CK(cudaMemcpy(kq.data(), q.k_q + row * 256, 256, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(vq.data(), q.v_q + row * 256, 256, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(ksc, q.k_scale + row * 4, 8, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(vsc, q.v_scale + row * 4, 8, cudaMemcpyDeviceToHost));
+                    for (int e = 0; e < 256; ++e) {
+                        const float kd = (float) kq[e] * __half2float(__ushort_as_half(ksc[e / 64])), vd = (float) vq[e] * __half2float(__ushort_as_half(vsc[e / 64]));
+                        const float kf = __half2float(fk[h * 256 + e]), vf = __half2float(fv[h * 256 + e]);
+                        dk += (double) (kd - kf) * (kd - kf); nk += (double) kf * kf;
+                        dv += (double) (vd - vf) * (vd - vf); nv += (double) vf * vf;
+                    }
+                }
+                std::fprintf(stderr, "fle-basalt: double-write check at position %d, layer %d: FLE f16 cell vs Basalt int8 row: K rel. L2 %.3e, V rel. L2 %.3e\n", a->pos, il,
+                             std::sqrt(dk / std::max(nk, 1e-30)), std::sqrt(dv / std::max(nv, 1e-30)));
+            }
+        }
+        s.valid_pos = replace ? a->pos + 1 : -1;   // replace: the arena holds the state after this token; shadow: it holds Basalt's own step, the next one needs a new hand-over
+        ++s.n_step;
+        a->ms_step = now_ms() - t0;
+        s.ms_step += a->ms_step;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) ctx->sh->valid_pos = -1;
+        return fail(std::string("step: ") + e.what());
+    }
+}
+
+}  // namespace
+
+FLE_BASALT_EXPORT int fle_basalt_shadow_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a) { return do_step(ctx, a, false); }
+FLE_BASALT_EXPORT int fle_basalt_replace_step(fle_basalt_ctx* ctx, fle_basalt_step_args* a) { return do_step(ctx, a, true); }
+
+// S2b write-back: Basalt's arena -> FLE's recurrent row (GDN state transposed back, conv history, PLE history of layer 1).  K/V and the indexer need nothing:
+// FLE's f16 cells were written at every step.  Afterwards FLE owns the state again and the arena is no longer valid.
+FLE_BASALT_EXPORT int fle_basalt_replace_writeback(fle_basalt_ctx* ctx, const fle_basalt_cells* cells) {
+    if (ctx == nullptr || ctx->sh == nullptr || cells == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        commit_join(s);   // V2w: the write-back reads the committed state
+        if (s.valid_pos < 0) return fail("write-back: the arena holds no state");
+        if (s.win_rows != 0) return fail("write-back: an uncommitted window is open (commit first)");
+        const double t0 = now_ms();
+        const Weights& W = *s.W;
+        for (int il = 0; il < NL; ++il) {
+            if (W.layers[il].qsa) continue;
+            if (cells->s[il] == nullptr || cells->r[il] == nullptr) return fail("write-back: GDN row missing, layer " + std::to_string(il));
+            const float* st = s.gdn + GDN_FLOATS * s.gi[il];
+            k_gdn_untranspose(st, (float*) cells->s[il], s.cs);
+            if (cells->replay) k_hist_to_replay(st + GDN_S_FLOATS, (void*) cells->r[il], C, 3, s.cs);
+            else CK(cudaMemcpyAsync((void*) cells->r[il], st + GDN_S_FLOATS, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice, s.cs));
+        }
+        if (cells->ple_hist == nullptr) return fail("write-back: PLE history missing");
+        if (cells->replay) k_hist_to_replay(s.ple_hist, (void*) cells->ple_hist, PLE_HIST_FLOATS / 9, 9, s.cs);
+        else CK(cudaMemcpyAsync((void*) cells->ple_hist, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        s.valid_pos = -1;
+        ++s.n_writeback;
+        s.ms_writeback += now_ms() - t0;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        return fail(std::string("write-back: ") + e.what());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- S4: windows (the verification window of the MTP draft)
+// fle_basalt_window_run: n_rows = 1..8 rows of ONE sequence from the arena's valid position.  n_rows = 1 is the in-place step of S2b.  n_rows > 1 is a window:
+// GDN state / conv history / PLE history are NOT advanced (the window rows are kept per layer), K/V pools, the indexer (with its tail snapshot) and FLE's f16 cells are written
+// for every row, logits and h rows come out for the rows n_out0 .. n_rows-1.  The window stays open until fle_basalt_window_commit(n_keep) replays the first n_keep rows into the state.
+FLE_BASALT_EXPORT int fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_window_step_args* a) {
+    if (ctx == nullptr || ctx->sh == nullptr || a == nullptr || a->embd == nullptr || a->ple_embd == nullptr || a->logits_dev == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        const int T = a->n_rows;
+        if (T < 1 || T > MT || a->n_out0 < 0 || a->n_out0 >= T) return FLE_BASALT_E_ARG;
+        if (a->pos != s.valid_pos) return fail("window: the arena holds the state for position " + std::to_string(s.valid_pos) + ", not " + std::to_string(a->pos));
+        if (s.win_rows != 0) return fail("window: the previous window is not committed");
+        if (a->n_vocab != VOCAB) return fail("window: n_vocab " + std::to_string(a->n_vocab) + " != 248320");
+        if (a->pos + T > s.max_cells) return fail("window: position " + std::to_string(a->pos) + " + " + std::to_string(T) + " exceeds the arena");
+        if (a->logits_dev != s.dev_checked) {
+            cudaPointerAttributes at{};
+            CK(cudaPointerGetAttributes(&at, a->logits_dev));
+            if (at.type != cudaMemoryTypeDevice || at.device != s.gpu) return fail("window: logits_dev is not device memory of the library's GPU");
+            s.dev_checked = a->logits_dev;
+        }
+        // V2f: candidate lists (n_cand) and the bundled head (kopf); both 0 = the window as in API 8
+        a->cand = nullptr;
+        a->cand_stride = 0;
+        if (a->n_cand < 0 || a->n_cand > KAND_MAX || (a->kopf != 0 && a->kopf != 1)) return FLE_BASALT_E_ARG;
+        constexpr int kand_nb = (VOCAB + KAND_CH - 1) / KAND_CH;
+        static_assert(kand_nb <= KAND_NB_MAX, "pass 2 of the candidate lists holds at most KAND_NB_MAX block lists");
+        const int kand_k = a->n_cand;
+        if (kand_k > 0 && s.kand_out == nullptr) {
+            s.kand_part = dalloc_zero<unsigned long long>((size_t) MT * KAND_NB_MAX * KAND_MAX);
+            s.kand_nan = dalloc_zero<int32_t>(MT);
+            s.kand_out = dalloc_zero<int32_t>((size_t) MT * KAND_STRIDE);
+            CK(cudaHostAlloc((void**) &s.kand_host, (size_t) MT * KAND_STRIDE * 4, cudaHostAllocDefault));
+        }
+        const bool kopf = a->kopf == 1;
+        if (kopf && s.kopf_host == nullptr) {
+            s.kopf_words = s.hs.size() + s.hp.size() + 2 * (size_t) MT * N + 2;
+            CK(cudaHostAlloc((void**) &s.kopf_host, (s.kopf_words + 4) * 4, cudaHostAllocDefault));   // + the plan word read back after the chain
+            s.kopf_dev = dalloc_zero<uint32_t>(s.kopf_words);
+        }
+        const double t0 = now_ms();
+        commit_join(s);   // V2w: the commit of the previous window (beside the draft) comes before this chain (the device wait below covers it too)
+        // every earlier kernel of the process (FLE's contexts, the draft) is done: mid_chain / hc_fused need all CTAs resident at once
+        CK(cudaDeviceSynchronize());
+        s.ms_wsync += now_ms() - t0;
+        std::fill(s.hs.begin(), s.hs.end(), 0);
+        std::fill(s.hp.begin(), s.hp.end(), 0);
+        for (int t = 0; t < T; ++t) {
+            K::qsa_step_fill(s.hs.data() + (size_t) t * K::kStepCount, a->pos + t, s.S);
+            for (int h = 0; h < NH; ++h) s.hp[(size_t) t * NH + h] = a->pos + t;
+            for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + (size_t) t * NKV + h] = a->pos + t;
+            for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + (size_t) t * IQ + h] = a->pos + t;
+        }
+        if (kopf) {
+            // V2f bundled head: the same words as the four uploads below plus the position word, staged on the host (pinned, the library's own) and sent in ONE copy; a scatter
+            // kernel puts them where the four copies would.  The caller's rows are copied here on the host, so no wait is needed before the launch (the staging is only reused
+            // by the next window_run, which starts after this one returned).  The first runs of a row count (plain run, graph capture) keep the old wait.
+            const size_t w_step = s.hs.size(), w_pos = s.hp.size(), w_rows = (size_t) T * N;
+            const size_t o_pos = w_step, o_emb = o_pos + w_pos, o_ple = o_emb + w_rows, o_p0 = o_ple + w_rows, used = o_p0 + 2;
+            uint32_t* h = s.kopf_host;
+            std::memcpy(h, s.hs.data(), w_step * 4);
+            std::memcpy(h + o_pos, s.hp.data(), w_pos * 4);
+            std::memcpy(h + o_emb, a->embd, w_rows * 4);
+            std::memcpy(h + o_ple, a->ple_embd, w_rows * 4);
+            h[o_p0] = (uint32_t) a->pos;
+            h[o_p0 + 1] = (uint32_t) a->n_out0;
+            CK(cudaMemcpyAsync(s.kopf_dev, h, used * 4, cudaMemcpyHostToDevice, s.cs));
+            KopfArgs ka{};
+            ka.seg[0] = KopfSeg{(void*) s.step, 0, (int32_t) w_step};
+            ka.seg[1] = KopfSeg{(void*) s.pos, (int32_t) o_pos, (int32_t) w_pos};
+            ka.seg[2] = KopfSeg{(void*) s.emb, (int32_t) o_emb, (int32_t) w_rows};
+            ka.seg[3] = KopfSeg{(void*) s.ple_emb, (int32_t) o_ple, (int32_t) w_rows};
+            ka.seg[4] = KopfSeg{(void*) s.d_pos0, (int32_t) o_p0, 2};
+            kopf_scatter_kernel<<<dim3(8, 5), 256, 0, s.cs>>>(s.kopf_dev, ka);
+            CK(cudaGetLastError());
+            if (T > 1) CK(cudaMemcpyAsync(s.ple_hist0, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+            ++s.n_kopf;   // the wait before a plain run or a capture follows right before the chain (below)
+        } else {
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.emb, a->embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, s.cs));
+        CK(cudaMemcpyAsync(s.ple_emb, a->ple_embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, s.cs));
+        if (T > 1) CK(cudaMemcpyAsync(s.ple_hist0, s.ple_hist, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, s.cs));
+        CK(cudaStreamSynchronize(s.cs));
+        }
+        s.dbl = true;
+        s.cur_pos = a->pos;
+        s.T = T;
+        // test aid: FLE_BASALT_TEST_HOG=<ms> before run number _AT (default 0, runs = windows + T = 1 steps + wait_aborts), again every _EVERY runs; T = 1 steps only with _T1=1
+        const long long hog_run = (long long) (s.n_window + s.n_step + s.n_wait);
+        const long long hog_at = std::getenv("FLE_BASALT_TEST_HOG_AT") != nullptr ? std::atoll(std::getenv("FLE_BASALT_TEST_HOG_AT")) : 0;
+        const long long hog_every = std::getenv("FLE_BASALT_TEST_HOG_EVERY") != nullptr ? std::atoll(std::getenv("FLE_BASALT_TEST_HOG_EVERY")) : 0;
+        if (std::getenv("FLE_BASALT_TEST_HOG") != nullptr && (T > 1 || std::getenv("FLE_BASALT_TEST_HOG_T1") != nullptr) &&
+            (hog_run == hog_at || (hog_every > 0 && hog_run > hog_at && (hog_run - hog_at) % hog_every == 0))) {
+            const double hog_ms = std::atof(std::getenv("FLE_BASALT_TEST_HOG"));
+            const int n_hog = std::getenv("FLE_BASALT_TEST_HOG_SMS") != nullptr ? std::atoi(std::getenv("FLE_BASALT_TEST_HOG_SMS")) : 20;
+            cudaStream_t hs_ = nullptr;
+            CK(cudaStreamCreateWithFlags(&hs_, cudaStreamNonBlocking));
+            CK(cudaFuncSetAttribute(hog_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+            hog_kernel<<<n_hog, 1024, 98304, hs_>>>((unsigned long long) (hog_ms * 1.0e6));
+            CK(cudaGetLastError());
+            CK(cudaStreamDestroy(hs_));   // released once the kernel is done
+            std::fprintf(stderr, "fle-basalt: TEST: a kernel holds %d SMs for %.0f ms, run %lld (T = %d) starts now\n", n_hog, hog_ms, hog_run, T);
+        }
+        // S6: a window that hits a wait_abort (a CTA got no SM within the bound) is rolled back with the commit path (n_keep = 0: indexer from the tail snapshots, PLE history
+        // from ple_hist0; GDN state and conv history are not advanced by a window) and run again once the device is idle, up to FLE_BASALT_WAIT_RETRY times (default 3).
+        // The rerun is the same deterministic chain, so its rows are bit-identical to an undisturbed run.  A T = 1 step advances the state in place: a wait_abort there stays fatal.
+        static const int max_retry = std::getenv("FLE_BASALT_WAIT_RETRY") != nullptr ? std::max(0, std::atoi(std::getenv("FLE_BASALT_WAIT_RETRY"))) : 3;
+        // Marble MoE: FLE's slot maps, if its own graph changed them (outside the graph; a rerun after wait_abort finds its staged experts as hits)
+        stage_mirror(*ctx->w, s.cs);
+        for (int attempt = 0;; ++attempt) {
+        s.dbl = true;
+        s.T = T;
+        const double t_launch0 = now_ms();
+        s.h_pos0[0] = a->pos;
+        s.h_pos0[1] = a->n_out0;   // the double write skips the rows before it (FLE's own cells of the pending rows stay)
+        if (!kopf || attempt > 0) CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, s.cs));   // V2f: in the bundled head of the first attempt
+        CK(cudaEventRecord(s.ev_t0, s.cs));
+        {
+            // the chain as a CUDA graph per row count: the first window of a row count runs plain (lazy module loads), the second one is captured and launched, later ones launch the graph.  The pointers
+            // of FLE's caches are baked into the graph: a change of them drops all graphs.  A failed capture switches that row count back to the plain launch for good.
+            const void* sig[6] = {s.fc.k[3], s.fc.v[3], s.fc.idx[3], s.fc.k[39], s.fc.idx[39], (const void*) (intptr_t) s.fc.kv_row_bytes};
+            if (std::memcmp(sig, s.gsig, sizeof(sig)) != 0) {
+                for (auto& g : s.gexec) { if (g) cudaGraphExecDestroy(g); g = nullptr; }
+                for (int& st : s.gstate) st = st < 0 ? st : 0;
+                std::memcpy(s.gsig, sig, sizeof(sig));
+            }
+            if (kopf && !(s.use_graph && s.gstate[T] == 2)) CK(cudaStreamSynchronize(s.cs));   // V2f: a plain run or a capture starts on an idle stream as before
+            if (s.use_graph && s.gstate[T] == 2) {
+                CK(cudaGraphLaunch(s.gexec[T], s.cs));
+                ++s.n_graph_launch;
+            } else if (s.use_graph && s.gstate[T] == 1) {
+                bool ok = false;
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(s.cs, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    bool run_ok = true;
+                    try {
+                        run_step(s);
+                    } catch (const std::exception&) {
+                        run_ok = false;
+                    }
+                    const cudaError_t e = cudaStreamEndCapture(s.cs, &g);
+                    if (run_ok && e == cudaSuccess && g != nullptr && cudaGraphInstantiateWithFlags(&s.gexec[T], g, cudaGraphInstantiateFlagUseNodePriority) == cudaSuccess) ok = true;
+                    if (g != nullptr) cudaGraphDestroy(g);
+                }
+                cudaGetLastError();   // clear a failed capture
+                if (ok) {
+                    s.gstate[T] = 2;
+                    ++s.n_graph_capture;
+                    CK(cudaGraphLaunch(s.gexec[T], s.cs));
+                } else {
+                    std::fprintf(stderr, "fle-basalt: CUDA graph capture of the %d-row chain failed; this row count runs plain\n", T);
+                    s.gstate[T] = -1;
+                    CK(cudaStreamSynchronize(s.cs));
+                    run_step(s);
+                }
+            } else {
+                run_step(s);
+                if (s.use_graph && s.gstate[T] == 0) s.gstate[T] = 1;
+            }
+        }
+        CK(cudaEventRecord(s.ev_t1, s.cs));
+        s.ms_launch += now_ms() - t_launch0;   // host time to enqueue the whole chain
+        s.dbl = false;
+        s.T = 1;
+        const int n_out = T - a->n_out0;
+        CK(cudaMemcpyAsync(a->logits_dev, s.head_logits + (size_t) a->n_out0 * VOCAB, (size_t) n_out * VOCAB * 4, cudaMemcpyDeviceToDevice, s.cs));
+        for (int j = 0; j < n_out; ++j)
+            for (int d = 0; d < 2; ++d)
+                if (a->h_rows[d][j] != nullptr) CK(cudaMemcpyAsync(a->h_rows[d][j], s.R + (size_t) (a->n_out0 + j) * D, (size_t) D * 4, cudaMemcpyDeviceToDevice, s.cs));
+        if (kand_k > 0) {
+            // V2f: the candidate lists of the output rows from the library's own logits rows (the bits FLE's tensor just received), read back into pinned memory
+            const float* lg = s.head_logits + (size_t) a->n_out0 * VOCAB;
+            kand_part_kernel<<<dim3((unsigned) kand_nb, (unsigned) n_out), 256, 0, s.cs>>>(lg, VOCAB, kand_k, s.kand_part, s.kand_nan);
+            CK(cudaGetLastError());
+            kand_final_kernel<<<(unsigned) n_out, 1024, 0, s.cs>>>(lg, VOCAB, kand_nb, kand_k, s.kand_part, s.kand_nan, s.kand_out);
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(s.kand_host, s.kand_out, (size_t) n_out * KAND_STRIDE * 4, cudaMemcpyDeviceToHost, s.cs));
+        }
+        if (kopf) CK(cudaMemcpyAsync(s.kopf_host + s.kopf_words, s.plan_err, 4, cudaMemcpyDeviceToHost, s.cs));   // V2f: the plan word rides with this wait (no extra cudaMemcpy below)
+        CK(cudaStreamSynchronize(s.cs));
+        CK(cudaGetLastError());
+        {
+            float ems = 0;
+            if (cudaEventElapsedTime(&ems, s.ev_t0, s.ev_t1) == cudaSuccess) s.ms_gpu += ems;
+        }
+        // a cross-block wait of mid_chain / hc_fused that ran out of its bound (a CTA could not become resident: another kernel held the SMs) sets the sticky word: never go on with it
+        if (const unsigned long long wa = K::wait_abort_code()) {
+            const std::string why = K::wait_abort_text(wa);
+            K::wait_abort_clear();
+            if (T == 1) throw std::runtime_error("wait_abort in a T = 1 step (the state was advanced in place): " + why);
+            ++s.n_wait;
+            s.win_rows = T;   // roll back like a commit with n_keep = 0; valid_pos = a->pos again
+            s.win_pos0 = a->pos;
+            const bool neben = s.commit_neben;   // V2w: the rollback stays on cs (the device wait follows anyway)
+            s.commit_neben = false;
+            const int rc = fle_basalt_window_commit(ctx, 0);
+            s.commit_neben = neben;
+            if (rc != FLE_BASALT_OK) throw std::runtime_error("rollback after wait_abort failed: " + g_err);
+            --s.n_commit;   // the rollback is not a commit of a window
+            --s.n_commit_partial;
+            CK(cudaDeviceSynchronize());   // whatever held the SMs in this process is done
+            if (attempt >= max_retry) {
+                // the arena is consistent at a->pos (window rolled back): the host may write it back or drop it
+                stage_report(*ctx->w);   // Marble MoE: FLE computes this ubatch from its slot maps, they must know the staged experts first
+                return fail_code(FLE_BASALT_E_WAIT, "window: wait_abort (" + why + ") in " + std::to_string(attempt + 1) + " attempts, " + std::to_string(T) +
+                                                        " rows rolled back, state at position " + std::to_string(a->pos));
+            }
+            if (s.n_wait <= 8) std::fprintf(stderr, "fle-basalt: wait_abort (%s) in a %d-row window at position %d: rolled back, running it again (attempt %d)\n", why.c_str(), T, a->pos,
+                                            attempt + 2);
+            ++s.n_retry;
+            continue;
+        }
+        break;
+        }   // the attempts
+        uint32_t perr = 0;
+        if (kopf) perr = s.kopf_host[s.kopf_words];
+        else CK(cudaMemcpy(&perr, s.plan_err, 4, cudaMemcpyDeviceToHost));
+        a->plan_err = (int32_t) perr;
+        if (stage_report(*ctx->w) != 0 && a->plan_err == 0) a->plan_err = 2;   // Marble MoE: a miss found no slot
+        if (kand_k > 0) {
+            a->cand = s.kand_host;
+            a->cand_stride = KAND_STRIDE;
+            s.n_kand += (uint64_t) (T - a->n_out0);
+        }
+        if (T == 1) {
+            s.valid_pos = a->pos + 1;
+            ++s.n_step;
+        } else {
+            s.win_rows = T;
+            s.win_pos0 = a->pos;
+            ++s.n_window;
+        }
+        a->ms_step = now_ms() - t0;
+        if (T == 1) s.ms_step += a->ms_step; else s.ms_window += a->ms_step;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->valid_pos = -1; ctx->sh->win_rows = 0; ctx->sh->dbl = false; ctx->sh->T = 1; }
+        return fail(std::string("window: ") + e.what());
+    }
+}
+
+// Commit of the open window with n_keep rows (0..n_rows): GDN state and conv history replayed over the first n_keep rows (all 30 layers in one launch), the indexer restored from
+// its tail snapshot and re-appended with the kept rows (one launch), the PLE history of the last kept row.  n_keep = 0 leaves the state as it was before the window.
+FLE_BASALT_EXPORT int fle_basalt_window_commit(fle_basalt_ctx* ctx, int32_t n_keep) {
+    if (ctx == nullptr || ctx->sh == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        if (s.win_rows == 0) return fail("commit: no open window");
+        if (n_keep < 0 || n_keep > s.win_rows) return fail("commit: n_keep " + std::to_string(n_keep) + " outside 0.." + std::to_string(s.win_rows));
+        const double t0 = now_ms();
+        // V2w: with FLE_BASALT_COMMIT_NEBEN the commit forks from cs (it follows the window and whatever else cs holds) onto its own low-priority stream cm; cs does NOT wait for
+        // it, so the draft's steps that the host queues next run beside it.  The next entry that touches the committed state joins it (commit_join).  Same launches as on cs.
+        cudaStream_t st = s.cs;
+        commit_join(s);   // a previous commit still open on cm (never expected: a window lies between two commits) comes first
+        if (s.commit_neben && s.cm != nullptr) {
+            CK(cudaEventRecord(s.ev_cfork, s.cs));
+            CK(cudaStreamWaitEvent(s.cm, s.ev_cfork, 0));
+            st = s.cm;
+        }
+        s.hnk[0] = n_keep;
+        for (int t = 0; t < MT; ++t) s.hcp[(size_t) t] = t < n_keep ? s.win_pos0 + t : -1;
+        CK(cudaMemcpyAsync(s.d_nkeep, s.hnk.data(), 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(s.d_cpos, s.hcp.data(), (size_t) MT * 4, cudaMemcpyHostToDevice, st));
+        s.cqa.n_tok = s.win_rows;
+        K::gdn_commit_layers(s.cga, st, 32);
+        K::native_qsa_indexer_commit_layers(s.cqa, s.S, K::rope_scaling(), st);
+        if (n_keep > 0) CK(cudaMemcpyAsync(s.ple_hist, s.ple_snap + (size_t) (n_keep - 1) * PLE_HIST_FLOATS, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, st));
+        else CK(cudaMemcpyAsync(s.ple_hist, s.ple_hist0, PLE_HIST_FLOATS * 4, cudaMemcpyDeviceToDevice, st));
+        if (st != s.cs) {
+            CK(cudaEventRecord(s.ev_cjoin, st));
+            s.cjoin_open = true;
+            ++s.n_commit_neben;
+        }
+        // no host wait: everything that follows (the next window, the write-back, the digest) runs on the same stream or synchronizes the device; a failure shows at the next synchronization
+        CK(cudaGetLastError());
+        s.valid_pos = s.win_pos0 + n_keep;
+        if (n_keep < s.win_rows) ++s.n_commit_partial;
+        s.win_rows = 0;
+        ++s.n_commit;
+        s.ms_commit += now_ms() - t0;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->valid_pos = -1; ctx->sh->win_rows = 0; }
+        return fail(std::string("commit: ") + e.what());
+    }
+}
+
+// Test aid (FLE_BASALT_DEBUG_STATE): the indexer state of the QSA layers (tail, dead, block_pos, pooled rows 0..nb+1) and the GDN state / conv history / PLE history, as floats, for
+// an equality check between "window + commit(n_keep)" and "n_keep single steps".  Host buffer `out` receives the concatenation; returns the number of floats, or a negative error.
+FLE_BASALT_EXPORT int64_t fle_basalt_state_digest(fle_basalt_ctx* ctx, float* out, int64_t cap, int32_t n_pos) {
+    if (ctx == nullptr || ctx->sh == nullptr || out == nullptr) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        commit_join(s);   // V2w (the device wait below covers it as well)
+        CK(cudaDeviceSynchronize());
+        const int nb = n_pos / 4 + 2;
+        int64_t o = 0;
+        auto get = [&](const float* d, int64_t n) {
+            if (o + n > cap) throw std::runtime_error("digest buffer too small");
+            CK(cudaMemcpy(out + o, d, (size_t) n * 4, cudaMemcpyDeviceToHost));
+            o += n;
+        };
+        for (int il = 0; il < NL; ++il) {
+            if (s.W->layers[il].qsa) {
+                const Qst& q = s.q[il];
+                get(q.idx_tail, 3 * ID);
+                get(q.idx_dead, ID);
+                get(q.idx_pooled, (int64_t) nb * ID);
+                std::vector<int32_t> bp(4);
+                CK(cudaMemcpy(bp.data(), q.idx_block_pos, 16, cudaMemcpyDeviceToHost));
+                if (o + 4 > cap) throw std::runtime_error("digest buffer too small");
+                for (int i = 0; i < 4; ++i) out[o++] = (float) bp[(size_t) i];
+            } else {
+                get(s.gdn + GDN_FLOATS * s.gi[il], (int64_t) GDN_FLOATS);
+            }
+        }
+        get(s.ple_hist, PLE_HIST_FLOATS);
+        return o;
+    } catch (const std::exception& e) {
+        return fail(std::string("digest: ") + e.what());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- V2 (Marble): the MTP draft layer, shadow step
+// fle_basalt_mtp_shadow_step: the draft layer (fle_basalt_mtp_init) for n_rows rows with Basalt's kernels, next to FLE's ggml draft graph (V2b check).  Per row:
+// e = rms(embd) * enorm; h_s = rms(h[s]) * hnorm[s] (FLE's per-stream convention); R[s] = eh_e e + eh_h h_s; then the layer as the 40 (hc_fused_read, qsa_mid,
+// ffn_part), the head mixer of the draft (nextn.hc_head) and the full output head.  Out: logits [n_rows][248320] and h_nextn = R after the layer [n_rows][8192].
+// The draft context's K/V and indexer rows of the layer come in cells.k[0] / v[0] / idx[0] (q8_0 only: S5 rows, FLE's rotation in cells.rot); FLE's graph has already
+// written this step's rows there, Basalt reads them and writes nothing (shadow).  The layer's indexer state is rebuilt from the raw keys of cells 0..pos[0]-1 each call.
+// Needs the main arena (a hand-over happened: FLE_BASALT=1) for its scratch buffers; the main state (GDN, PLE, the 40 indexers) is not touched.
+FLE_BASALT_EXPORT int fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt_mtp_shadow_args* a) {
+    if (ctx == nullptr || a == nullptr || a->n_rows < 1 || a->n_rows > MT || a->pos == nullptr || a->embd == nullptr || a->h_rows == nullptr || a->logits == nullptr ||
+        a->h_out == nullptr)
+        return FLE_BASALT_E_ARG;
+    if (ctx->wm == nullptr || ctx->wm->mtp.il < 0) return fail("mtp: the draft layer is not built (fle_basalt_mtp_init)");
+    if (ctx->sh == nullptr) return fail("mtp: the shadow step needs the main arena (FLE_BASALT=1 and a first hand-over)");
+    try {
+        Shadow& s = *ctx->sh;
+        const Weights& Wm = *ctx->wm;
+        CK(cudaSetDevice(s.gpu));
+        const int T = a->n_rows;
+        const fle_basalt_cells& dc = a->cells;
+        const int64_t kv_q8 = (int64_t) NKV * HD / 32 * 34, ix_q8 = (int64_t) 2 * ID / 32 * 34;
+        if (dc.kv_row_bytes != kv_q8 || dc.idx_row_bytes != ix_q8 || dc.k[0] == nullptr || dc.v[0] == nullptr || dc.idx[0] == nullptr)
+            return fail("mtp: the draft context's cells must be q8_0 (-ctkd q8_0 -ctvd q8_0): rows " + std::to_string(dc.kv_row_bytes) + " / " + std::to_string(dc.idx_row_bytes));
+        const int pos0 = a->pos[0];
+        if (pos0 < 0 || pos0 + T > s.max_cells) return fail("mtp: position outside the arena");
+        // an open main window is fine: its commit reads the GDN window buffers, the 40 layers' tail snapshots, ple_snap / ple_hist0 and d_nkeep / d_cpos, none of which
+        // this step touches (it uses the scratch rows, s.step / s.pos / d_pos0, which the next window sets again)
+        if (!s.mq_ready) {
+            s.mq.idx_tail = dalloc_zero<float>(3 * ID); s.mq.idx_dead = dalloc_zero<float>(ID);
+            s.mq.idx_pooled = dalloc_zero<float>((size_t) (s.max_cells / 4 + 2) * ID); s.mq.idx_block_pos = dalloc_zero<int32_t>(4);
+            s.mq.w_raw = dalloc_zero<float>((size_t) ID * MT); s.mq.w_snap = dalloc_zero<float>(3 * ID);
+            s.mtp_en = dalloc_zero<float>((size_t) N * MT); s.mtp_hn = dalloc_zero<float>((size_t) D * MT);
+            s.mtp_ye = dalloc_zero<float>((size_t) N * MT); s.mtp_yh = dalloc_zero<float>((size_t) D * MT);
+            s.mtp_xq = dalloc_zero<uint8_t>((size_t) (N / 32) * 36 * HC * MT + 4096);
+            s.mq_ready = true;
+        }
+        cudaStream_t cs = s.cs;
+        CK(cudaDeviceSynchronize());
+        // the layer's indexer from the raw keys of cells 0..pos0-1 (as the main hand-over does)
+        CK(cudaMemsetAsync(s.mq.idx_tail, 0, 3 * ID * 4, cs));
+        CK(cudaMemsetAsync(s.mq.idx_dead, 0, ID * 4, cs));
+        CK(cudaMemsetAsync(s.mq.idx_pooled, 0, (size_t) (s.max_cells / 4 + 2) * ID * 4, cs));
+        CK(cudaMemsetAsync(s.mq.idx_block_pos, 0, 16, cs));
+        if (pos0 > 0) {
+            fle_basalt_q8::idx_raw_q8(dc.idx[0], dc.idx_row_bytes, s.raw32, pos0, cs);
+            const K::QsaIndexerBuffers ib{s.mq.idx_tail, s.mq.idx_dead, s.mq.idx_pooled, ID, s.mq.idx_block_pos};
+            K::native_qsa_indexer_append_batch(s.raw32, pos0, 0, 0, Wm.mtp.ik_norm, EPS, ib, s.S, s.max_cells, K::rope_scaling(), cs);
+        }
+        // rows: positions, embeddings
+        std::fill(s.hs.begin(), s.hs.end(), 0);
+        std::fill(s.hp.begin(), s.hp.end(), 0);
+        for (int t = 0; t < T; ++t) {
+            K::qsa_step_fill(s.hs.data() + (size_t) t * K::kStepCount, a->pos[t], s.S);
+            for (int h = 0; h < NH; ++h) s.hp[(size_t) t * NH + h] = a->pos[t];
+            for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + (size_t) t * NKV + h] = a->pos[t];
+            for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + (size_t) t * IQ + h] = a->pos[t];
+        }
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(s.emb, a->embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, cs));
+        s.h_pos0[0] = pos0;
+        s.h_pos0[1] = T;   // kv_post skips every row: FLE's graph wrote this step's K/V already (shadow)
+        CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, cs));
+        // e and h: RMS norms, eh_proj halves, R = yh + ye on every stream
+        K::native_qsa_rms_norm_weighted(s.emb, Wm.nextn.enorm, s.mtp_en, N, T, EPS, cs);
+        for (int t = 0; t < T; ++t)
+            for (int st = 0; st < HC; ++st)
+                K::native_qsa_rms_norm_weighted(a->h_rows[t] + (size_t) st * N, Wm.nextn.hnorm + (size_t) st * N, s.mtp_hn + ((size_t) t * HC + st) * N, N, 1, EPS, cs);
+        K::native_quantize_q8_1(s.mtp_en, s.mtp_xq, N, T, cs);
+        K::native_mmvq(kQ8_0, Wm.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
+        for (int r0 = 0; r0 < T * HC; r0 += 8) {   // mmvq takes at most 8 rows
+            const int nr = std::min(8, T * HC - r0);
+            K::native_quantize_q8_1(s.mtp_hn + (size_t) r0 * N, s.mtp_xq, N, nr, cs);
+            K::native_mmvq(kQ8_0, Wm.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
+        }
+        K::add_streams_broadcast(s.mtp_yh, s.mtp_ye, s.R, N, HC, T, cs);
+        // the layer
+        s.T = T;
+        s.dbl = false;
+        const Layer& L = Wm.mtp;
+        {
+            K::HcFusedArgs h;
+            h.n_embd = N; h.T = T; h.R = s.R; h.R_out = s.R; h.apply = false;
+            h.bo_prev = s.moe_out; h.inj_prev = s.inj2;
+            h.w_norm = L.attn.norm;
+            h.w_down = (const uint16_t*) L.attn.down.key; h.w_up = (const uint16_t*) L.attn.up.key; h.w_inject = (const uint16_t*) L.attn.inject.key;
+            h.eps = EPS; h.lo = s.lo; h.rs = s.rs; h.inject_out = s.inj; h.mixed = s.mixed; h.xn = s.xn; h.xq = s.xq;
+            h.next_early = false;
+            K::hc_fused_read(h, cs);
+        }
+        QsaCells cl;
+        cl.k = dc.k[0]; cl.v = dc.v[0]; cl.idx = dc.idx[0]; cl.kv_row_bytes = dc.kv_row_bytes; cl.idx_row_bytes = dc.idx_row_bytes; cl.fq8 = true; cl.rot = dc.rot;
+        qsa_mid_x(s, L, s.mq, cl, false);
+        ffn_part(s, L, true);
+        {
+            K::HcFusedArgs h;
+            h.n_embd = N; h.T = T; h.R = s.R; h.R_out = s.R; h.apply = true; h.bo_prev = s.moe_out; h.inj_prev = s.inj2;
+            h.w_norm = Wm.nextn.head.norm;
+            h.w_down = (const uint16_t*) Wm.nextn.head.down.key; h.w_up = (const uint16_t*) Wm.nextn.head.up.key;
+            h.eps = EPS; h.lo = s.lo; h.rs = s.rs; h.mixed = s.head_mixed; h.xn = s.xn;
+            K::hc_fused_read(h, cs);
+        }
+        K::native_quantize_q8_1(s.head_mixed, s.xq, N, T, cs);
+        K::native_mmvq(kQ8_0, Wm.nextn.out_w, s.xq, s.head_logits, N, VOCAB, T, cs);
+        CK(cudaMemcpyAsync(a->logits, s.head_logits, (size_t) T * VOCAB * 4, cudaMemcpyDeviceToHost, cs));
+        CK(cudaMemcpyAsync(a->h_out, s.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs));
+        CK(cudaStreamSynchronize(cs));
+        CK(cudaGetLastError());
+        s.T = 1;
+        if (const unsigned long long wa = K::wait_abort_code()) {
+            K::wait_abort_clear();
+            return fail("mtp: wait_abort (" + K::wait_abort_text(wa) + ")");
+        }
+        ++s.n_mtp;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->T = 1; ctx->sh->dbl = false; }
+        return fail(std::string("mtp: ") + e.what());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- V2c (Marble): the draft rows replace FLE's ggml draft graph
+// The draft context's ubatches (FLE_BASALT_MTP=1) come here instead of graph_compute: the catch-up after a target window (rows of the verified tokens with the target's h rows:
+// K/V and indexer rows only, nobody reads their outputs) and the draft steps (one row: the full layer, the shortlist head, h_nextn).  Basalt writes the draft cells in place
+// (q8_0, FLE's rotation), so FLE's ggml graph can take over any ubatch.  The layer's indexer state (pooled keys, tail) lives in s.mq and follows the positions like the main
+// window: a catch-up is a window (snapshot + raw keys, committed with n_keep at the next step), a chain of steps is undone at the next catch-up; anything else rebuilds it.
+namespace {
+__global__ void mtp_fill_kernel(float* __restrict__ x, long long n, float v) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = v;
+}
+__global__ void mtp_scatter_kernel(const float* __restrict__ sub, const int32_t* __restrict__ ids, int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[ids[i]] = sub[i];
+}
+// V2c-B: argmax over the shortlist logits with FLE's rule (fle_mtp_argmax over the scattered row: strict >, so the smallest token id wins a tie; the ids are ascending,
+// so the smallest shortlist row).  One block of 1024.  tok[k] = token id, tok[8 + k] = shortlist row.  NaN never wins; all -inf/NaN: row 0 (FLE: token 0).
+__global__ void mtp_argmax_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids, int n, int32_t* __restrict__ tok, int k) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const float v = x[j];
+        if (v > bv) { bv = v; bi = j; }   // j grows: an equal value later never replaces
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (l == 0) { sv[w] = bv; si[w] = bi; }
+    __syncthreads();
+    if (w == 0) {
+        const int nw = blockDim.x >> 5;
+        bv = l < nw ? sv[l] : -INFINITY;
+        bi = l < nw ? si[l] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (l == 0) {
+            if (bi == 0x7fffffff) bi = 0;
+            tok[k] = ids[bi];
+            tok[8 + k] = bi;
+        }
+    }
+}
+// V2c-B: the embedding row of the chosen token from the shortlist's Q8_0 rows (d * q in f32, as ggml's dequantize_row_q8_0 on the host)
+__global__ void mtp_embd_q8_kernel(const uint8_t* __restrict__ table, const int32_t* __restrict__ tok, int k, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const uint8_t* row = table + (size_t) tok[8 + k] * (size_t) (N / 32 * 34);
+    const uint8_t* blk = row + (i >> 5) * 34;
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    out[i] = d * (float) (int8_t) blk[2 + (i & 31)];
+}
+
+void mtp_alloc(Shadow& s) {
+    if (s.mq_ready) return;
+    s.mq.idx_tail = dalloc_zero<float>(3 * ID); s.mq.idx_dead = dalloc_zero<float>(ID);
+    s.mq.idx_pooled = dalloc_zero<float>((size_t) (s.max_cells / 4 + 2) * ID); s.mq.idx_block_pos = dalloc_zero<int32_t>(4);
+    s.mq.w_raw = dalloc_zero<float>((size_t) ID * MT); s.mq.w_snap = dalloc_zero<float>(3 * ID);
+    s.mtp_en = dalloc_zero<float>((size_t) N * MT); s.mtp_hn = dalloc_zero<float>((size_t) D * MT);
+    s.mtp_ye = dalloc_zero<float>((size_t) N * MT); s.mtp_yh = dalloc_zero<float>((size_t) D * MT);
+    s.mtp_xq = dalloc_zero<uint8_t>((size_t) (N / 32) * 36 * HC * MT + 4096);
+    if (s.mtp_hin == nullptr) s.mtp_hin = dalloc_zero<float>((size_t) D * MT);
+    if (s.mtp_lrow == nullptr) s.mtp_lrow = dalloc_zero<float>((size_t) VOCAB);
+    s.mq_ready = true;
+}
+
+// the indexer state from the raw keys of the cells 0..P-1 (as the main hand-over does)
+void mtp_rebuild(Shadow& s, const Weights& Wm, const fle_basalt_cells& dc, int P, cudaStream_t cs) {
+    CK(cudaMemsetAsync(s.mq.idx_tail, 0, 3 * ID * 4, cs));
+    CK(cudaMemsetAsync(s.mq.idx_dead, 0, ID * 4, cs));
+    CK(cudaMemsetAsync(s.mq.idx_pooled, 0, (size_t) (s.max_cells / 4 + 2) * ID * 4, cs));
+    CK(cudaMemsetAsync(s.mq.idx_block_pos, 0, 16, cs));
+    if (P > 0) {
+        fle_basalt_q8::idx_raw_q8(dc.idx[0], dc.idx_row_bytes, s.raw32, P, cs);
+        const K::QsaIndexerBuffers ib{s.mq.idx_tail, s.mq.idx_dead, s.mq.idx_pooled, ID, s.mq.idx_block_pos};
+        K::native_qsa_indexer_append_batch(s.raw32, P, 0, 0, Wm.mtp.ik_norm, EPS, ib, s.S, s.max_cells, K::rope_scaling(), cs);
+    }
+    s.mq_valid = P; s.mq_win_rows = 0; s.mq_chain_n = 0;
+    ++s.n_mtp_rebuild;
+}
+
+// the tail back to the snapshot in mq.w_snap (the state at pos0), then the first n_keep of the n_tok raw keys in mq.w_raw appended at pos0 + t (one launch, as the main commit)
+void mtp_commit(Shadow& s, const Weights& Wm, int pos0, int n_tok, int n_keep, cudaStream_t cs) {
+    if (s.hmcp.size() != (size_t) MT) s.hmcp.assign(MT, -1);
+    if (s.d_mcpos == nullptr) s.d_mcpos = dalloc_zero<int32_t>(MT);
+    for (int t = 0; t < MT; ++t) s.hmcp[(size_t) t] = t < n_keep ? pos0 + t : -1;
+    CK(cudaMemcpyAsync(s.d_mcpos, s.hmcp.data(), (size_t) MT * 4, cudaMemcpyHostToDevice, cs));
+    K::QsaCommitLayers a;
+    K::QsaCommitLayer& q = a.layer[0];
+    q.raw = s.mq.w_raw; q.tail_snap = s.mq.w_snap; q.gamma = Wm.mtp.ik_norm;
+    q.tail = s.mq.idx_tail; q.dead = s.mq.idx_dead; q.pooled = s.mq.idx_pooled; q.block_pos = s.mq.idx_block_pos;
+    q.max_cells = (int) s.max_cells; q.pooled_stride = ID;
+    a.pos = s.d_mcpos; a.rope_pos = nullptr; a.rope_stride = 0; a.epsilon = EPS; a.n_layers = 1; a.n_tok = std::max(1, n_tok);
+    K::native_qsa_indexer_commit_layers(a, s.S, K::rope_scaling(), cs);
+    ++s.n_mtp_commit;
+}
+
+// brings the indexer state to "cells 0..P-1": commit of an open catch-up window, undo of a chain that started at P, or a rebuild
+void mtp_bring_to(Shadow& s, const Weights& Wm, const fle_basalt_cells& dc, int P, bool rebuild, cudaStream_t cs) {
+    if (!rebuild) {
+        if (s.mq_win_rows > 0) {
+            if (s.mq_valid == s.mq_win_pos0 && P >= s.mq_win_pos0 && P <= s.mq_win_pos0 + s.mq_win_rows) {
+                mtp_commit(s, Wm, s.mq_win_pos0, s.mq_win_rows, P - s.mq_win_pos0, cs);
+                s.mq_valid = P;
+            } else {
+                s.mq_valid = -1;
+            }
+        } else if (s.mq_chain_n > 0) {
+            if (s.mq_valid == s.mq_chain_pos0 && P == s.mq_chain_pos0) {
+                mtp_commit(s, Wm, P, 1, 0, cs);   // tail only
+            } else {
+                s.mq_valid = -1;
+            }
+        }
+        s.mq_win_rows = 0;
+        s.mq_chain_n = 0;
+    }
+    if (rebuild || s.mq_valid != P) mtp_rebuild(s, Wm, dc, P, cs);
+}
+
+// positions, embedding rows (host; NULL: already in s.emb), and R = eh_e (rms(e) * enorm) + eh_h (rms(h_s) * hnorm[s]) on every stream (as fle_basalt_mtp_shadow_step)
+// the host rows of step / pos / d_pos0 for T rows at pos[] (s.hs, s.hp, s.h_pos0)
+void mtp_fill_rows(Shadow& s, int T, const int32_t* pos) {
+    std::fill(s.hs.begin(), s.hs.end(), 0);
+    std::fill(s.hp.begin(), s.hp.end(), 0);
+    for (int t = 0; t < T; ++t) {
+        K::qsa_step_fill(s.hs.data() + (size_t) t * K::kStepCount, pos[t], s.S);
+        for (int h = 0; h < NH; ++h) s.hp[(size_t) t * NH + h] = pos[t];
+        for (int h = 0; h < NKV; ++h) s.hp[(size_t) MT * NH + (size_t) t * NKV + h] = pos[t];
+        for (int h = 0; h < IQ; ++h) s.hp[(size_t) MT * (NH + NKV) + (size_t) t * IQ + h] = pos[t];
+    }
+    s.h_pos0[0] = pos[0];
+    s.h_pos0[1] = 0;   // kv_post and the indexer rows write every row into the draft cells
+}
+
+// upload: false = step / pos / d_pos0 were set on the device already (the chain's device copies)
+void mtp_rows_in(Shadow& s, const Weights& Wm, int T, const int32_t* pos, const float* embd, const float* const* h_rows, cudaStream_t cs, bool upload = true) {
+    if (upload) {
+        mtp_fill_rows(s, T, pos);
+        CK(cudaMemcpyAsync(s.step, s.hs.data(), s.hs.size() * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(s.pos, s.hp.data(), s.hp.size() * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(s.d_pos0, s.h_pos0.data(), 8, cudaMemcpyHostToDevice, cs));
+    }
+    if (embd != nullptr) CK(cudaMemcpyAsync(s.emb, embd, (size_t) T * N * 4, cudaMemcpyHostToDevice, cs));
+    // the h rows into a device buffer first: FLE's graph input lives on the device (catch-up, rows from h_nextn_dev) or in pinned host memory (draft steps, rows from the host)
+    for (int t = 0; t < T; ++t) CK(cudaMemcpyAsync(s.mtp_hin + (size_t) t * D, h_rows[t], (size_t) D * 4, cudaMemcpyDefault, cs));
+    const Weights& W = Wm;
+    K::native_qsa_rms_norm_weighted(s.emb, W.nextn.enorm, s.mtp_en, N, T, EPS, cs);
+    for (int t = 0; t < T; ++t)
+        for (int st = 0; st < HC; ++st)
+            K::native_qsa_rms_norm_weighted(s.mtp_hin + (size_t) t * D + (size_t) st * N, W.nextn.hnorm + (size_t) st * N, s.mtp_hn + ((size_t) t * HC + st) * N, N, 1, EPS, cs);
+    K::native_quantize_q8_1(s.mtp_en, s.mtp_xq, N, T, cs);
+    K::native_mmvq(kQ8_0, W.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
+    for (int r0 = 0; r0 < T * HC; r0 += 8) {   // mmvq takes at most 8 rows
+        const int nr = std::min(8, T * HC - r0);
+        K::native_quantize_q8_1(s.mtp_hn + (size_t) r0 * N, s.mtp_xq, N, nr, cs);
+        K::native_mmvq(kQ8_0, W.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
+    }
+    K::add_streams_broadcast(s.mtp_yh, s.mtp_ye, s.R, N, HC, T, cs);
+}
+
+void mtp_attn_mix(Shadow& s, const Layer& L, int T, cudaStream_t cs) {
+    K::HcFusedArgs h;
+    h.n_embd = N; h.T = T; h.R = s.R; h.R_out = s.R; h.apply = false;
+    h.bo_prev = s.moe_out; h.inj_prev = s.inj2;
+    h.w_norm = L.attn.norm;
+    h.w_down = (const uint16_t*) L.attn.down.key; h.w_up = (const uint16_t*) L.attn.up.key; h.w_inject = (const uint16_t*) L.attn.inject.key;
+    h.eps = EPS; h.lo = s.lo; h.rs = s.rs; h.inject_out = s.inj; h.mixed = s.mixed; h.xn = s.xn; h.xq = s.xq;
+    h.next_early = false;
+    K::hc_fused_read(h, cs);
+}
+
+int mtp_check(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* a, int max_rows) {
+    if (ctx == nullptr || a == nullptr || a->n_rows < 1 || a->n_rows > max_rows || a->pos == nullptr || a->embd == nullptr || a->h_rows == nullptr) return FLE_BASALT_E_ARG;
+    if (ctx->wm == nullptr || ctx->wm->mtp.il < 0) return fail("mtp: the draft layer is not built (fle_basalt_mtp_init)");
+    if (ctx->sh == nullptr) return fail("mtp: the draft rows need the main arena (FLE_BASALT=1 and a first hand-over)");
+    const fle_basalt_cells& dc = a->cells;
+    const int64_t kv_q8 = (int64_t) NKV * HD / 32 * 34, ix_q8 = (int64_t) 2 * ID / 32 * 34;
+    if (dc.kv_row_bytes != kv_q8 || dc.idx_row_bytes != ix_q8 || dc.k[0] == nullptr || dc.v[0] == nullptr || dc.idx[0] == nullptr)
+        return fail("mtp: the draft context's cells must be q8_0 (-ctkd q8_0 -ctvd q8_0): rows " + std::to_string(dc.kv_row_bytes) + " / " + std::to_string(dc.idx_row_bytes));
+    for (int t = 0; t < a->n_rows; ++t)
+        if (a->pos[t] != a->pos[0] + t) return fail("mtp: the rows' positions are not consecutive");
+    if (a->pos[0] < 0 || a->pos[0] + a->n_rows > ctx->sh->max_cells) return fail("mtp: position outside the arena");
+    return FLE_BASALT_OK;
+}
+
+int mtp_finish(Shadow& s, cudaStream_t cs, const char* what) {
+    CK(cudaStreamSynchronize(cs));
+    CK(cudaGetLastError());
+    s.T = 1;
+    if (const unsigned long long wa = K::wait_abort_code()) {
+        K::wait_abort_clear();
+        s.mq_valid = -1; s.mq_win_rows = 0; s.mq_chain_n = 0;
+        return fail(std::string("mtp ") + what + ": wait_abort (" + K::wait_abort_text(wa) + ")");
+    }
+    return FLE_BASALT_OK;
+}
+}  // namespace
+
+// FLE's shortlist head (fle_mtp_vocab_w: Q8_0 [n][2048] on the device, fle_mtp_vocab_ids: ascending token ids on the device), used in place.  n = 0: the full head.
+FLE_BASALT_EXPORT int fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n) {
+    if (ctx == nullptr || ctx->sh == nullptr || n < 0 || (n > 0 && (w_dev == nullptr || ids_dev == nullptr))) return FLE_BASALT_E_ARG;
+    try {
+        Shadow& s = *ctx->sh;
+        CK(cudaSetDevice(s.gpu));
+        if (s.voc_logits) { CK(cudaFree(s.voc_logits)); s.voc_logits = nullptr; }
+        if (s.voc_emb) { CK(cudaFree(s.voc_emb)); s.voc_emb = nullptr; }
+        s.voc_w = w_dev; s.voc_ids = ids_dev; s.voc_n = n;
+        if (n > 0) s.voc_logits = dalloc_zero<float>((size_t) n * MT);
+        if (s.d_tok == nullptr) s.d_tok = dalloc_zero<int32_t>(16);
+        // V2c-B: the shortlist's embedding rows on the device (the draft file's token_embd, Q8_0 on the host): 71 MB for 32768 rows
+        const Weights* Wm = ctx->wm;
+        if (n > 0 && Wm != nullptr && Wm->nextn.embd_host != nullptr) {   // (token_embd on the device: no chain for now)
+            std::vector<int32_t> ids((size_t) n);
+            CK(cudaMemcpy(ids.data(), ids_dev, (size_t) n * 4, cudaMemcpyDeviceToHost));
+            const size_t rb = (size_t) (N / 32 * 34);   // Q8_0 row of 2048 (build_mtp checked the type and shape)
+            std::vector<uint8_t> rows((size_t) n * rb);
+            for (int32_t j = 0; j < n; ++j) {
+                if (ids[(size_t) j] < 0 || ids[(size_t) j] >= VOCAB) throw std::runtime_error("shortlist id outside the vocabulary");
+                std::memcpy(rows.data() + (size_t) j * rb, (const uint8_t*) Wm->nextn.embd_host + (size_t) ids[(size_t) j] * rb, rb);
+            }
+            s.voc_emb = dalloc_zero<uint8_t>(rows.size());
+            CK(cudaMemcpy(s.voc_emb, rows.data(), rows.size(), cudaMemcpyHostToDevice));
+        }
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        return fail(std::string("mtp vocab: ") + e.what());
+    }
+}
+
+// The catch-up: n_rows rows at pos[0].. (the verified tokens, the target's h rows): K/V and indexer rows of layer 40 into the draft cells, the indexer state of the layer
+// advanced as a window (committed at the next step).  No outputs.
+FLE_BASALT_EXPORT int fle_basalt_mtp_catchup(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* a) {
+    if (const int rc = mtp_check(ctx, a, MT)) return rc;
+    try {
+        const double t0 = now_ms();
+        Shadow& s = *ctx->sh;
+        const Weights& Wm = *ctx->wm;
+        CK(cudaSetDevice(s.gpu));
+        cudaStream_t cs = s.cs;
+        mtp_alloc(s);
+        const int T = a->n_rows, P = a->pos[0];
+        mtp_bring_to(s, Wm, a->cells, P, a->rebuild != 0, cs);
+        mtp_rows_in(s, Wm, T, a->pos, a->embd, a->h_rows, cs);
+        s.T = T;
+        s.dbl = false;
+        mtp_attn_mix(s, Wm.mtp, T, cs);
+        QsaCells cl;
+        cl.k = a->cells.k[0]; cl.v = a->cells.v[0]; cl.idx = a->cells.idx[0]; cl.kv_row_bytes = a->cells.kv_row_bytes; cl.idx_row_bytes = a->cells.idx_row_bytes;
+        cl.fq8 = true; cl.rot = a->cells.rot;
+        cl.raw = s.mq.w_raw; cl.snap = s.mq.w_snap; cl.kv_only = true;
+        qsa_mid_x(s, Wm.mtp, s.mq, cl, true);
+        s.mq_win_pos0 = P;
+        s.mq_win_rows = T;
+        if (const int rc = mtp_finish(s, cs, "catch-up")) return rc;
+        ++s.n_mtp_catchup;
+        s.ms_mtp_catchup += now_ms() - t0;
+        return FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->T = 1; ctx->sh->mq_valid = -1; ctx->sh->mq_win_rows = 0; ctx->sh->mq_chain_n = 0; }
+        return fail(std::string("mtp catch-up: ") + e.what());
+    }
+}
+
+// A draft step: one row (token at pos[0], h row = the pending target row or the previous step's h_nextn): the full layer with its K/V and indexer row written, the head mixer,
+// the shortlist head (logits_dev: the n_vocab row, shortlist values at their ids, -inf elsewhere, as FLE's graph) and h_nextn = R (h_dev).
+FLE_BASALT_EXPORT int fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* a) {
+    if (const int rc = mtp_check(ctx, a, 1)) return rc;
+    if (a->logits_dev == nullptr || a->h_dev == nullptr || a->logits_stride < VOCAB) return FLE_BASALT_E_ARG;
+    try {
+        const double t0 = now_ms();
+        Shadow& s = *ctx->sh;
+        const Weights& Wm = *ctx->wm;
+        CK(cudaSetDevice(s.gpu));
+        cudaStream_t cs = s.cs;
+        mtp_alloc(s);
+        const int T = 1, P = a->pos[0];
+        float* snap = s.tail_snap;   // a further step of the open chain: scratch
+        if (a->rebuild != 0 || s.mq_win_rows > 0 || s.mq_chain_n == 0 || P != s.mq_chain_pos0 + s.mq_chain_n) {
+            mtp_bring_to(s, Wm, a->cells, P, a->rebuild != 0, cs);
+            snap = s.mq.w_snap;      // the first step: the tail before it (the next catch-up starts from it)
+            s.mq_chain_pos0 = P;
+            s.mq_chain_n = 0;
+        }
+        const int n_chain = a->n_chain > 1 && a->n_chain <= 8 && a->chain_tokens != nullptr && s.voc_n > 0 && s.voc_emb != nullptr && P + a->n_chain <= s.max_cells
+                                ? a->n_chain : 0;
+        const size_t nhs = s.hs.size(), nhp = s.hp.size(), stride = nhs + nhp + 2;
+        if (n_chain > 1) {   // V2c-B: the later steps' step / pos / d_pos0 rows on the device in one copy (the chain then needs no host wait)
+            if (s.h_chain_in.size() != 8 * stride) {
+                s.h_chain_in.assign(8 * stride, 0);
+                if (s.d_chain_in) CK(cudaFree(s.d_chain_in));
+                s.d_chain_in = dalloc_zero<int32_t>(8 * stride);
+            }
+            for (int i = 1; i < n_chain; ++i) {
+                const int32_t pi = P + i;
+                mtp_fill_rows(s, 1, &pi);
+                int32_t* dst = s.h_chain_in.data() + (size_t) i * stride;
+                std::copy(s.hs.begin(), s.hs.end(), dst);
+                std::copy(s.hp.begin(), s.hp.end(), dst + nhs);
+                dst[nhs + nhp] = s.h_pos0[0];
+                dst[nhs + nhp + 1] = s.h_pos0[1];
+            }
+            CK(cudaMemcpyAsync(s.d_chain_in, s.h_chain_in.data(), 8 * stride * 4, cudaMemcpyHostToDevice, cs));
+        }
+        mtp_rows_in(s, Wm, T, a->pos, a->embd, a->h_rows, cs);
+        s.T = T;
+        s.dbl = false;
+        const Layer& L = Wm.mtp;
+        QsaCells cl;
+        cl.k = a->cells.k[0]; cl.v = a->cells.v[0]; cl.idx = a->cells.idx[0]; cl.kv_row_bytes = a->cells.kv_row_bytes; cl.idx_row_bytes = a->cells.idx_row_bytes;
+        cl.fq8 = true; cl.rot = a->cells.rot;
+        // one row: the layer (K/V and indexer row written), the head mixer, the head into the shortlist logits (or, without a shortlist, the full row)
+        auto row = [&](float* full_out) {
+            mtp_attn_mix(s, L, T, cs);
+            qsa_mid_x(s, L, s.mq, cl, true);
+            ++s.mq_chain_n;
+            ffn_part(s, L, true);
+            {
+                K::HcFusedArgs h;
+                h.n_embd = N; h.T = T; h.R = s.R; h.R_out = s.R; h.apply = true; h.bo_prev = s.moe_out; h.inj_prev = s.inj2;
+                h.w_norm = Wm.nextn.head.norm;
+                h.w_down = (const uint16_t*) Wm.nextn.head.down.key; h.w_up = (const uint16_t*) Wm.nextn.head.up.key;
+                h.eps = EPS; h.lo = s.lo; h.rs = s.rs; h.mixed = s.head_mixed; h.xn = s.xn;
+                K::hc_fused_read(h, cs);
+            }
+            K::native_quantize_q8_1(s.head_mixed, s.xq, N, T, cs);
+            if (s.voc_n > 0) K::native_mmvq(kQ8_0, s.voc_w, s.xq, s.voc_logits, N, s.voc_n, T, cs);
+            else K::native_mmvq(kQ8_0, Wm.nextn.out_w, s.xq, full_out, N, VOCAB, T, cs);
+        };
+        cl.snap = snap;
+        row(s.mtp_lrow);
+        if (s.voc_n > 0) {
+            mtp_fill_kernel<<<(unsigned) ((VOCAB + 255) / 256), 256, 0, cs>>>(s.mtp_lrow, (long long) VOCAB, -INFINITY);
+            mtp_scatter_kernel<<<(unsigned) ((s.voc_n + 255) / 256), 256, 0, cs>>>(s.voc_logits, s.voc_ids, s.voc_n, s.mtp_lrow);
+        }
+        CK(cudaMemcpyAsync(a->logits_dev, s.mtp_lrow, (size_t) VOCAB * 4, cudaMemcpyDefault, cs));   // FLE's output tensors: device or pinned host
+        CK(cudaMemcpyAsync(a->h_dev, s.R, (size_t) D * 4, cudaMemcpyDefault, cs));
+        // V2c-B: the rest of the chain on the device (FLE's greedy draft without penalties): argmax over the shortlist, the token's embedding row from the device table,
+        // h = this row's R, the next row at P + i; chain_tokens = the n_chain drafts (the first one FLE also takes from the logits row above)
+        if (n_chain > 1) {
+            cl.snap = s.tail_snap;   // further steps of the chain: scratch (the snapshot of the first step stays)
+            const float* hr0[1] = {s.R};
+            for (int i = 1; i < n_chain; ++i) {
+                mtp_argmax_kernel<<<1, 1024, 0, cs>>>(s.voc_logits, s.voc_ids, s.voc_n, s.d_tok, i - 1);
+                mtp_embd_q8_kernel<<<(N + 255) / 256, 256, 0, cs>>>(s.voc_emb, s.d_tok, i - 1, s.emb);
+                const int32_t pi = P + i;
+                const int32_t* src = s.d_chain_in + (size_t) i * stride;
+                CK(cudaMemcpyAsync(s.step, src, nhs * 4, cudaMemcpyDeviceToDevice, cs));
+                CK(cudaMemcpyAsync(s.pos, src + nhs, nhp * 4, cudaMemcpyDeviceToDevice, cs));
+                CK(cudaMemcpyAsync(s.d_pos0, src + nhs + nhp, 8, cudaMemcpyDeviceToDevice, cs));
+                mtp_rows_in(s, Wm, T, &pi, nullptr, hr0, cs, false);
+                row(nullptr);
+            }
+            mtp_argmax_kernel<<<1, 1024, 0, cs>>>(s.voc_logits, s.voc_ids, s.voc_n, s.d_tok, n_chain - 1);
+            if (s.h_tok.size() < 16) s.h_tok.assign(16, 0);
+            CK(cudaMemcpyAsync(s.h_tok.data(), s.d_tok, 16 * 4, cudaMemcpyDeviceToHost, cs));
+        }
+        if (const int rc = mtp_finish(s, cs, "step")) return rc;
+        if (n_chain > 0) {
+            for (int i = 0; i < n_chain; ++i) a->chain_tokens[i] = s.h_tok[(size_t) i];
+            ++s.n_mtp_chain;
+        }
+        ++s.n_mtp_step;
+        s.ms_mtp_step += now_ms() - t0;
+        return FLE_BASALT_OK;   // chain_tokens filled only when the chain ran (the caller pre-fills -1)
+    } catch (const std::exception& e) {
+        if (ctx->sh) { ctx->sh->T = 1; ctx->sh->mq_valid = -1; ctx->sh->mq_win_rows = 0; ctx->sh->mq_chain_n = 0; }
+        return fail(std::string("mtp step: ") + e.what());
+    }
+}
+
+FLE_BASALT_EXPORT int fle_basalt_shadow_stats(fle_basalt_ctx* ctx, char* buf, size_t n) {
+    if (ctx == nullptr || buf == nullptr || n == 0) return FLE_BASALT_E_ARG;
+    if (ctx->sh == nullptr) { std::snprintf(buf, n, "shadow: no handover yet"); return FLE_BASALT_OK; }
+    const Shadow& s = *ctx->sh;
+    std::snprintf(buf, n, "arena: %lld cells, %llu handovers (mean %.2f ms), %llu steps (mean %.2f ms), %llu write-backs (mean %.2f ms), %llu windows (mean %.2f ms), %llu commits (%llu partial, mean %.2f ms), %s apply",
+                  (long long) s.max_cells,
+                  (unsigned long long) s.n_handover, s.n_handover ? s.ms_handover / s.n_handover : 0.0, (unsigned long long) s.n_step,
+                  s.n_step ? s.ms_step / s.n_step : 0.0, (unsigned long long) s.n_writeback, s.n_writeback ? s.ms_writeback / s.n_writeback : 0.0,
+                  (unsigned long long) s.n_window, s.n_window ? s.ms_window / s.n_window : 0.0, (unsigned long long) s.n_commit, (unsigned long long) s.n_commit_partial,
+                  s.n_commit ? s.ms_commit / s.n_commit : 0.0, s.explicit_apply ? "explicit" : "fused");
+    if (s.n_wait > 0) {   // S6
+        const size_t used = std::strlen(buf);
+        if (used < n) std::snprintf(buf + used, n - used, ", %llu windows rolled back after wait_abort, %llu reruns", (unsigned long long) s.n_wait, (unsigned long long) s.n_retry);
+    }
+    {
+        const size_t l = std::strlen(buf);
+        const double nw = (double) (s.n_window + s.n_step);
+        if (l + 240 < n && nw > 0)
+            std::snprintf(buf + l, n - l, "; GPU time of the chain %.3f ms, host time to enqueue it %.3f ms (per call, mean); CUDA graphs: %llu captured, %llu launches", s.ms_gpu / nw, s.ms_launch / nw,
+                          (unsigned long long) s.n_graph_capture, (unsigned long long) s.n_graph_launch);
+    }
+    if (s.n_kand > 0 || s.n_kopf > 0) {   // V2f
+        const size_t l = std::strlen(buf);
+        if (l + 120 < n)
+            std::snprintf(buf + l, n - l, "; V2f: %llu candidate rows, %llu bundled heads", (unsigned long long) s.n_kand, (unsigned long long) s.n_kopf);
+    }
+    if (s.n_window > 0) {   // V2w: the device wait in front of a window (holds the commit when it runs there) and the commits beside the draft
+        const size_t l = std::strlen(buf);
+        if (l + 160 < n)
+            std::snprintf(buf + l, n - l, "; V2w: device wait before a window %.3f ms (mean per call), %llu commits beside the draft, %llu joins", s.ms_wsync / (double) (s.n_window + s.n_step),
+                          (unsigned long long) s.n_commit_neben, (unsigned long long) s.n_cjoin);
+    }
+    return FLE_BASALT_OK;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- check of the hand-over kernels
+// Random data through the real kernels, compared bit for bit with host references: GDN transposition, conv copy (memcpy), K/V f16 -> int8-64, indexer raw f16 -> f32.
+FLE_BASALT_EXPORT int fle_basalt_check_handover(int gpu, char* msg, size_t msg_len) {
+    auto say = [&](const char* fmt, auto... args) { if (msg && msg_len) std::snprintf(msg, msg_len, fmt, args...); };
+    try {
+        CK(cudaSetDevice(gpu));
+        cudaStream_t st;
+        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        uint64_t rng = 0x243F6A8885A308D3ull;
+        auto rnd = [&]() { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return (float) ((rng >> 40) & 0xffffff) / (float) 0x800000 - 1.0f; };
+        int bad = 0;
+        // 1. GDN transposition
+        {
+            std::vector<float> in(GDN_S_FLOATS), want(GDN_S_FLOATS), got(GDN_S_FLOATS);
+            for (float& v : in) v = rnd();
+            for (int h = 0; h < HV; ++h) for (int c = 0; c < 128; ++c) for (int r = 0; r < 128; ++r) want[(size_t) r * 4096 + (size_t) h * 128 + c] = in[(size_t) h * 16384 + (size_t) c * 128 + r];
+            float *d_in = dalloc_zero<float>(GDN_S_FLOATS), *d_out = dalloc_zero<float>(GDN_S_FLOATS);
+            CK(cudaMemcpy(d_in, in.data(), in.size() * 4, cudaMemcpyHostToDevice));
+            k_gdn_transpose(d_in, d_out, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) ++bad;
+            // 1b. the way back (S2b write-back): untranspose(transpose(x)) == x, bit for bit
+            float* d_back = dalloc_zero<float>(GDN_S_FLOATS);
+            k_gdn_untranspose(d_out, d_back, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(got.data(), d_back, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), in.data(), got.size() * 4) != 0) ++bad;
+            cudaFree(d_back);
+            cudaFree(d_in); cudaFree(d_out);
+        }
+        // 2. K/V f16 -> int8-64 (identity page table, 37 cells), the rule of kv_append_q8
+        const int nc = 37;
+        {
+            std::vector<__half> k((size_t) nc * 512), v((size_t) nc * 512);
+            for (size_t i = 0; i < k.size(); ++i) { k[i] = __float2half(rnd() * (1.0f + 3.0f * (float) ((i / 64) % 5))); v[i] = __float2half(rnd() * 0.3f); }
+            const size_t rows_w = (size_t) ((nc + 3) / 4) * NKV * 4;   // pages x kv heads x page size
+            std::vector<int8_t> kq_w(rows_w * 256), vq_w(rows_w * 256);
+            std::vector<uint16_t> ks_w(rows_w * 4), vs_w(rows_w * 4);
+            for (int pass = 0; pass < 2; ++pass) {
+                const std::vector<__half>& src = pass ? v : k;
+                std::vector<int8_t>& qw = pass ? vq_w : kq_w;
+                std::vector<uint16_t>& sw = pass ? vs_w : ks_w;
+                for (int p = 0; p < nc; ++p) for (int h = 0; h < NKV; ++h) for (int g = 0; g < 4; ++g) {
+                    float amax = 0;
+                    for (int t = 0; t < 64; ++t) amax = std::max(amax, std::fabs(__half2float(src[(size_t) p * 512 + h * 256 + g * 64 + t])));
+                    const __half hs = __float2half_rn(amax / 127.0f);
+                    const float sf = __half2float(hs);
+                    const size_t row = ((size_t) (p / 4) * NKV + h) * 4 + (p % 4);   // identity page table
+                    for (int t = 0; t < 64; ++t) {
+                        int qv = 0;
+                        if (sf > 0.0f) { qv = (int) std::nearbyint(__half2float(src[(size_t) p * 512 + h * 256 + g * 64 + t]) / sf); qv = std::max(-127, std::min(127, qv)); }
+                        qw[row * 256 + g * 64 + t] = (int8_t) qv;
+                    }
+                    sw[row * 4 + g] = __half_as_ushort(hs);
+                }
+            }
+            const size_t rows = (size_t) ((nc + 3) / 4) * NKV * 4;
+            void *d_k, *d_v;
+            CK(cudaMalloc(&d_k, k.size() * 2)); CK(cudaMalloc(&d_v, v.size() * 2));
+            CK(cudaMemcpy(d_k, k.data(), k.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_v, v.data(), v.size() * 2, cudaMemcpyHostToDevice));
+            int8_t *kq = dalloc_zero<int8_t>(rows * 256), *vq = dalloc_zero<int8_t>(rows * 256);
+            uint16_t *ks = dalloc_zero<uint16_t>(rows * 4), *vs = dalloc_zero<uint16_t>(rows * 4);
+            std::vector<int32_t> pt(16);
+            for (int i = 0; i < 16; ++i) pt[i] = i;
+            int32_t* d_pt = dalloc_zero<int32_t>(16);
+            CK(cudaMemcpy(d_pt, pt.data(), 64, cudaMemcpyHostToDevice));
+            k_kv_to_q8(d_k, d_v, nc, kq, vq, ks, vs, d_pt, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<int8_t> kq_g(rows * 256), vq_g(rows * 256);
+            std::vector<uint16_t> ks_g(rows * 4), vs_g(rows * 4);
+            CK(cudaMemcpy(kq_g.data(), kq, kq_g.size(), cudaMemcpyDeviceToHost)); CK(cudaMemcpy(vq_g.data(), vq, vq_g.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(ks_g.data(), ks, ks_g.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(vs_g.data(), vs, vs_g.size() * 2, cudaMemcpyDeviceToHost));
+            // compare only the rows the 37 cells fill (the page tail past the last cell is zero on both sides)
+            for (int p = 0; p < nc; ++p) for (int h = 0; h < NKV; ++h) {
+                const size_t row = ((size_t) (p / 4) * NKV + h) * 4 + (p % 4);
+                if (std::memcmp(&kq_g[row * 256], &kq_w[row * 256], 256) != 0) ++bad;
+                if (std::memcmp(&vq_g[row * 256], &vq_w[row * 256], 256) != 0) ++bad;
+                if (std::memcmp(&ks_g[row * 4], &ks_w[row * 4], 8) != 0) ++bad;
+                if (std::memcmp(&vs_g[row * 4], &vs_w[row * 4], 8) != 0) ++bad;
+            }
+            cudaFree(d_k); cudaFree(d_v); cudaFree(kq); cudaFree(vq); cudaFree(ks); cudaFree(vs); cudaFree(d_pt);
+        }
+        // 3. indexer raw keys: row [raw 128 | pooled 128] f16 -> f32 [cell][128]
+        {
+            const int n = 53;
+            std::vector<__half> in((size_t) n * 256);
+            for (__half& h : in) h = __float2half(rnd() * 2.0f);
+            std::vector<float> want((size_t) n * 128), got((size_t) n * 128);
+            for (int c = 0; c < n; ++c) for (int e = 0; e < 128; ++e) want[(size_t) c * 128 + e] = __half2float(in[(size_t) c * 256 + e]);
+            void* d_in;
+            CK(cudaMalloc(&d_in, in.size() * 2));
+            CK(cudaMemcpy(d_in, in.data(), in.size() * 2, cudaMemcpyHostToDevice));
+            float* d_out = dalloc_zero<float>(want.size());
+            k_idx_raw(d_in, 256, d_out, n, st);
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), want.data(), got.size() * 4) != 0) ++bad;
+            cudaFree(d_in); cudaFree(d_out);
+        }
+        CK(cudaGetLastError());
+        cudaStreamDestroy(st);
+        say("handover kernels (GDN transposition and back, K/V f16->int8-64, indexer raw keys): %s", bad ? "FAILED" : "bit-exact against the host references");
+        return bad ? FLE_BASALT_E_SELFTEST : FLE_BASALT_OK;
+    } catch (const std::exception& e) {
+        say("check_handover: %s", e.what());
+        return FLE_BASALT_E_CUDA;
+    }
+}
+
+// Marble MoE (FLE_BASALT_MOE_CACHE=1): the device mirror of FLE's MoE cache and the fills Basalt hands back (fle_basalt.h, fle_basalt_moecache_ctl)
+namespace fle_basalt {
+void stage_mirror(Weights& W, void* stream) {
+    MoeStage& S = W.stage;
+    if (!S.on || S.ctl == nullptr) return;
+    fle_basalt_moecache_ctl* c = S.ctl;
+    if (c->gen == c->gen_seen) return;
+    const int32_t* res_src = (const int32_t*) (c + 1);
+    const int32_t* own_src = res_src + (size_t) kLayers * kExperts;
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (cs != nullptr) {
+        CK(cudaMemcpyAsync(S.res_all, res_src, (size_t) kLayers * kExperts * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemcpyAsync(S.own, own_src, (size_t) S.n_slot_words * 4, cudaMemcpyHostToDevice, cs));
+        CK(cudaMemsetAsync(S.ref, 0, (size_t) S.n_slot_words, cs));
+    } else {
+        CK(cudaMemcpy(S.res_all, res_src, (size_t) kLayers * kExperts * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(S.own, own_src, (size_t) S.n_slot_words * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(S.ref, 0, (size_t) S.n_slot_words));
+    }
+    c->gen_seen = c->gen;
+}
+
+uint32_t stage_report(Weights& W) {
+    MoeStage& S = W.stage;
+    if (!S.on || S.ctl == nullptr) return 0;
+    uint32_t h[4] = {0, 0, 0, 0};
+    CK(cudaMemcpy(h, S.dlog_n, 16, cudaMemcpyDeviceToHost));
+    if (h[0] == 0 && h[1] == 0 && h[2] == 0) return 0;
+    fle_basalt_moecache_ctl* c = S.ctl;
+    int32_t* log = (int32_t*) (c + 1) + (size_t) kLayers * kExperts + (size_t) S.n_slot_words;
+    const uint32_t n = std::min(h[0], S.log_cap);
+    const uint32_t have = c->log_n;
+    if (h[1] != 0 || have + n > S.log_cap) {
+        c->log_over = 1;   // FLE cannot learn every fill: it stops using Basalt with the cache (see fle-basalt-shadow.cpp)
+    } else if (n > 0) {
+        CK(cudaMemcpy(log + 2 * (size_t) have, S.dlog, (size_t) n * 8, cudaMemcpyDeviceToHost));
+        c->log_n = have + n;
+    }
+    c->stage_err += h[2];
+    c->n_stage_total += h[0];
+    CK(cudaMemset(S.dlog_n, 0, 16));
+    return h[2];
+}
+}  // namespace fle_basalt
