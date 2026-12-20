@@ -72,7 +72,7 @@ args = ["-ctk", "f16", "-ctv", "f16"]
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_MOE_CACHE", "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL"]
 
 [requires]
-ram_gib = 32
+ram_gib = 48
 ram_is_minimum = true
 vram_gib = 16
 vram_is_minimum = true

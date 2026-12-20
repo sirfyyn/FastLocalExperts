@@ -813,10 +813,22 @@ jobs:
     if: ${{ always() && needs.recipes.result == 'success' && needs.flelink.result == 'success' && needs.bundle-linux.result != 'failure' && needs.bundle-windows.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions: { contents: read, actions: read }
     steps:
-      - name: Download every file of this run
-        uses: actions/download-artifact@v8
-        with: { path: all, merge-multiple: true, skip-decompress: true }
+      # The bundle jobs upload the engine package again under the same name; the run then holds both the package without
+      # FLE Link and the bundled one, and download-artifact with merge-multiple took either (v2.0.0 hashed the older one).
+      # So: per name only the newest artifact of this run (archive: false, the download is the file itself).
+      - name: Download the newest file of each name in this run
+        env: { GH_TOKEN: "${{ github.token }}", RUN: "${{ github.run_id }}", REPO: "${{ github.repository }}" }
+        run: |
+          mkdir all
+          gh api --paginate "repos/$REPO/actions/runs/$RUN/artifacts?per_page=100" --jq '.artifacts[] | "\(.created_at) \(.id) \(.name)"' \
+            | sort -r | awk '!seen[$3]++ { print $2, $3 }' > neueste.txt
+          cat neueste.txt
+          while read -r id name; do
+            case "$name" in fle-ui-dist|SHA256SUMS|logs-*) continue ;; esac
+            gh api "repos/$REPO/actions/artifacts/$id/zip" > "all/$name"
+          done < neueste.txt
       - name: SHA256SUMS
         run: |
           cd all
