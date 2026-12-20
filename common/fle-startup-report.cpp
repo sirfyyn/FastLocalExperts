@@ -470,11 +470,15 @@ void fle_startup_report(const common_params & p, const llama_context * ctx) {
                  p.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED ? "off" : p.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "on" : "auto");
         out(line);
     }
+    // copied out first: out() logs, which runs the filter, which takes the same lock (with -lv 4 the loader's
+    // "offloaded" line reaches the filter, and printing it under the lock hung the server before its first request)
+    std::string offload;
     {
         std::lock_guard<std::mutex> lk(s.mtx);
-        if (!s.offload.empty()) {
-            out("layers   " + s.offload);
-        }
+        offload = s.offload;
+    }
+    if (!offload.empty()) {
+        out("layers   " + offload);
     }
     if (ctx) {
         const auto rows = common_memory_breakdown_rows(ctx);
