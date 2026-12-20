@@ -1402,6 +1402,29 @@ pub fn find(home: &Path, what: &str) -> Result<Recipe> {
         .with_context(|| format!("no recipe '{what}' (try: flelink recipes)"))
 }
 
+/// The id without its size part (`tess-35b-a3b-16gb-abliterated` -> `tess-35b-a3b-abliterated`): recipes with the same
+/// such id are one model in different sizes for different cards.
+fn size_family(id: &str) -> String {
+    id.split('-')
+        .filter(|p| {
+            !(p.len() > 2 && p.ends_with("gb") && p[..p.len() - 2].bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// When `r` does not fit: the largest recipe of the same model in another size that does (`fits` decides), the one
+/// with the most GPU memory asked for first. `None` when there is none, or `r` is not part of a size family.
+pub fn other_size(all: &[Recipe], r: &Recipe, fits: impl Fn(&Recipe) -> bool) -> Option<Recipe> {
+    let fam = size_family(&r.id);
+    let mut hits: Vec<&Recipe> = all
+        .iter()
+        .filter(|x| x.id != r.id && size_family(&x.id) == fam && fits(x))
+        .collect();
+    hits.sort_by_key(|x| std::cmp::Reverse(x.requires.vram_gib.unwrap_or(0)));
+    hits.first().map(|x| (*x).clone())
+}
+
 /// Does this name a recipe from outside: a URL or a file someone may have sent?
 pub fn is_foreign(what: &str) -> bool {
     what.starts_with("https://") || what.ends_with(".toml")
@@ -1451,6 +1474,23 @@ fn pick_typed(all: Vec<Recipe>, what: &str) -> Result<Recipe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2.0.2: `fle ask tess-35b-a3b` on a 16 GB card ended with "does not fit" (video session, 20.12.2026); the size
+    /// family gives the largest size that fits, and never another model or the quality variant.
+    #[test]
+    fn other_size_takes_the_largest_that_fits() {
+        let all = builtin();
+        assert_eq!(size_family("tess-35b-a3b-16gb-abliterated"), "tess-35b-a3b-abliterated");
+        assert_eq!(size_family("tess-35b-a3b-16gb-quality"), "tess-35b-a3b-quality");
+        assert_eq!(size_family("tess-35b-a3b"), "tess-35b-a3b");
+        let base = all.iter().find(|r| r.id == "tess-35b-a3b").unwrap();
+        let upto = |g: u32| move |x: &Recipe| x.requires.vram_gib.unwrap_or(0) <= g;
+        assert_eq!(other_size(&all, base, upto(16)).unwrap().id, "tess-35b-a3b-16gb");
+        assert_eq!(other_size(&all, base, upto(24)).unwrap().id, "tess-35b-a3b-24gb");
+        assert!(other_size(&all, base, upto(8)).is_none());
+        let abl = all.iter().find(|r| r.id == "tess-35b-a3b-abliterated").unwrap();
+        assert_eq!(other_size(&all, abl, upto(16)).unwrap().id, "tess-35b-a3b-16gb-abliterated");
+    }
 
     /// Every file in recipes/ ships in the binary. kate-27b-dspine.toml lay there from 0.1.16 on but was missing from
     /// BUILTIN_TOML, so `flelink run kate-27b-dspine` answered "no recipe" in 0.1.16 and 0.1.17.

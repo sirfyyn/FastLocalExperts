@@ -296,6 +296,9 @@ enum Cmd {
         /// start a recipe from a URL or a file without asking
         #[arg(long)]
         yes: bool,
+        /// do not show the model's thinking, only the answer
+        #[arg(long)]
+        hide_thinking: bool,
     },
     /// Drive a Studio started with --demo (chat, page, preview, wait) and record the screen, for videos
     #[command(hide = true)]
@@ -684,6 +687,30 @@ fn recipe_to_start(
 ) -> Result<flelink_core::recipe::Recipe> {
     use std::io::{IsTerminal, Write};
     let r = flelink_core::recipe::find_typed(home, what)?;
+    if !flelink_core::recipe::is_foreign(what) {
+        // 2.0.2: a model named without its size (`tess-35b-a3b`) that does not fit takes the largest size that does
+        let sys = system::detect(home);
+        let models = home.join("models");
+        let fits = |x: &flelink_core::recipe::Recipe| {
+            x.for_gpu(sys.gpu_usable_bytes).fit(&models, &sys) != catalog::Fit::TooBig
+        };
+        if !fits(&r) {
+            let (all, _) = flelink_core::recipe::load_all(home);
+            if let Some(o) = flelink_core::recipe::other_size(&all, &r, fits) {
+                eprintln!(
+                    "{}",
+                    paint(
+                        "33",
+                        &format!(
+                            "{} does not fit this machine; taking {}, the largest size that fits ({}).",
+                            r.id, o.id, o.title
+                        )
+                    )
+                );
+                return Ok(o);
+            }
+        }
+    }
     if yes || !flelink_core::recipe::is_foreign(what) {
         return Ok(r);
     }
@@ -1207,6 +1234,7 @@ fn run() -> Result<()> {
             model,
             question,
             yes,
+            hide_thinking,
         }) => {
             // the question before the model loads: a missing one should not cost a minute of loading
             let q = if question.is_empty() {
@@ -1229,19 +1257,43 @@ fn run() -> Result<()> {
             let r = recipe_to_start(&home, &model, yes)?;
             let srv = flow::ensure_and_start_recipe(&home, &r, &mut |e| print_event(&e))?;
             eprintln!("\n> {q}\n");
+            // 2.0.2: the thinking set apart from the answer (dim on a terminal, `[thinking]` otherwise), or not shown
+            // (--hide-thinking); it ran straight into the answer before ("…two sentences.A mixture-of-experts …")
+            let mut in_thought = false;
             let st = chat::stream(
                 &srv.base,
                 &r.id,
                 &[("user".into(), q)],
                 &mut |reasoning, t| {
                     if reasoning {
-                        eprint!("{t}")
+                        if hide_thinking {
+                            return;
+                        }
+                        if !in_thought {
+                            in_thought = true;
+                            if color() {
+                                eprint!("\x1b[2m");
+                            } else {
+                                eprint!("[thinking] ");
+                            }
+                        }
+                        eprint!("{t}");
                     } else {
+                        if in_thought {
+                            in_thought = false;
+                            if color() {
+                                eprint!("\x1b[0m");
+                            }
+                            eprintln!("\n");
+                        }
                         print!("{t}");
                         let _ = std::io::stdout().flush();
                     }
                 },
             )?;
+            if in_thought && color() {
+                eprint!("\x1b[0m");
+            }
             if st.tokens > 0 {
                 flelink_core::count::first_answer();
             }
