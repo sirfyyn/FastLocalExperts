@@ -50,13 +50,13 @@ context = 65536
 args = [
   "--jinja", "-ngl", "auto", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1",
   "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0",
-  "-b", "1024", "-ub", "1024", "-fit", "on", "--fit-target", "1024",
+  "-b", "4096", "-ub", "4096", "-fit", "on", "--fit-target", "1024",
   "--ple", "{extra:ple}", "-mm", "{mmproj}",
   "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
 ]
 unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
-  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_PREFILL_LEAN", "FLE_SLOT_EARLY_SAVE",
+  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_SLOT_EARLY_SAVE",
   "FLE_CACHE_GUARD_SLOT", "FLE_UBATCH_LEND", "FLE_UBATCH_PREFETCH", "FLE_UBATCH_PREFETCH_SLOTS",
   "FLE_MOE_CACHE_BIAS", "FLE_MOE_CACHE_BUDGET_MIB", "FLE_MOE_PROFILE"]
 
@@ -73,12 +73,15 @@ FLE_GDN_PROLOGUE = "1"
 FLE_BASALT_COMMIT_NEBEN = "1"
 FLE_BASALT_PDL = "1"
 FLE_MOE_PF = "2"
+FLE_HC_PF = "1"
+FLE_QSA_ROWS = "512"
+FLE_PREFILL_LEAN = "1"
 
 [[run.variant]]
 os = "windows"
 drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
-args = ["-ctk", "f16", "-ctv", "f16"]
-drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
+args = ["-ctk", "f16", "-ctv", "f16", "-b", "1024", "-ub", "1024"]
+drop_env = ["FLE_HC_PF", "FLE_QSA_ROWS", "FLE_PREFILL_LEAN", "FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
   "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL"]
 
 [requires]

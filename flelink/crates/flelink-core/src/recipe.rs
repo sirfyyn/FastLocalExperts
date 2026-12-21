@@ -1631,12 +1631,14 @@ mod tests {
                 after(&tess_args, "--ple"),
                 "{id}: Tess' n-gram table"
             );
-            // the draft vocabulary is Tess' file; Tess v2 adds the Marble switches (FLE 2.0) and FLE_MOE_PF=2 (only in Tess
-            // recipes), which these recipes do not use
+            // the draft vocabulary is Tess' file; Tess v2 adds the Marble switches (FLE 2.0), FLE_MOE_PF=2 and the prefill
+            // switches of FLE 2.0.3 (only in Tess recipes), which these recipes do not use
             let shared = |env: Vec<(String, String)>| {
                 env.into_iter()
                     .filter(|(k, _)| {
-                        !k.starts_with("FLE_BASALT") && k != "FLE_GDN_PROLOGUE" && k != "FLE_MOE_PF"
+                        !k.starts_with("FLE_BASALT")
+                            && !["FLE_GDN_PROLOGUE", "FLE_MOE_PF", "FLE_HC_PF", "FLE_QSA_ROWS", "FLE_PREFILL_LEAN"]
+                                .contains(&k.as_str())
                     })
                     .collect::<Vec<_>>()
             };
@@ -1710,6 +1712,28 @@ mod tests {
             .env
             .insert("LD_PRELOAD".into(), "/tmp/x.so".into());
         assert!(Recipe::parse(&bad.to_toml(), "test").is_err());
+    }
+
+    /// FLE 2.0.3: the Tess recipes with the prefill switches read prompts with -b/-ub 4096 on Linux, and on Windows (not
+    /// measured there) keep the ubatch and switches of 2.0.2.
+    #[test]
+    fn tess_prefill_switches_on_linux_only() {
+        let after = |args: &[String], flag: &str| {
+            args[args.iter().position(|a| a == flag).unwrap() + 1].clone()
+        };
+        let mit: Vec<_> = builtin().into_iter().filter(|r| r.run.env.contains_key("FLE_HC_PF")).collect();
+        assert!(mit.iter().any(|r| r.id == "tess-35b-a3b"), "the 32 GB recipe carries the prefill switches");
+        for r in &mit {
+            let lin = r.for_machine("linux", 64 << 30);
+            assert_eq!(after(&lin.run.args, "-ub"), after(&lin.run.args, "-b"), "{}", r.id);
+            assert_eq!(lin.run.env.get("FLE_QSA_ROWS").map(String::as_str), Some("512"), "{}", r.id);
+            assert_eq!(lin.run.env.get("FLE_PREFILL_LEAN").map(String::as_str), Some("1"), "{}", r.id);
+            assert!(!r.run.unset_env.iter().any(|k| k == "FLE_PREFILL_LEAN"), "{}", r.id);
+            let win = r.for_machine("windows", 64 << 30);
+            assert_ne!(after(&win.run.args, "-ub"), after(&lin.run.args, "-ub"), "{}", r.id);
+            assert_eq!(after(&win.run.args, "-ub"), after(&win.run.args, "-b"), "{}", r.id);
+            assert!(!win.run.env.contains_key("FLE_HC_PF") && !win.run.env.contains_key("FLE_QSA_ROWS"), "{}", r.id);
+        }
     }
 
     /// `[[run.variant]]` with `os`: read and written back, chosen only on that system and on top of the
