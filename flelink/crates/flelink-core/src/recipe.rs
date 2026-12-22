@@ -1588,9 +1588,11 @@ mod tests {
                 r.run.variant.iter().all(|v| v.os.is_some()),
                 "{id}: one card size per recipe, variants only per system"
             );
-            assert!(
-                !r.run.args.iter().any(|a| a == "-ncmoe" || a == "--cpu-moe"),
-                "{id}: Basalt needs every expert on the card"
+            // 24 GB: every expert on the card; 16 GB since 2.1.0: experts in page-locked memory, Basalt reads FLE's expert cache
+            assert_eq!(
+                r.run.args.iter().any(|a| a == "-ncmoe" || a == "--cpu-moe"),
+                id.ends_with("16gb"),
+                "{id}"
             );
             assert_eq!(r.extra, tess.extra, "{id}");
             assert_eq!(r.mmproj, tess.mmproj, "{id}");
@@ -1617,7 +1619,7 @@ mod tests {
             (q.extra.clone(), q.mmproj.clone()),
             (tess.extra.clone(), tess.mmproj.clone())
         );
-        assert!(q.run.args.windows(2).any(|w| w == ["-ncmoe", "41"]));
+        assert!(q.run.args.windows(2).any(|w| w == ["-ncmoe", "40"]));
         assert_eq!(q.requires.vram_gib, Some(16));
         assert!(q.requires.ram_is_minimum && q.requires.vram_is_minimum);
         assert!(q.requires.ram_gib.unwrap() >= g16.requires.ram_gib.unwrap());
@@ -1652,12 +1654,16 @@ mod tests {
                 "{id}: Tess' n-gram table"
             );
             // the draft vocabulary is Tess' file; Tess v2 adds the Marble switches (FLE 2.0), FLE_MOE_PF=2 and the prefill
-            // switches of FLE 2.0.3 (only in Tess recipes), which these recipes do not use
+            // switches of FLE 2.0.3 and 2.1.0 (only in Tess recipes), which these recipes do not use
             let shared = |env: Vec<(String, String)>| {
                 env.into_iter()
                     .filter(|(k, _)| {
                         !k.starts_with("FLE_BASALT")
+                            && !k.starts_with("FLE_WURF")
                             && ![
+                                "FLE_DOWN_SUB8",
+                                "FLE_GRAPH_STUB",
+                                "FLE_MTP_VOCAB_KONTEXT",
                                 "FLE_GDN_PROLOGUE",
                                 "FLE_MOE_PF",
                                 "FLE_HC_PF",
@@ -2230,15 +2236,21 @@ temperature = 0.2
         let get = |id: &str| all.iter().find(|r| r.id == id).unwrap();
         let has = |r: &Recipe, pair: [&str; 2]| r.run.args.windows(2).any(|w| w == pair);
         let tess = ["tess-35b-a3b", "tess-35b-a3b-24gb", "tess-35b-a3b-16gb"];
-        let tags = ["v1.2.5", "v1.2.6", "v1.4.1", "v1.5.1", "v2.0.0"];
+        let tags = ["v1.2.5", "v1.2.6", "v1.4.1", "v1.5.1", "v2.0.0", "v2.1.0"];
         for &id in DRAFTS {
             let r = get(id);
             assert_eq!(r.engine.line, EngineLine::Dense, "{id}");
-            assert_eq!(r.engine.min_version.as_deref(), Some("v2.0.0"), "{id}");
-            // FLE 2.x: the newest release is FLE 2.0, and it is admitted; a 1.x dense build is too old for the recipe
+            // the 32 GB recipes use the prompt path and the shared draws of FLE 2.1.0, the others run on any FLE 2.x
+            let min = if ["tess-35b-a3b", "tess-35b-a3b-abliterated"].contains(&id) {
+                "v2.1.0"
+            } else {
+                "v2.0.0"
+            };
+            assert_eq!(r.engine.min_version.as_deref(), Some(min), "{id}");
+            // FLE 2.x: the newest release is FLE 2.1, and it is admitted; a 1.x dense build is too old for the recipe
             let picked = crate::engines::pick_tag(tags, &r.engine).unwrap();
-            assert_eq!(picked, "v2.0.0", "{id}");
-            assert!(!engine_too_old(&picked, "v2.0.0"), "{id}");
+            assert_eq!(picked, "v2.1.0", "{id}");
+            assert!(!engine_too_old(&picked, min), "{id}");
             assert!(engine_too_old("fle-cuda-v1.5.1", "v2.0.0"), "{id}");
             assert!(r.engine.admits("fle-cuda-v2.0.0"), "{id}");
             // after the upload (19 Dec 2026) every recipe carries its file size; the fit still goes by [requires]
@@ -2322,22 +2334,42 @@ temperature = 0.2
             );
         }
 
-        // the quality recipe (16 GB, experts in RAM): Basalt only after its own T-0 gate (FLE_BASALT_MOE_CACHE), so for now FLE
-        // computes alone with the pinned expert cache; its Windows variant drops nothing that is set
-        let q = get("tess-35b-a3b-16gb-quality");
-        assert!(!q.run.env.keys().any(|k| k.starts_with("FLE_BASALT")));
-        assert_eq!(
-            q.run.env.get("FLE_MOE_PINNED").map(String::as_str),
-            Some("1")
-        );
-        assert!(has(q, ["--moe-cache-mib", "9500"]) && has(q, ["-ncmoe", "41"]));
+        // 2.1.0: both 16 GB recipes keep 1 GB free with a desktop on the card: the expert cache fills the card up to a reserve
+        for (id, reserve) in [
+            ("tess-35b-a3b-16gb", "3400"),
+            ("tess-35b-a3b-16gb-quality", "5000"),
+        ] {
+            let q = get(id);
+            let env = |k: &str| q.run.env.get(k).map(String::as_str);
+            assert_eq!(q.run.context, Some(65536), "{id}");
+            assert!(
+                has(q, ["-ncmoe", "40"]) && has(q, ["--moe-cache-cpu-share", "0"]),
+                "{id}"
+            );
+            assert_eq!(
+                (env("FLE_MOE_PINNED"), env("FLE_BASALT_MOE_CACHE")),
+                (Some("1"), Some("1")),
+                "{id}"
+            );
+            assert_eq!(env("FLE_MOE_CACHE_AUTO"), Some(reserve), "{id}");
+            let win = q.for_machine("windows", 16 << 30);
+            assert!(
+                !win.run.env.keys().any(|k| k.starts_with("FLE_BASALT")),
+                "{id}"
+            );
+            assert_eq!(
+                win.run.env.get("FLE_MOE_CACHE_AUTO").map(String::as_str),
+                Some(reserve),
+                "{id}"
+            );
+        }
 
         let kate = get("kate-27b-dspine");
         assert_eq!(kate.engine.line, EngineLine::Dense);
         assert_eq!(kate.engine.min_version.as_deref(), Some("v1.4.1"));
         assert_eq!(
             crate::engines::pick_tag(tags, &kate.engine).as_deref(),
-            Some("v2.0.0")
+            Some("v2.1.0")
         );
         assert!(
             !kate.run.env.keys().any(|k| k.starts_with("FLE_BASALT")),
