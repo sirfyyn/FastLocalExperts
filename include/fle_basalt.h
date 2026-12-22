@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 9   // 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer, 8: V2c draft rows (mtp_vocab / mtp_catchup / mtp_step), 9: V2f window candidates and bundled head (fle_basalt_window_step_args::n_cand / kopf)
+#define FLE_BASALT_API_VERSION 10  // 10: prefill stage 1b (fle_basalt_prompt_run), 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer, 8: V2c draft rows (mtp_vocab / mtp_catchup / mtp_step), 9: V2f window candidates and bundled head (fle_basalt_window_step_args::n_cand / kopf)
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -215,10 +215,22 @@ typedef struct fle_basalt_mtp_rows_args {
     int32_t             n_chain;        // V2c-B, step: > 1 = the whole greedy chain of n_chain drafts on the device (shortlist argmax, smallest id on a tie; token fed back
                                         // without the host); rows pos[0] + 1 .. pos[0] + n_chain - 1 are computed and their cells written like FLE's later draft steps
     int32_t*            chain_tokens;   // V2c-B, host [n_chain] out: the drafts (the first = argmax of the logits row above); untouched when the chain did not run
+    // FLE_WURF (fle_wurf.h): wurf_inv_td > 0: draft i = argmax(logit * wurf_inv_td + Gumbel(seed, wurf_n + i, id)) instead of the argmax
+    float               wurf_inv_td;
+    uint64_t            wurf_seed;
+    uint64_t            wurf_n;         // index of the first drafted token (generated tokens of the request so far)
+    float*              chain_feat;     // host [n_chain][FLE_WURF_FEAT] out
+    // early stop: asked after every draft but the last (feat of the k drafts so far); 0 = the chain ends here.  NULL: always the whole chain
+    int32_t           (*chain_weiter)(const float* feat, int32_t k);
+    int32_t*            chain_got;      // host out: drafts of the chain (<= n_chain)
 } fle_basalt_mtp_rows_args;
+int         fle_basalt_mtp_vocab_add(fle_basalt_ctx* ctx, const int32_t* ids, int32_t k);   // FLE_MTP_VOCAB_KONTEXT: tokens of the context join the shortlist (known ones are skipped, the oldest leave when full)
 int         fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n);   // FLE's shortlist head in place (n = 0: full head)
 int         fle_basalt_mtp_catchup(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
 int         fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
+// Prefill (API 10): a draft-context prompt ubatch (n_rows > 8, no outputs) on the library's prompt chain: K / V and indexer rows of the draft layer, its indexer state
+// committed to pos[0] + n_rows.  FLE_BASALT_E_NOT_IMPL: no prompt chain (FLE's graph computes the ubatch).
+int         fle_basalt_mtp_prompt(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
 
 typedef struct fle_basalt_step_args {
     int32_t      pos;              // position of the token (= cells.pos of the hand-over)
@@ -265,7 +277,8 @@ typedef struct fle_basalt_window_step_args {
     float*       logits_dev;        // device F32 [n_rows - n_out0][n_vocab] (FLE's logits tensor)
     float*       h_rows[2][8];      // optional device destinations of the h rows (F32 [8192] each, output row j in h_rows[d][j]); NULL = not written
     int32_t      plan_err;          // out
-    int32_t      reserved;
+    int32_t      n_logits;          // in (FLE_BASALT_PROMPT, S0): 0 = logits of all output rows as before; k > 0 = only the last k rows go to logits_dev;
+                                    //     -1 = none (logits_dev may be NULL).  The h rows are written for all output rows either way.
     double       ms_step;           // out
     // V2f (API 9).  Both 0 = the window runs exactly as in API 8.
     int32_t        n_cand;          // in: 0 = off; 1..FLE_BASALT_CAND_MAX: the top-n_cand candidates of every output row are built on the device (order: logit descending, the
@@ -283,6 +296,29 @@ int         fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_window_step_ar
 int         fle_basalt_window_commit(fle_basalt_ctx* ctx, int32_t n_keep);
 // test aid: the indexer state (tail, dead, pooled rows 0..n_pos/4+1, block_pos) of the QSA layers, GDN state + conv per GDN layer, PLE history, as host floats; returns the count or an error
 int64_t     fle_basalt_state_digest(fle_basalt_ctx* ctx, float* out, int64_t cap, int32_t n_pos);
+
+// Prefill stage 1b (API 10, FLE_BASALT_PROMPT=2): a prompt ubatch of n_rows rows of one sequence over all its rows at once (Basalt v0.10's prompt kernels, fle_prompt.cu),
+// from the arena's valid position `pos`; the arena advances by n_rows (no window stays open).  FLE's q8_0 cells of the rows >= n_out0 are written (the rows before it are
+// rows FLE left pending: recomputed for the state, their cells stay FLE's), the h rows of those rows go to h_dev[d] (row j of the outputs at h_dev[d] + h_idx[d][j] * h_ld[d],
+// h_idx NULL: j), the logits of the LAST row to logits_dev.  FLE_BASALT_E_NOT_IMPL: the chain does not take this model (the arena is untouched: use the windows).
+typedef struct fle_basalt_prompt_args {
+    int32_t        pos;             // position of row 0 (the arena's valid position)
+    int32_t        n_rows;          // >= 1
+    int32_t        n_out0;          // 0 <= n_out0 < n_rows
+    int32_t        n_vocab;         // 248320
+    const float*   embd;            // host F32 [n_rows][2048]
+    const float*   ple_embd;        // host F32 [n_rows][2048]
+    float*         logits_dev;      // device F32 [n_vocab]: the last row's logits; NULL = none
+    float*         h_dev[2];        // device destinations of the h rows (F32 [8192] a row); NULL = none
+    int64_t        h_ld[2];         // bytes from one destination row to the next
+    const int32_t* h_idx[2];        // host [n_rows - n_out0]: destination row of output row j; NULL = j
+    int32_t        plan_err;        // out
+    int32_t        logits_all;      // in: 1 = logits_dev is [n_rows - n_out0][n_vocab]: the logits of every output row (teacher-forced evaluation); 0 = the last row's
+    double         ms_step;         // out
+    int          (*ple_ready)(void* user);   // in, optional: the library calls it once before it first reads ple_embd (the caller may still be filling the rows while the
+    void*          ple_user;                 //     first layer runs); 0 = the rows are complete.  NULL: ple_embd is complete at the call
+} fle_basalt_prompt_args;
+int         fle_basalt_prompt_run(fle_basalt_ctx* ctx, fle_basalt_prompt_args* args);
 
 // Stubs of S0 (FLE_BASALT_E_NOT_IMPL):
 int         fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args);
@@ -311,6 +347,8 @@ typedef const char* (*fle_basalt_last_error_t)(void);
 typedef int         (*fle_basalt_window_run_t)(fle_basalt_ctx*, fle_basalt_window_step_args*);
 typedef int         (*fle_basalt_window_commit_t)(fle_basalt_ctx*, int32_t);
 typedef int64_t     (*fle_basalt_state_digest_t)(fle_basalt_ctx*, float*, int64_t, int32_t);
+typedef int         (*fle_basalt_prompt_run_t)(fle_basalt_ctx*, fle_basalt_prompt_args*);
+typedef int         (*fle_basalt_mtp_prompt_t)(fle_basalt_ctx*, const fle_basalt_mtp_rows_args*);
 
 #ifdef __cplusplus
 }

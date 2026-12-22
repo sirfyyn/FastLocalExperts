@@ -115,6 +115,9 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    // FLE (FLE_GRAPH_STUB): true = set this input also for a stub graph (an input Basalt's chain reads through a hook)
+    virtual bool fle_stub_input() const { return false; }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -161,6 +164,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
+
+    bool fle_stub_input() const override { return true; }   // the draft's h rows: Basalt reads fle_mtp_h_in
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
@@ -1012,6 +1017,8 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void set_inputs_stub(const llama_ubatch * ubatch);   // FLE: only the inputs with fle_stub_input()
+    bool can_reuse_stub(const llm_graph_params & params);   // FLE: a stub graph for another stub ubatch: only the inputs a stub sets have to fit
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -1612,3 +1619,8 @@ struct llm_graph_context {
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);
+
+// FLE (22.12.2026, FLE_GRAPH_STUB): process_ubatch asks the model for a stub graph (inputs and output tensors only) when Basalt's
+// prompt chain computes the ubatch in place of the graph; the model's builder says whether it built one (llama-context.cpp)
+extern thread_local bool fle_graph_stub_req;
+extern thread_local bool fle_graph_stub_built;

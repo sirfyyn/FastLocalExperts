@@ -1241,6 +1241,12 @@ extern "C" {
     // Without the Basalt build both are no-ops.
     LLAMA_API void    llama_fle_mtp_chain_request(struct llama_context * ctx_dft, int32_t n);
     LLAMA_API int32_t llama_fle_mtp_chain_get(struct llama_context * ctx_dft, int32_t * tokens, int32_t n_max);
+    // FLE_WURF (fle_wurf.h): call after chain_request; the chain then draws with the noise of (seed, n + i), feat = 5 floats per draft of the last chain
+    LLAMA_API void          llama_fle_mtp_chain_wurf(float inv_td, uint64_t seed, uint64_t n);
+    LLAMA_API void          llama_fle_mtp_chain_stopp(int32_t (*weiter)(const float * feat, int32_t k));   // after chain_wurf: 0 = the chain ends after draft k
+    LLAMA_API void          llama_fle_mtp_vocab_kontext(const int32_t * ids, int32_t n);   // FLE_MTP_VOCAB_KONTEXT: context tokens for the draft shortlist
+    LLAMA_API const float * llama_fle_mtp_chain_feat(void);
+    LLAMA_API bool          llama_fle_basalt_owns(void);   // false: the next target batch is a hand-over, keep it at 4 rows
 
     // FLE Marble V2f (FLE_BASALT_KAND=1): the candidate list of output i of the last decode, built on the device by Basalt's window: token ids and logits,
     // logit descending, the smaller id first on equal logits (the order of FLE_SAMPLE_TOPK's scan). Returns the count, 0 = no list (read the logits row instead).

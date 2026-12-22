@@ -35,9 +35,12 @@ struct fle_basalt_api {
     fle_basalt_window_run_t        window_run        = nullptr;
     fle_basalt_window_commit_t     window_commit     = nullptr;
     fle_basalt_state_digest_t      state_digest      = nullptr;
+    fle_basalt_prompt_run_t        prompt_run        = nullptr;   // prefill stage 1b (API 10)
+    fle_basalt_mtp_prompt_t        mtp_prompt        = nullptr;   // prefill: draft-context prompt ubatches (API 10)
     // V2 (Marble): the MTP draft layer
     int (*mtp_init)(fle_basalt_ctx *, const fle_basalt_model_ptrs *) = nullptr;
     int (*mtp_shadow_step)(fle_basalt_ctx *, fle_basalt_mtp_shadow_args *) = nullptr;
+    int (*mtp_vocab_add)(fle_basalt_ctx *, const int32_t *, int32_t) = nullptr;
     int (*mtp_vocab)(fle_basalt_ctx *, const void *, const int32_t *, int32_t) = nullptr;            // V2c
     int (*mtp_catchup)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
     int (*mtp_step)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
@@ -84,7 +87,16 @@ bool fle_basalt_mtp_on();
 bool fle_basalt_mtp_name_h();
 // V2c-B (FLE_BASALT_MTP_KETTE=1): the greedy draft chain on the device (llama_fle_mtp_chain_request / _get in llama.h)
 void    fle_basalt_mtp_chain_request(const llama_context * ctx_dft, int32_t n);
+void    fle_basalt_mtp_chain_wurf(float inv_td, uint64_t seed, uint64_t n);   // FLE_WURF
+void    fle_basalt_mtp_chain_stopp(int32_t (*weiter)(const float * feat, int32_t k));   // after chain_wurf: ends the chain early
+void    fle_basalt_mtp_vocab_kontext(const int32_t * ids, int32_t n);   // FLE_MTP_VOCAB_KONTEXT: joins the shortlist at the next draft step
+const float * fle_basalt_mtp_chain_feat();
+bool    fle_basalt_owns();
 int32_t fle_basalt_mtp_chain_get(const llama_context * ctx_dft, int32_t * tokens, int32_t n_max);
+// FLE 2.1 D1-S1 (FLE_BASALT_KETTE_TOK0): the last draft step of ctx_dft computed the whole chain (decode then leaves the logits row on the device), and
+// the last ubatch of ctx_dft was a draft step on Basalt (its graph did not run, so FLE_MTP_ARGMAX_GPU has no node result to read)
+bool    fle_basalt_mtp_chain_ready(const llama_context * ctx_dft);
+bool    fle_basalt_mtp_stepped(const llama_context * ctx_dft);
 // qwen4exp.cpp: FLE's draft shortlist head on the device (fle_mtp_vocab_w, fle_mtp_vocab_ids); false without a shortlist
 bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n);
 // V2f (Marble, FLE_BASALT_KAND=1): the window builds the top-n candidates of every output row on the device; decode leaves the logits rows on the device (read on demand)

@@ -1,4 +1,7 @@
 #include "llama-graph.h"
+#include <typeinfo>
+#include <cstdio>
+#include <cstdlib>
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1655,6 +1658,26 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_result::set_inputs_stub(const llama_ubatch * ubatch) {
+    for (auto & input : inputs) {
+        if (input->fle_stub_input()) {
+            input->set_input(ubatch);
+        }
+    }
+}
+
+bool llm_graph_result::can_reuse_stub(const llm_graph_params & params) {
+    if (!this->params.allow_reuse(params)) {
+        return false;
+    }
+    for (auto & input : inputs) {
+        if (input->fle_stub_input() && !input->can_reuse(params)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
@@ -1705,6 +1728,13 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
+        }
+        static const bool fle_grund = std::getenv("FLE_PROMPT_ZEIT") != nullptr && std::atoi(std::getenv("FLE_PROMPT_ZEIT")) >= 2;
+        static int fle_grund_n = 0;
+        if (fle_grund && !cur && fle_grund_n < 40) {
+            ++fle_grund_n;
+            const auto & fle_in = *input;
+            std::fprintf(stderr, "fle-zeit: no reuse (%u rows): %s\n", params.ubatch.n_tokens, typeid(fle_in).name());
         }
 
         res = res && cur;

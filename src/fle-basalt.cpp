@@ -95,8 +95,11 @@ void load_once() {
     resolve(h, "fle_basalt_window_run", a.window_run);
     resolve(h, "fle_basalt_window_commit", a.window_commit);
     resolve(h, "fle_basalt_state_digest", a.state_digest);
+    resolve(h, "fle_basalt_prompt_run", a.prompt_run);            // prefill stage 1b
+    resolve(h, "fle_basalt_mtp_prompt", a.mtp_prompt);            // prefill: draft-context prompt ubatches
     resolve(h, "fle_basalt_mtp_init", a.mtp_init);                // V2 (Marble)
     resolve(h, "fle_basalt_mtp_shadow_step", a.mtp_shadow_step);
+    resolve(h, "fle_basalt_mtp_vocab_add", a.mtp_vocab_add);
     resolve(h, "fle_basalt_mtp_vocab", a.mtp_vocab);              // V2c
     resolve(h, "fle_basalt_mtp_catchup", a.mtp_catchup);
     resolve(h, "fle_basalt_mtp_step", a.mtp_step);

@@ -476,6 +476,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    bool fle_prev_stub = false;   // FLE_GRAPH_STUB: gf_res_prev_active holds a stub graph (reused only for another stub ubatch)
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

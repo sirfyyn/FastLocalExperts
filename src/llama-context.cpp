@@ -24,6 +24,64 @@
 #include <unordered_map>
 #ifdef FLE_BASALT_DECODE
 #include "fle-basalt.h"
+
+#include <chrono>
+// FLE prefill stage 4 measurement (FLE_PROMPT_ZEIT=1, default off): where the time of a prompt ubatch (more than 8 tokens) goes, per context
+namespace {
+struct fle_zeit_acc {
+    const void * key = nullptr;
+    uint64_t n = 0, rows = 0, n_dec = 0, rows_dec = 0;
+    double pre = 0, apply = 0, build = 0, inputs = 0, run = 0, dec = 0;
+    uint64_t n_neu = 0, n_wechsel = 0;   // graphs built, of these because the other result slot was active
+};
+fle_zeit_acc g_fle_zeit[16];
+bool fle_zeit_on() {
+    static const bool on = std::getenv("FLE_PROMPT_ZEIT") != nullptr && std::strcmp(std::getenv("FLE_PROMPT_ZEIT"), "0") != 0;
+    return on;
+}
+bool fle_zeit_klein() {   // FLE_PROMPT_ZEIT=2: the small ubatches (windows, draft) too, one accumulator per context and row count
+    static const bool on = std::getenv("FLE_PROMPT_ZEIT") != nullptr && std::atoi(std::getenv("FLE_PROMPT_ZEIT")) >= 2;
+    return on;
+}
+const void * fle_zeit_key(const void * ctx, uint32_t rows) { return rows > 8 ? ctx : (const void *) ((const char *) ctx + rows); }
+double fle_zeit_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+fle_zeit_acc & fle_zeit_of(const void * key) {
+    for (auto & a : g_fle_zeit) {
+        if (a.key == key) return a;
+    }
+    for (auto & a : g_fle_zeit) {
+        if (a.key == nullptr) { a.key = key; return a; }
+    }
+    return g_fle_zeit[15];
+}
+void fle_zeit_print(const fle_zeit_acc & a) {
+    const double k = a.rows ? 1000.0 / (double) a.rows : 0.0, kd = a.rows_dec ? 1000.0 / (double) a.rows_dec : 0.0;
+    std::fprintf(stderr, "fle-zeit ctx %p: %llu ubatches %llu rows, ms per 1k rows: pre-hook %.2f, apply %.2f, graph build+alloc %.2f, set_inputs %.2f, run %.2f | decode calls %llu rows %llu: %.2f ms per 1k rows\n",
+                 a.key, (unsigned long long) a.n, (unsigned long long) a.rows, a.pre * k, a.apply * k, a.build * k, a.inputs * k, a.run * k,
+                 (unsigned long long) a.n_dec, (unsigned long long) a.rows_dec, a.dec * kd);
+}
+struct fle_zeit_dec {
+    const void * key;
+    uint32_t rows;
+    double t0;
+    fle_zeit_dec(const void * k, uint32_t r) : key(k), rows(r), t0((r > 8 && fle_zeit_on()) || fle_zeit_klein() ? fle_zeit_ms() : -1.0) {}
+    ~fle_zeit_dec() {
+        if (t0 < 0) return;
+        auto & a = fle_zeit_of(fle_zeit_key(key, rows));
+        a.dec += fle_zeit_ms() - t0;
+        ++a.n_dec;
+        a.rows_dec += rows;
+        if (rows > 8) {
+            if (a.n_dec % 4 == 0) fle_zeit_print(a);
+        } else if (a.n_dec % 200 == 0) {
+            const double u = 1000.0 / (double) a.n;
+            std::fprintf(stderr, "fle-zeit klein ctx %p, %u rows: %llu ubatches, us per ubatch: pre-hook %.1f, apply %.1f, graph %.1f, set_inputs %.1f, run %.1f | decode call %.1f | graphs built %llu (%.1f us each), %llu after the other slot\n",
+                         key, rows, (unsigned long long) a.n, a.pre * u, a.apply * u, a.build * u, a.inputs * u, a.run * u, a.dec * 1000.0 / (double) a.n_dec,
+                         (unsigned long long) a.n_neu, a.n_neu ? 1000.0 * a.build / (double) a.n_neu : 0.0, (unsigned long long) a.n_wechsel);
+        }
+    }
+};
+}  // namespace
 #endif
 #line 25
 
@@ -1970,17 +2028,33 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+thread_local bool fle_graph_stub_req = false;
+thread_local bool fle_graph_stub_built = false;
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const bool fle_zt = (ubatch.n_tokens > 8 && fle_zeit_on()) || fle_zeit_klein();
+    double fle_zt0 = fle_zt ? fle_zeit_ms() : 0.0, fle_zt1 = 0, fle_zt2 = 0, fle_zt3 = 0, fle_zt4 = 0;
 #ifdef FLE_BASALT_DECODE
     bool fle_basalt_replaced = false;
     if (fle_basalt_shadow_on()) { fle_basalt_replaced = fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied; S2b: true = Basalt replaces this ubatch
+    // FLE_GRAPH_STUB (default on, 0 = off; 22.12.2026): a prompt ubatch Basalt replaces gets a stub graph (inputs, logits, h_nextn; no layers), the full graph
+    // is built only if Basalt falls back. Graph build + alloc were 1.0 ms per 1k prompt rows.
+    // 1 = prompt ubatches of the target (zt11b 22.12.: -0.9 %, 8/8 identical), 2 = its decode windows and steps too, 3 = and the draft context's ubatches
+    static const int fle_stub_env = [] { const char * e = std::getenv("FLE_GRAPH_STUB"); return e == nullptr ? 1 : std::atoi(e); }();
+    const bool fle_stub_want = fle_basalt_replaced &&
+            (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? fle_stub_env >= 3 : fle_stub_env >= (ubatch.n_tokens > 8 ? 1 : 2));
+#else
+    const bool fle_stub_want = false;
 #endif
+    bool fle_stub_now = false;
 #line 1828
+    if (fle_zt) { fle_zt1 = fle_zeit_ms(); }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    if (fle_zt) { fle_zt2 = fle_zeit_ms(); }
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1989,11 +2063,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    if (!graph_reuse_disable && gf_res_prev_active == res && fle_prev_stub == fle_stub_want &&
+            (fle_stub_want ? res->can_reuse_stub(gparams) : res->can_reuse(gparams))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        fle_stub_now = fle_stub_want;
     } else {
+        if (fle_zt) {
+            auto & a = fle_zeit_of(fle_zeit_key(this, ubatch.n_tokens));
+            ++a.n_neu;
+            a.n_wechsel += gf_res_prev_active != res;
+        }
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2002,7 +2083,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        fle_graph_stub_req = fle_stub_want;
+        fle_graph_stub_built = false;
         gf = model.build_graph(gparams);
+        fle_graph_stub_req = false;
+        fle_stub_now = fle_graph_stub_built;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2019,20 +2104,45 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        fle_prev_stub = fle_stub_now;   // a stub graph is reused only for another stub ubatch
     }
 
+    if (fle_zt) { fle_zt3 = fle_zeit_ms(); }
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        // a stub graph leaves most inputs unallocated (the FIXME above) and computes nothing: no inputs then
+        if (!fle_stub_now) {
+            res->set_inputs(&ubatch);
+        } else {
+            res->set_inputs_stub(&ubatch);
+        }
+        if (fle_zt) { fle_zt4 = fle_zeit_ms(); }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
 #ifdef FLE_BASALT_DECODE
     if (fle_basalt_replaced) { fle_basalt_replaced = fle_basalt_replace_run(*this, ubatch, res); }   // S2b: Basalt computes this step (true) instead of graph_compute
+    if (!fle_basalt_replaced && fle_stub_now) {
+        // Basalt fell back: the full graph after all (FLE_GRAPH_STUB)
+        static int fle_stub_fb = 0;
+        if (fle_stub_fb++ < 4) { LLAMA_LOG_WARN("%s: fle-graph-stub: Basalt fell back, building the full graph (%d)\n", __func__, fle_stub_fb); }
+        res->reset();
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        gf = model.build_graph(gparams);
+        if (!gf || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: fle-graph-stub: failed to build the full graph\n", __func__);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
+        }
+        gf_res_prev_active = res;
+        fle_prev_stub = false;
+        res->set_inputs(&ubatch);
+    }
     const auto status = fle_basalt_replaced ? GGML_STATUS_SUCCESS : graph_compute(res->get_gf(), ubatch.n_tokens > 1);
 #else
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2042,6 +2152,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    if (fle_zt) {
+        auto & a = fle_zeit_of(fle_zeit_key(this, ubatch.n_tokens));
+        const double t5 = fle_zeit_ms();
+        a.pre += fle_zt1 - fle_zt0; a.apply += fle_zt2 - fle_zt1; a.build += fle_zt3 - fle_zt2; a.inputs += fle_zt4 - fle_zt3; a.run += t5 - fle_zt4;
+        ++a.n;
+        a.rows += ubatch.n_tokens;
     }
 
 #ifdef FLE_BASALT_DECODE
@@ -2306,6 +2423,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const fle_zeit_dec fle_zd(this, (uint32_t) batch_inp.tokens.size());
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2631,8 +2749,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
                 // FLE_MTP_ARGMAX_GPU=1: the draft graph computed the greedy token of each row ("fle_mtp_argmax", one of the last nodes); copy those 4 bytes per row
                 // into a pinned buffer and leave the logits rows on the device (read on demand by fle_lazy_flush, e.g. for penalties or the sampler chain).
+                // FLE 2.1 D1-S1 (FLE_BASALT_KETTE_TOK0=1|2): Basalt computed this draft step together with the whole greedy chain; the draft takes token 0 from
+                // the chain (common/speculative.cpp), so the row stays on the device (read on demand by fle_lazy_flush when the draft falls back to the row).
+                static const bool fle_k0 = [] { const char * e = std::getenv("FLE_BASALT_KETTE_TOK0"); return e != nullptr && (*e == '1' || *e == '2'); }();
+                if (fle_k0 && !fle_lazy && n_outputs_prev == 0 && (int64_t) n_outputs == (int64_t) n_outputs_all && fle_basalt_mtp_chain_ready(this)) {
+                    fle_lazy_t = t_logits;
+                    fle_lazy_n = n_outputs;
+                    fle_lazy   = true;
+                }
                 static const bool fle_am_gpu = [] { const char * e = std::getenv("FLE_MTP_ARGMAX_GPU"); return e != nullptr && *e == '1'; }();
-                if (fle_am_gpu && !fle_lazy && n_outputs_prev == 0 && (int64_t) n_outputs == (int64_t) n_outputs_all && n_outputs <= 16) {
+                // (a draft step Basalt computed did not run the graph: its "fle_mtp_argmax" node holds an old result)
+                if (fle_am_gpu && !fle_lazy && n_outputs_prev == 0 && (int64_t) n_outputs == (int64_t) n_outputs_all && n_outputs <= 16 && !fle_basalt_mtp_stepped(this)) {
                     ggml_cgraph * gf_am = res->get_gf();
                     ggml_tensor * t_am  = nullptr;
                     for (int k = ggml_graph_n_nodes(gf_am) - 1, k_end = std::max(0, k - 32); k >= k_end; --k) {
@@ -5447,6 +5574,46 @@ void llama_fle_mtp_chain_request(llama_context * ctx_dft, int32_t n) {
     fle_basalt_mtp_chain_request(ctx_dft, n);
 #else
     (void) ctx_dft; (void) n;
+#endif
+}
+
+void llama_fle_mtp_chain_wurf(float inv_td, uint64_t seed, uint64_t n) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_mtp_chain_wurf(inv_td, seed, n);
+#else
+    (void) inv_td; (void) seed; (void) n;
+#endif
+}
+
+bool llama_fle_basalt_owns(void) {
+#ifdef FLE_BASALT_DECODE
+    return fle_basalt_owns();
+#else
+    return true;
+#endif
+}
+
+void llama_fle_mtp_chain_stopp(int32_t (*weiter)(const float * feat, int32_t k)) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_mtp_chain_stopp(weiter);
+#else
+    (void) weiter;
+#endif
+}
+
+void llama_fle_mtp_vocab_kontext(const int32_t * ids, int32_t n) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_mtp_vocab_kontext(ids, n);
+#else
+    (void) ids; (void) n;
+#endif
+}
+
+const float * llama_fle_mtp_chain_feat(void) {
+#ifdef FLE_BASALT_DECODE
+    return fle_basalt_mtp_chain_feat();
+#else
+    return nullptr;
 #endif
 }
 

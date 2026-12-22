@@ -16,6 +16,31 @@ endif()
 
 set(FLE_BASALT_KERNELS src/models/qwen4exp/kernels)
 set(FLE_BASALT_KCUDA   src/kernels/cuda)
+set(FLE_BASALT_PREFILL src/models/qwen4exp/prefill)
+
+# Stage 1a (prefill in FLE): Basalt v0.10.0's prompt-path building blocks (cad2bacd, MIT), built and linked but not called
+# yet.  MMQ (llama.cpp's grouped quantized GEMM) as Basalt builds it: one instance per format, the activation quantizers,
+# and the host symbols (Basalt cmake/cpu_prefill_libs.cmake:161-180).
+set(FLE_BASALT_MMQ_TYPES q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
+set(FLE_BASALT_MMQ_FAST src/prefill/moe_mmq.cu src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+foreach(_t IN LISTS FLE_BASALT_MMQ_TYPES)
+    list(APPEND FLE_BASALT_MMQ_FAST src/prefill/mmq/instances/mmq_${_t}.cu)
+endforeach()
+set(FLE_BASALT_PROMPT_SOURCES
+    ${FLE_BASALT_PREFILL}/gemm.cu                      # the prompt chunk's dense GEMMs (cuBLAS / cuBLASLt, q8_multi, hc8)
+    ${FLE_BASALT_PREFILL}/kernels.cu                   # hc / route / combine / norm_rope / swiglu ... over T rows
+    ${FLE_BASALT_KCUDA}/dequant_bf16.cu                # K-quant rows to BF16 / FP16 for cuBLAS
+    ${FLE_BASALT_KERNELS}/router_top10.cu              # the prompt route when the warp router does not apply
+    src/prefill/q8_gemm.cu                             # Q8_0 x int8 TMA tensor-core GEMM
+    ${FLE_BASALT_MMQ_FAST}
+    src/prefill/mmq/quantize_swiglu.cu
+    fle/fle_prefill_stubs.cu                           # FLE: entry points of the prompt parts not taken (Apache-2.0 / unused)
+    ${FLE_BASALT_KCUDA}/gdn_prompt.cu                  # stage 1b: chunked GDN of a prompt chunk (Apache-2.0, Infernix / ninfer via Basalt; Nr. 1977)
+    fle/fle_prompt.cu                                  # stage 1b: the layer chain over a prompt ubatch's rows (fle_basalt_prompt_run)
+    fle/fle_prompt_attn.cu                             # stage 3: QSA prompt attention, query-tile block union over FLE's q8_0 cells (Apache-2.0 section, Nr. 1977)
+    ${FLE_BASALT_PREFILL}/moe_fused.cu                 # Ikarus (Nr. 2418/2419): the GPU grouping and int8 activations of Basalt's fused prompt experts
+    ${FLE_BASALT_PREFILL}/moe_fused_iq.cu              # Ikarus: the fused int8 v2 expert kernels on FLE's GGUF blocks (Q4_K, Q5_K added for FLE)
+)
 
 set(FLE_BASALT_SOURCES
     # hyper-connection read, mid chain (GDN), dense tensor-core projections
@@ -67,6 +92,7 @@ set(FLE_BASALT_SOURCES
     fle/fle_check.cu                                   # S1: checks (layer 0 chain, expert parity)
     fle/fle_shadow.cu                                  # S2a: shadow mode (hand-over kernels, step T = 1)
     fle/fle_q8.cu                                      # S5: FLE's q8_0 indexer rows (write, hand-over), ggml's quantize rule
+    ${FLE_BASALT_PROMPT_SOURCES}                       # stage 1a: prompt-path building blocks, not called yet
 )
 
 # --use_fast_math only for the files Basalt builds with it (Basalt CMakeLists.txt:918-940)
@@ -86,8 +112,25 @@ set(FLE_BASALT_FAST_MATH
 foreach(_f IN LISTS FLE_BASALT_FAST_MATH)
     set_source_files_properties(${_f} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 endforeach()
+# stage 1a: MMQ as Basalt builds it (--use_fast_math on the kernel files, --extended-lambda on all of MMQ)
+foreach(_f IN LISTS FLE_BASALT_MMQ_FAST)
+    set_source_files_properties(${_f} PROPERTIES COMPILE_OPTIONS "--use_fast_math;--extended-lambda")
+endforeach()
+set_source_files_properties(src/prefill/mmq/quantize_swiglu.cu PROPERTIES COMPILE_OPTIONS "--extended-lambda")
+# the fused prompt experts as Basalt builds them (cmake/cpu_prefill_libs.cmake: --extended-lambda -use_fast_math)
+set_source_files_properties(${FLE_BASALT_PREFILL}/moe_fused.cu ${FLE_BASALT_PREFILL}/moe_fused_iq.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math;--extended-lambda")
 
-add_library(fle-basalt SHARED ${FLE_BASALT_SOURCES})
+# FP8 hyper-connections of the prompt chain: NInfer's row-scaled E4M3 TMA GEMM (Apache-2.0, Nr. 1977) uses the block-scaled FP8 mma, which needs
+# the a-variant of the architecture (Basalt builds it for sm_120a too): its own object library, linked into the one shared library
+add_library(fle-basalt-fp8 OBJECT ${FLE_BASALT_KCUDA}/fp8_gemm.cu)
+set_target_properties(fle-basalt-fp8 PROPERTIES
+    CXX_STANDARD 20 CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES 120a CUDA_RUNTIME_LIBRARY Shared
+    CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON)
+target_include_directories(fle-basalt-fp8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(fle-basalt-fp8 PRIVATE BASALT_CUDA_CC=120)
+target_compile_options(fle-basalt-fp8 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+
+add_library(fle-basalt SHARED ${FLE_BASALT_SOURCES} $<TARGET_OBJECTS:fle-basalt-fp8>)
 
 set_target_properties(fle-basalt PROPERTIES
     CXX_STANDARD 20
@@ -119,7 +162,7 @@ target_compile_options(fle-basalt PRIVATE
 target_link_options(fle-basalt PRIVATE
     "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/fle_basalt.version"
     "LINKER:--no-undefined")
-target_link_libraries(fle-basalt PRIVATE CUDA::cudart ${CMAKE_DL_LIBS} Threads::Threads)
+target_link_libraries(fle-basalt PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt ${CMAKE_DL_LIBS} Threads::Threads)   # cuBLAS(Lt): stage 1a prompt GEMMs
 
 # The test programs below are dev tools (they need a GPU and a model): built only with LLAMA_BUILD_TESTS, so a release
 # build (fle-binaries.yml, tests off) ships libfle-basalt.so alone.

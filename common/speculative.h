@@ -83,6 +83,9 @@ struct common_speculative_draft_params {
     // FLE_MTP_STRAFEN: sampling parameters of the request (penalties), so that the MTP draft applies the same penalties as the main path.
     // nullptr = no penalties in the draft.
     const common_params_sampling * sampling = nullptr;
+
+    // FLE_WURF: the target's sampler (seed and index of the next token), nullptr = argmax drafts
+    const struct common_sampler * smpl_tgt = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

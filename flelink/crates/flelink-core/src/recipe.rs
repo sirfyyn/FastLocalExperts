@@ -1407,7 +1407,9 @@ pub fn find(home: &Path, what: &str) -> Result<Recipe> {
 fn size_family(id: &str) -> String {
     id.split('-')
         .filter(|p| {
-            !(p.len() > 2 && p.ends_with("gb") && p[..p.len() - 2].bytes().all(|b| b.is_ascii_digit()))
+            !(p.len() > 2
+                && p.ends_with("gb")
+                && p[..p.len() - 2].bytes().all(|b| b.is_ascii_digit()))
         })
         .collect::<Vec<_>>()
         .join("-")
@@ -1480,16 +1482,34 @@ mod tests {
     #[test]
     fn other_size_takes_the_largest_that_fits() {
         let all = builtin();
-        assert_eq!(size_family("tess-35b-a3b-16gb-abliterated"), "tess-35b-a3b-abliterated");
-        assert_eq!(size_family("tess-35b-a3b-16gb-quality"), "tess-35b-a3b-quality");
+        assert_eq!(
+            size_family("tess-35b-a3b-16gb-abliterated"),
+            "tess-35b-a3b-abliterated"
+        );
+        assert_eq!(
+            size_family("tess-35b-a3b-16gb-quality"),
+            "tess-35b-a3b-quality"
+        );
         assert_eq!(size_family("tess-35b-a3b"), "tess-35b-a3b");
         let base = all.iter().find(|r| r.id == "tess-35b-a3b").unwrap();
         let upto = |g: u32| move |x: &Recipe| x.requires.vram_gib.unwrap_or(0) <= g;
-        assert_eq!(other_size(&all, base, upto(16)).unwrap().id, "tess-35b-a3b-16gb");
-        assert_eq!(other_size(&all, base, upto(24)).unwrap().id, "tess-35b-a3b-24gb");
+        assert_eq!(
+            other_size(&all, base, upto(16)).unwrap().id,
+            "tess-35b-a3b-16gb"
+        );
+        assert_eq!(
+            other_size(&all, base, upto(24)).unwrap().id,
+            "tess-35b-a3b-24gb"
+        );
         assert!(other_size(&all, base, upto(8)).is_none());
-        let abl = all.iter().find(|r| r.id == "tess-35b-a3b-abliterated").unwrap();
-        assert_eq!(other_size(&all, abl, upto(16)).unwrap().id, "tess-35b-a3b-16gb-abliterated");
+        let abl = all
+            .iter()
+            .find(|r| r.id == "tess-35b-a3b-abliterated")
+            .unwrap();
+        assert_eq!(
+            other_size(&all, abl, upto(16)).unwrap().id,
+            "tess-35b-a3b-16gb-abliterated"
+        );
     }
 
     /// Every file in recipes/ ships in the binary. kate-27b-dspine.toml lay there from 0.1.16 on but was missing from
@@ -1637,8 +1657,14 @@ mod tests {
                 env.into_iter()
                     .filter(|(k, _)| {
                         !k.starts_with("FLE_BASALT")
-                            && !["FLE_GDN_PROLOGUE", "FLE_MOE_PF", "FLE_HC_PF", "FLE_QSA_ROWS", "FLE_PREFILL_LEAN"]
-                                .contains(&k.as_str())
+                            && ![
+                                "FLE_GDN_PROLOGUE",
+                                "FLE_MOE_PF",
+                                "FLE_HC_PF",
+                                "FLE_QSA_ROWS",
+                                "FLE_PREFILL_LEAN",
+                            ]
+                            .contains(&k.as_str())
                     })
                     .collect::<Vec<_>>()
             };
@@ -1721,18 +1747,103 @@ mod tests {
         let after = |args: &[String], flag: &str| {
             args[args.iter().position(|a| a == flag).unwrap() + 1].clone()
         };
-        let mit: Vec<_> = builtin().into_iter().filter(|r| r.run.env.contains_key("FLE_HC_PF")).collect();
-        assert!(mit.iter().any(|r| r.id == "tess-35b-a3b"), "the 32 GB recipe carries the prefill switches");
+        let mit: Vec<_> = builtin()
+            .into_iter()
+            .filter(|r| r.run.env.contains_key("FLE_HC_PF"))
+            .collect();
+        assert!(
+            mit.iter().any(|r| r.id == "tess-35b-a3b"),
+            "the 32 GB recipe carries the prefill switches"
+        );
         for r in &mit {
             let lin = r.for_machine("linux", 64 << 30);
-            assert_eq!(after(&lin.run.args, "-ub"), after(&lin.run.args, "-b"), "{}", r.id);
-            assert_eq!(lin.run.env.get("FLE_QSA_ROWS").map(String::as_str), Some("512"), "{}", r.id);
-            assert_eq!(lin.run.env.get("FLE_PREFILL_LEAN").map(String::as_str), Some("1"), "{}", r.id);
-            assert!(!r.run.unset_env.iter().any(|k| k == "FLE_PREFILL_LEAN"), "{}", r.id);
+            assert_eq!(
+                after(&lin.run.args, "-ub"),
+                after(&lin.run.args, "-b"),
+                "{}",
+                r.id
+            );
+            assert_eq!(
+                lin.run.env.get("FLE_QSA_ROWS").map(String::as_str),
+                Some("512"),
+                "{}",
+                r.id
+            );
+            assert_eq!(
+                lin.run.env.get("FLE_PREFILL_LEAN").map(String::as_str),
+                Some("1"),
+                "{}",
+                r.id
+            );
+            assert!(
+                !r.run.unset_env.iter().any(|k| k == "FLE_PREFILL_LEAN"),
+                "{}",
+                r.id
+            );
             let win = r.for_machine("windows", 64 << 30);
-            assert_ne!(after(&win.run.args, "-ub"), after(&lin.run.args, "-ub"), "{}", r.id);
-            assert_eq!(after(&win.run.args, "-ub"), after(&win.run.args, "-b"), "{}", r.id);
-            assert!(!win.run.env.contains_key("FLE_HC_PF") && !win.run.env.contains_key("FLE_QSA_ROWS"), "{}", r.id);
+            assert_ne!(
+                after(&win.run.args, "-ub"),
+                after(&lin.run.args, "-ub"),
+                "{}",
+                r.id
+            );
+            assert_eq!(
+                after(&win.run.args, "-ub"),
+                after(&win.run.args, "-b"),
+                "{}",
+                r.id
+            );
+            assert!(
+                !win.run.env.contains_key("FLE_HC_PF") && !win.run.env.contains_key("FLE_QSA_ROWS"),
+                "{}",
+                r.id
+            );
+        }
+    }
+
+    /// 2.1.0: prompts on Basalt's kernels, shared draws and early end of the draft chain in the two 32 GB recipes, only
+    /// where Basalt runs (Linux); Windows keeps three fixed drafts. They need the 2.1.0 engine.
+    #[test]
+    fn tess_32gb_basalt_prompt_and_shared_draws_on_linux_only() {
+        let n_max = |args: &[String]| {
+            args[args
+                .iter()
+                .rposition(|a| a == "--spec-draft-n-max")
+                .unwrap()
+                + 1]
+            .clone()
+        };
+        let mit: Vec<_> = builtin()
+            .into_iter()
+            .filter(|r| r.run.env.contains_key("FLE_BASALT_PROMPT"))
+            .collect();
+        let ids: Vec<_> = mit.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            ids.contains(&"tess-35b-a3b")
+                && ids.contains(&"tess-35b-a3b-abliterated")
+                && ids.len() == 2,
+            "{ids:?}"
+        );
+        for r in &mit {
+            assert_eq!(r.engine.min_version.as_deref(), Some("v2.1.0"), "{}", r.id);
+            let lin = r.for_machine("linux", 64 << 30);
+            assert_eq!(n_max(&lin.run.args), "5", "{}", r.id);
+            assert_eq!(
+                lin.run.env.get("FLE_WURF_HALT").map(String::as_str),
+                Some("1"),
+                "{}",
+                r.id
+            );
+            let win = r.for_machine("windows", 64 << 30);
+            assert_eq!(n_max(&win.run.args), "3", "{}", r.id);
+            assert!(
+                !win.run
+                    .env
+                    .keys()
+                    .any(|k| k.starts_with("FLE_WURF") || k.starts_with("FLE_BASALT")),
+                "{}",
+                r.id
+            );
         }
     }
 

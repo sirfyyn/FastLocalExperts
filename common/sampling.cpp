@@ -1,3 +1,4 @@
+#include "../include/fle_wurf.h"
 #include "sampling.h"
 
 #include "common.h"
@@ -136,6 +137,11 @@ struct common_sampler {
     // mit -INFINITY hinten, die übrigen Werte ändert der Bias nicht).  Leer = keine Sperren (Normalweg, keine Mehrarbeit).
     std::vector<llama_token> fle_bann = {};
 
+    // FLE_WURF: position noise instead of the generator (set in common_sampler_init); fle_wurf_n = generated tokens accepted so far
+    bool     fle_wurf      = false;
+    uint64_t fle_wurf_seed = 0;
+    uint64_t fle_wurf_n    = 0;
+
     bool fle_gebannt(llama_token id) const {
         return std::binary_search(fle_bann.begin(), fle_bann.end(), id);
     }
@@ -170,6 +176,7 @@ struct common_sampler {
 
     void reset() {
         prev.clear();
+        fle_wurf_n = 0;
 
         llama_sampler_reset(chain);
     }
@@ -546,6 +553,18 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // FLE_WURF: only where the chain ends in the plain draw from the softmax
+    {
+        static const bool an = [] { const char * e = std::getenv("FLE_WURF"); return e != nullptr && *e == '1'; }();
+        bool xtc = false, adaptiv = false;
+        for (const auto s : params.samplers) {
+            xtc |= s == COMMON_SAMPLER_TYPE_XTC && params.xtc_probability > 0.0f;
+            adaptiv |= s == COMMON_SAMPLER_TYPE_ADAPTIVE_P;
+        }
+        result->fle_wurf      = an && params.temp > 0.0f && params.dynatemp_range <= 0.0f && params.mirostat == 0 && !xtc && !adaptiv;
+        result->fle_wurf_seed = llama_sampler_get_seed(result->chain);
+    }
+
     // FLE_SAMPLE_TOPK: Schnellweg nur, wenn vor top_k nichts den ganzen Wortschatz braucht
     {
         static const bool fle_an = fle_default_on("FLE_SAMPLE_TOPK");  // v1.5.1: on by default
@@ -697,6 +716,7 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+    gsmpl->fle_wurf_n += is_generated;
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -720,6 +740,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .fle_k   = */ gsmpl->fle_k,
         /* .fle_frei = */ false,
         /* .fle_bann = */ gsmpl->fle_bann,
+        /* .fle_wurf = */ gsmpl->fle_wurf,
+        /* .fle_wurf_seed = */ gsmpl->fle_wurf_seed,
+        /* .fle_wurf_n = */ gsmpl->fle_wurf_n,
     };
 }
 
@@ -741,6 +764,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->fle_wurf = src->fle_wurf; dst->fle_wurf_seed = src->fle_wurf_seed; dst->fle_wurf_n = src->fle_wurf_n;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -799,6 +823,35 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 
+// FLE_WURF: the draw over the chain's final candidates (top-k / top-p / temperature applied) with the noise of this token's index
+static void fle_wurf_ziehen(struct common_sampler * gsmpl) {
+    auto & cur_p = gsmpl->cur_p;
+    if (!gsmpl->fle_wurf || cur_p.size <= 1) {
+        return;
+    }
+    const uint64_t key = fle_wurf_key(gsmpl->fle_wurf_seed, gsmpl->fle_wurf_n);
+    float best = -INFINITY;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        if (cur_p.data[i].logit == -INFINITY) {
+            continue;
+        }
+        const float s = cur_p.data[i].logit + fle_wurf_gumbel(key, (uint32_t) cur_p.data[i].id);
+        if (s > best) {
+            best = s;
+            cur_p.selected = (int64_t) i;
+        }
+    }
+}
+
+bool common_sampler_wurf(const struct common_sampler * gsmpl, uint64_t & seed, uint64_t & n) {
+    if (gsmpl == nullptr || !gsmpl->fle_wurf) {
+        return false;
+    }
+    seed = gsmpl->fle_wurf_seed;
+    n    = gsmpl->fle_wurf_n;
+    return true;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     const bool fle_mess = g_fle_sz.alle > 0;
     const int64_t fle_a = fle_mess ? ggml_time_us() : 0;
@@ -852,6 +905,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    fle_wurf_ziehen(gsmpl);
     const int64_t fle_d = fle_mess ? ggml_time_us() : 0;
     if (fle_mess) {
         g_fle_sz.n++;
@@ -892,6 +946,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    fle_wurf_ziehen(gsmpl);
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 

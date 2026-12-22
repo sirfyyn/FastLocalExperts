@@ -93,6 +93,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
+// FLE_WURF=1 (fle_wurf.h): true when this sampler draws with position noise; n = index of the next generated token
+bool common_sampler_wurf(const struct common_sampler * gsmpl, uint64_t & seed, uint64_t & n);
+
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 

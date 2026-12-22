@@ -779,7 +779,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     hc_mix fle_pf_next = { nullptr, nullptr };
     bool   fle_pf_have = false;
 
-    for (int il = 0; il < n_layer; ++il) {
+    // FLE_GRAPH_STUB (22.12.2026): Basalt's prompt chain computes this ubatch and writes logits and h_nextn into this graph's tensors,
+    // so the layers are left out (not when the layer inputs or the embeddings are read from the graph)
+    const bool fle_stub = fle_graph_stub_req && !cparams.embeddings &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; });
+    if (fle_stub) {
+        fle_graph_stub_built = true;
+    }
+
+    for (int il = 0; !fle_stub && il < n_layer; ++il) {
         const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (want_layer_inp && !fle_dflash_hcmix) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -1139,17 +1147,26 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res_hc = abl_mtp(res_hc);
     cb(res_hc, "mtp_eh_proj", il);
 
-    hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
-    ggml_tensor * cur    = attn_mix.cur;
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
-    cur    = abl_mtp(cur);
-    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+    // FLE_GRAPH_STUB=3: Basalt computes this draft ubatch and writes logits and h_nextn into this graph's tensors: the block is left out
+    const bool fle_stub = fle_graph_stub_req && !cparams.embeddings;
+    if (fle_stub) {
+        fle_graph_stub_built = true;
+    }
 
-    hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-    cur    = ffn_mix.cur;
-    cur    = build_layer_ffn(cur, il);
-    cur    = abl_mtp(cur);
-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    ggml_tensor * cur = nullptr;
+    if (!fle_stub) {
+        hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+        cur    = attn_mix.cur;
+        cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+        cur    = abl_mtp(cur);
+        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+
+        hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+        cur    = ffn_mix.cur;
+        cur    = build_layer_ffn(cur, il);
+        cur    = abl_mtp(cur);
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    }
 
     // the next draft step reads this residual as its h
     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
@@ -2015,6 +2032,7 @@ public:
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool fle_stub_input() const override { return true; }   // the PLE rows go to Basalt (fle_basalt_note_ple_rows)
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
@@ -2096,7 +2114,17 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
+        // FLE_PLE_PREFETCH: 0 never, 1 always; unset: not for ubatches fle-basalt's prompt chain computes (FLE_BASALT_PROMPT=2, > 8 rows) - the chain
+        // reads the rows on its own threads and FLE's graph does not run (zt3 21.12.2026: set_inputs 3.70 -> 0.26 ms per 1k rows, the chain unchanged)
+        static const int pf_mode = std::getenv("FLE_PLE_PREFETCH") != nullptr ? std::atoi(std::getenv("FLE_PLE_PREFETCH")) : -1;
+        static const bool chain_env = std::getenv("FLE_BASALT_PROMPT") != nullptr && std::string(std::getenv("FLE_BASALT_PROMPT")) == "2";
+        bool pf_off = pf_mode == 0;
+#ifdef FLE_BASALT_DECODE
+        if (pf_mode < 0 && chain_env && n_tokens > 8 && fle_basalt_shadow_on()) { pf_off = true; }
+#else
+        (void) chain_env;
+#endif
+        const bool prefetch = !pf_off && model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }

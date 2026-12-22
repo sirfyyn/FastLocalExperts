@@ -180,6 +180,15 @@ Basalt's own wording (`THIRD_PARTY_LICENSES`): the query heads as the MMA's colu
 fragment exchange, the INT8-to-fp16 expansion, and a whole-prefix packet of one sequence's queries sharing the staged tile.
 The rest of the file and of Basalt is not from NInfer. NInfer itself is the base of Infernix (see `NOTICE-infernix.md`).
 
+Stage 1a (prefill in FLE, Basalt v0.10.0 `cad2bacd`, taken under decision Nr. 1977): `src/models/qwen4exp/prefill/kernels_body_hc.inc`,
+two sections marked `BEGIN Apache-2.0 section` ... `END Apache-2.0 section`: `gr_up_mix_q_kernel` with its helpers `uq_mma`, `um_col`
+(Basalt v0.10.0 lines 213-366) and `hc_read_kernel` (lines 399-570), the prompt path's hyper-connection passes. Basalt's wording
+(`THIRD_PARTY_LICENSES` lines 522-526): they follow NInfer's fused prefill mix (`src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh`,
+`shapes/fused_h2048.cu`): the BF16 four-stream residual, one block per token that combines, norms, takes the four injection dots and
+encodes the down product's 8-bit rows, and the up product with the stream mix in its epilogue. Licensed under the Apache License,
+Version 2.0 ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE changed nothing in them but the markers and the notice
+lines; their launchers (`hc_read`, `hc_read_f8`, `gr_up_mix_q`, `gr_up_mix_f8` in `kernels_body_entry.inc`) are Basalt's, unchanged.
+
 ### Apache-licensed Basalt parts that were left out
 
 | Basalt part | Origin | What FLE did |
@@ -190,7 +199,8 @@ The rest of the file and of Basalt is not from NInfer. NInfer itself is the base
 | `include/basalt/core/draft_cum.hpp` | NInfer speculative controller, Apache-2.0 | not taken; the MTP draft-chain kernels of `verify_kernels.cu` that used it were removed (FLE drafts in ggml) |
 | `dense_sk.cu`, `dense_w8a8.cu`, `qsa_topk_part.cu`, `head_topk.cu`, `q8_mma.cu` | NInfer / Infernix, Apache-2.0 | not taken; `fle/fle_stubs.cu` answers `dense_sk_supported() == false` |
 
-Everything else of Basalt's Apache-licensed material (prefill, FP4 / FP8 GEMMs, the draft models, the dense stack) is not part of FLE.
+Everything else of Basalt's Apache-licensed material (the rest of the prefill: QSA prompt attention and top-k, int8 W8A8
+GEMM; FP4 / FP8 GEMMs, the draft models, the dense stack) is not part of FLE; stage 1a's stubs for it are listed below.
 
 ## Build and checks
 
@@ -198,3 +208,174 @@ Everything else of Basalt's Apache-licensed material (prefill, FP4 / FP8 GEMMs, 
   `-DBASALT_CUDA_CC=120`, `--use_fast_math` only on the files Basalt builds with it, `-fvisibility=hidden` and a version script that
   exports only `fle_basalt_*` (`nm -D` is part of the S0 check).
 - `third_party/basalt/tools/check_cu_includes.sh` and `check_pdl_order.py` (with their allow lists) are Basalt's checks, adapted as noted in their headers.
+
+## Stage 1a (prefill in FLE): prompt-path building blocks from Basalt v0.10.0
+
+Source: **Basalt** v0.10.0, commit `cad2bacda0aa37ff0b4276546ebbce1ceda7e03a`, Copyright (c) 2026 Jesús Gulfo, **MIT License**
+(the same licence text as above). Built into `libfle-basalt.so` and linked, **not called yet**: no FLE code path reaches them,
+decode behaviour is unchanged. Each file carries the header
+
+    Adapted from Basalt <path> @ cad2bacd (v0.10.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+
+(MMQ, `moe_mmq.cu`, `dequant_bf16.cu` and `ggml.h` instead name llama.cpp as the origin of their code; two kernels of
+`kernels_body_hc.inc` are NInfer-derived, Apache-2.0, see "NInfer (Apache License 2.0), kept") and, where FLE changed it,
+a line `FLE changes (stage 1a): ...`. Only files that did not exist in this tree were added; where a v0.10.0 file needed a helper
+that an existing (07bf510c) header lacks, the helper was added to that header and nothing else in it changed (below).
+cuBLAS and cuBLASLt (NVIDIA CUDA Toolkit) are now linked into `libfle-basalt.so` (Basalt loads them with dlopen instead).
+
+57 files, 9780 lines (with the added headers):
+
+| File (below `third_party/basalt/`) | Lines | FLE changes |
+|---|---:|---|
+| `include/basalt/core/on_device.hpp` | 23 | none (header added) |
+| `include/basalt/ggml/ggml.h` | 133 | none (header added); ggml_blck_size / ggml_type_size / ggml_type_name are defined in fle_prefill_stubs.cu. |
+| `include/basalt/kernels/dequant_bf16.hpp` | 28 | none (header added) |
+| `include/basalt/kernels/gdn_prompt.hpp` | 44 | none (header added); since stage 1b its source gdn_prompt.cu is taken (Apache-2.0, see "Stage 1b"). |
+| `include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp` | 72 | declarations only; qsa_prompt_union*.cu (Apache-2.0) are not taken, qsa_prompt_union_warm is a no-op in fle_prefill_stubs.cu. |
+| `include/basalt/models/qwen4exp/kernels/router_top10.hpp` | 23 | none (header added) |
+| `include/basalt/models/qwen4exp/prefill/gemm.hpp` | 161 | none (header added) |
+| `include/basalt/models/qwen4exp/prefill/kernels.hpp` | 170 | none (header added) |
+| `include/basalt/prefill/i8_gemm.hpp` | 62 | declarations only; i8_gemm.cu (Apache-2.0) is not taken, its entry points stop with a message (fle_prefill_stubs.cu). |
+| `include/basalt/prefill/i8_rows.cuh` | 69 | none (header added) |
+| `include/basalt/prefill/moe_fp4.hpp` | 165 | declarations only; moe_fp4*.cu (Apache-2.0) are not taken, fp4::warm is a no-op (fle_prefill_stubs.cu). |
+| `include/basalt/prefill/moe_mmq.hpp` | 157 | none (header added) |
+| `include/basalt/prefill/moe_mxfp8.hpp` | 83 | declarations only; moe_mxfp8.cu is not taken, its entry points stop with a message (fle_prefill_stubs.cu). |
+| `include/basalt/prefill/q8_gemm.hpp` | 71 | none (header added) |
+| `src/kernels/cuda/dequant_bf16.cu` | 282 | the include of core/progress.hpp dropped; a failed launch ends with std::exit(1) instead of core::end_engine(1). |
+| `src/models/qwen4exp/kernels/router_top10.cu` | 239 | none (header added) |
+| `src/models/qwen4exp/prefill/gemm.cu` | 819 | none (header added) |
+| `src/models/qwen4exp/prefill/kernels.cu` | 354 | none (header added) |
+| `src/models/qwen4exp/prefill/kernels_body.inc` | 69 | none (header added) |
+| `src/models/qwen4exp/prefill/kernels_body_entry.inc` | 331 | none (header added) |
+| `src/models/qwen4exp/prefill/kernels_body_hc.inc` | 647 | Apache-2.0 sections marked (NInfer): `gr_up_mix_q_kernel`, `hc_read_kernel` (see "NInfer (Apache License 2.0), kept"); code unchanged. |
+| `src/models/qwen4exp/prefill/kernels_body_moe.inc` | 159 | none (header added) |
+| `src/models/qwen4exp/prefill/kernels_body_qsa.inc` | 162 | none (header added) |
+| `src/models/qwen4exp/prefill/ple_warm.hpp` | 102 | none (header added) |
+| `src/prefill/moe_mmq.cu` | 478 | none (header added) |
+| `src/prefill/q8_gemm.cu` | 728 | none (header added) |
+| `src/prefill/mmq/mma.cuh` | 102 | none (header added) |
+| `src/prefill/mmq/mmq.cuh` | 1109 | none (header added) |
+| `src/prefill/mmq/mmq_common.cuh` | 303 | none (header added) |
+| `src/prefill/mmq/mmq_config.cuh` | 352 | none (header added) |
+| `src/prefill/mmq/mmq_host.cu` | 104 | none (header added) |
+| `src/prefill/mmq/mmq_load_tiles.cuh` | 1110 | none (header added) |
+| `src/prefill/mmq/mmq_vec_dot.cuh` | 372 | none (header added) |
+| `src/prefill/mmq/quantize.cu` | 280 | none (header added) |
+| `src/prefill/mmq/quantize.cuh` | 37 | none (header added) |
+| `src/prefill/mmq/quantize_swiglu.cu` | 164 | none (header added) |
+| `src/prefill/mmq/vecdotq.cuh` | 75 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq1_m.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq1_s.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq2_s.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq2_xs.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq2_xxs.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq3_s.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq3_xxs.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq4_nl.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_iq4_xs.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_mxfp4.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_nvfp4.cu` | 8 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q2_0.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q2_k.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q3_k.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q4_k.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q5_0.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q5_1.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q5_k.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q6_k.cu` | 7 | none (header added) |
+| `src/prefill/mmq/instances/mmq_q8_0.cu` | 7 | none (header added) |
+
+MMQ (`src/prefill/mmq/`, `moe_mmq.cu`) is llama.cpp's ggml-cuda MMQ (commit 3cf03257f219afbe7334045ff7c6a06ac68c627d, Copyright (c)
+2023-2026 The ggml authors, MIT) as Basalt carries it; the block types come from `include/basalt/ggml/ggml_common.h` (see above).
+
+Existing headers extended with v0.10.0 helpers (new symbols only):
+
+- `include/basalt/kernels/q8_1_finite.hpp`: `q8_group`, `q8_group_quant` (the prompt `kv_append`), includes `<cstdint>` and `f16_bits.hpp`.
+- `include/basalt/kernels/packed_byte.hpp`: `packed_u16` (MMQ's tile loaders).
+
+FLE's own files of this stage:
+
+- `include/basalt/core/gpu_mem_info.hpp` (16 lines): stand-in for Basalt's header of the same name (which asks NVML and, for integrated GPUs, the host's RAM): `gpu_mem_info` is `cudaMemGetInfo`.
+- `fle/fle_prefill_stubs.cu` (107 lines): `ggml_blck_size` / `ggml_type_size` / `ggml_type_name` (a table over ggml_common.h's block types, llama.cpp's values; hidden, never bound to libggml's functions); stubs for parts not taken.
+
+### Stage 1a: parts not taken, and their stubs
+
+| Basalt part | Licence / reason | Stub in FLE |
+|---|---|---|
+| `src/prefill/i8_gemm.cu` (int8 W8A8 prompt GEMM) | NInfer, Apache-2.0; only for int8 weight copies, which GGUF weights never select | `i8::plane_bytes`, `plane_scales`, `quantize`, `gemm_segmented` stop with a message |
+| `src/models/qwen4exp/kernels/qsa_prompt_union*`, `qsa_topk_part.cu` | NInfer, Apache-2.0 | `qsa_prompt_union_warm` does nothing |
+| `src/prefill/moe_fp4*` (NVFP4 prompt experts) | Infernix / NInfer, Apache-2.0 | `fp4::warm` does nothing |
+| `src/prefill/moe_mxfp8.cu` (MXFP8 prompt experts) | not needed (no MXFP8 experts in a Tess GGUF) | `mxfp8::plan_blocks`, `quantize_rows`, `swiglu_clamped_quantize`, `run` stop with a message |
+| `src/kernels/cpu/ggml/ggml_quants.c` (CPU quantizers) | not needed | the three type functions MMQ uses, in `fle_prefill_stubs.cu` |
+| `core/progress.hpp`, `platform/process.hpp`, `platform/dynlib.hpp`, `platform/system.hpp` | engine runtime, not needed | include dropped / `gpu_mem_info.hpp` stand-in |
+
+## Stage 1b (prefill in FLE): the prompt chain
+
+- `src/kernels/cuda/gdn_prompt.cu` (775 lines with the markers): Basalt v0.10.0's chunked GDN of a prompt chunk (gates, conv, the gated delta
+  rule in 16-token chunks on the tensor cores), taken unchanged by decision Nr. 1977 between `// ===== BEGIN Apache-2.0 section (Basalt
+  gdn_prompt.cu: Infernix chunked GDN, ninfer recurrence) =====` and `// ===== END Apache-2.0 section =====`. Basalt's
+  THIRD_PARTY_LICENSES: the chunked formulation adapts Infernix (Ian Ranson and contributors, src/ops/linear_attention/gated_delta_net/
+  chunked/), the recurrence (gdn_chunk_kernel, pick_stripe) and the per key head prepare adapt ninfer's recurrence/rtx5090/
+  (chunk_recurrence.cuh, plan.cpp, chunk_prepare.cuh). Licensed under the Apache License, Version 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE changed nothing but the header and the markers;
+  `gdn_prompt_warm` left `fle_prefill_stubs.cu`.
+- `fle/fle_prompt.cu`, `fle/fle_prompt.h` (FLE, MIT): the layer chain over a prompt ubatch's rows (`fle_basalt_prompt_run`), written for FLE's
+  weights and caches after Basalt v0.10.0's prompt path (`src/models/qwen4exp/prefill/layer.cpp`, `gdn.cpp`, `qsa.cpp`, `routing.cpp`,
+  `expert_mmq.cpp`, `shared_expert.cpp`, `combine.cpp`, `ple.cpp`, MIT); it calls the stage 1a building blocks, `gdn_prompt.cu` and the decode
+  kernels already in FLE (kv/q post, indexer append, block scores and top-k, `qsa_dec_attn` over FLE's q8_0 rows).
+- `fle/fle_q8.cu`: `idx_cells_write_q8` (the indexer rows of T prompt rows, the rule of `idx_cell_write_q8`).
+
+## Stage 3 (prefill in FLE): the QSA prompt attention
+
+- `fle/fle_prompt_attn.cu`: the query-tile block-union sparse GQA of Basalt v0.10.0 (`src/models/qwen4exp/kernels/qsa_prompt_union.cu`,
+  `qsa_prompt_union_tile.cuh`, `qsa_prompt_union_common.cuh`), which Basalt adapted from NInfer
+  (`src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu`, `tile.cuh`, `cache.cuh`, `compact.cuh`); Apache License, Version 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)), taken by decision Nr. 1977 between `// ===== BEGIN Apache-2.0 section (NInfer
+  block-union sparse GQA via Basalt qsa_prompt_union*, adapted for FLE's q8_0 cells) =====` and `// ===== END Apache-2.0 section =====`.
+  FLE's changes inside the section: keys and values staged from FLE's q8_0 cache rows (cell = position, 272 bytes a KV head) and decoded to
+  FP16 in place of Basalt's paged int8 / FP16 pools; a union cap that holds every block eight queries can select (no split-D fallback, which is
+  not taken); FP32 output rows only. After the section, FLE's own (MIT) `vrot_gate_kernel` undoes FLE's V rotation and applies the gate.
+
+## FP8 hyper-connections of the prompt chain
+
+- `src/kernels/cuda/fp8_gemm.cu`, `include/basalt/kernels/fp8_gemm.hpp`, `include/basalt/kernels/fp8_tma/common.cuh`,
+  `include/basalt/kernels/fp8_tma/fp8_gemm.cuh`: Basalt v0.10.0's port of NInfer's row-scaled E4M3 TMA GEMM and its activation quantizer
+  (ninfer `src/ops/linear/kernels/fp8/fp8_a8.cu`, `fp8_a8_tma_mma.cuh`, `src/ops/common/...`, `src/core/pdl.cuh`); Apache License, Version 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)), taken unchanged by decision Nr. 1977 between `// ===== BEGIN Apache-2.0 section
+  (NInfer fp8 GEMM via Basalt) =====` and `// ===== END Apache-2.0 section =====` (FLE added only the header lines and the markers).
+  Built as the object library `fle-basalt-fp8` for sm_120a (its block-scaled FP8 mma) and linked into `libfle-basalt.so`.
+- `fle/fle_prompt.cu` (FLE, MIT) makes the E4M3 copies of the hyper-connection matrices on the device with the rounding of Basalt's
+  `hc_fp8` section (`fp8_row_quantize`, itself NInfer's `tools/convert/quantization/fp8_row.py` rule, re-implemented) and calls the stage 1a
+  kernels `hc_read_f8` / `gr_up_mix_f8` (the NInfer-derived Apache sections of `kernels_body_hc.inc`).
+- `src/prefill/q8_gemm.cu` (MIT, stage 1a): FLE change `from_q8_0_tile_kernel` (21.12.2026), `from_q8_0` as 32-row x 8-block tiles through
+  shared memory (16-byte loads and stores, coalesced transposed scales), the same bytes as `from_q8_0_kernel`, which stays for other shapes
+  (`FLE_Q8_TILE=0`: always the old kernel).
+
+
+## Fused int8 prompt experts (Ikarus, Nr. 2418 / 2419)
+
+- `include/basalt/models/qwen4exp/prefill/moe_fused.hpp`, `moe_fused_iq.hpp`, `src/models/qwen4exp/prefill/moe_fused.cu`, `moe_fused_iq.cu`,
+  `moe_fused_iq_common.cuh`, `moe_fused_iq_dev.cuh`, `moe_fused_iq_native.cuh`, `moe_fused_iq_v2.cuh`: Basalt v0.10.0's fused int8 prompt experts
+  (MIT, Copyright (c) 2026 Jesús Gulfo): the GPU grouping, the int8 activations per token and the v2 kernels that read the raw GGUF blocks into
+  the mma fragments. FLE's changes (21.12.2026): Q5_K on the v2 kernels for gate/up and down (`v2_dec` adds the high bit of `qh`; the split
+  super-block's even unit carries the 48-byte header, the odd buffer has its own size, the saved header holds the high bits of sub-blocks 4-7 as
+  four masks; Q5_K rows must be 16-byte aligned), `Batch::dblob` (down rows of their own: FLE keeps gate, up and down in three tensors) and
+  signed `up_off` / `down_off`. Checked with Basalt's `prefill_fused_iq_test`, extended by the pairs `A3B Q4_K / Q5_K` and `A3B Q5_K / Q5_K`.
+  Called from `fle/fle_prompt.cu` (`moe_fused`, `FLE_BASALT_PROMPT_FUSED`).
+- Further FLE changes to those files (22.12.2026): `Batch::gbase` / `dbase` with row strides, so one launch covers all 256 experts; the Q5_K
+  high bits are loaded once per chunk into registers (`qhc`) instead of per k-step; `NativeGeom::acc` / `wrow` let the down kernel add its
+  rows, weighted by the router, straight into an FP32 sum (`atomicAdd`, `FLE_BASALT_PROMPT_COMBINE=1`, off by default).
+  `NativeGeom::vec` widens those adds to float2 / float4 (lanes swap values by shuffles first; measured slower, `COMBINE=2/4`).
+  `NativeGeom::d16` stores the down rows as BF16 (on by default, `FLE_BASALT_PROMPT_D16=0` turns it off; lossy); `fle/fle_prompt.cu` then hands them
+  as Basalt's `HcCombine` to the next `hc_read` (or `moe_combine16`), the way Basalt's FP4 path sums its routed experts.
+- `src/models/qwen4exp/prefill/kernels_body_moe.inc`, `kernels_body_entry.inc`, `kernels.cu`, `include/.../prefill/kernels.hpp` (Basalt, MIT):
+  FLE added `moe_wrow` (router weight per grouped row) and `moe_combine_acc` (FP32 sum plus the gated shared expert to BF16) for that path.
+
+## Decode kernels changed for Tess (22.12.2026)
+
+- `src/kernels/cuda/iq_kernels.cu` (Basalt, MIT): Basalt's own `native_down_sub8_kernel` (four rows a warp) also for Q4_K and Q5_K at 512 x 2048
+  (`FLE_DOWN_SUB8`), and FLE's counterpart for gate and up, `native_gu_sub8_kernel` (`FLE_GU_SUB8`, off by default). Same summation order.
+- `src/models/qwen4exp/kernels/hc_fused.cu` (Basalt, MIT): FLE's `FLE_HC_PAAR` (a block's first down item brings its up slice's weights along; off by default).
+- `fle/fle_shadow.cu` (FLE, MIT): draws of the draft chain with the target's noise (`FLE_WURF`, `include/fle_wurf.h`), the early end of the chain
+  (`FLE_WURF_HALT`) and context tokens in the shortlist (`FLE_MTP_VOCAB_KONTEXT`). Coupled sampling for speculative decoding is known from the
+  literature (arXiv 2408.07978); the code is FLE's own.

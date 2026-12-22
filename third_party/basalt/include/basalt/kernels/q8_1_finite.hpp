@@ -1,4 +1,6 @@
 // Adapted from Basalt include/basalt/kernels/q8_1_finite.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes (stage 1a): q8_group and q8_group_quant added from Basalt v0.10.0 (cad2bacd), for the prompt path's kv_append;
+// nothing that was here before changed.
 // include/basalt/kernels/q8_1_finite.hpp - the q8_1 activation block's scale and sum, kept finite.
 //
 // A q8_1 block stores its scale d = amax / 127 and the sum of its 32 raw activations as fp16. A sum past 65504 (one
@@ -10,6 +12,10 @@
 #pragma once
 
 #include <cuda_fp16.h>
+
+#include <cstdint>
+
+#include "basalt/kernels/f16_bits.hpp"
 
 namespace basalt::kernels {
 
@@ -28,6 +34,23 @@ __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, cons
 
 __device__ __forceinline__ half2 q8_1_ds(const float d, const float sum) {
     return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(sum)));
+}
+
+/// The INT8 KV group's quantization arithmetic, shared by every writer (kv_q8.cu's append, the prefill append and the
+/// fused decode writer): the scale is held to the finite half range, and the code cap keeps every dequantized value a
+/// reader forms inside it. __fdiv_rn pins the two divisions, so the bits are the same in a fast-math translation unit.
+/// (FLE stage 1a: from v0.10.0; in FLE only the prompt path's kv_append uses it so far.)
+struct q8_group {
+    uint16_t sbits;   // the group's scale as fp16 bits
+    float sf;         // the stored scale as f32: quantize against it
+    int qcap;         // the largest code whose dequantized value stays finite
+};
+
+__device__ __forceinline__ q8_group q8_group_quant(const float amax) {
+    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(__fdiv_rn(amax, 127.0f), kHalfMax)) : 0;
+    const float sf = f32_from_f16(sbits);
+    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(__fdiv_rn(kHalfMax, sf))) : 0;
+    return {sbits, sf, qcap};
 }
 
 }  // namespace basalt::kernels

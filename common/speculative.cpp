@@ -1,3 +1,7 @@
+#include "../include/fle_wurf.h"
+#include <array>
+#include <fstream>
+#include <sstream>
 #include "speculative.h"
 
 #include "common.h"
@@ -2156,7 +2160,76 @@ public:
     }
 };
 
+// FLE_WURF: stop rule of the drawn chain. FLE_WURF_REGEL=<file>: "td <T_d>", "schwelle <s>", then one line per step with 6 weights (5 numbers of fle_wurf.h, bias).
+// Step j is kept while the product of the predicted match probabilities stays >= s; at least one draft (a round without draft leaves Basalt's window path).
+struct fle_wurf_regel {
+    float inv_td = 1.0f / 0.7f, schwelle = 0.0f, vorab = 0.0f;   // "vorab <v>": below it the next draft is not even computed
+    bool  halt = false;   // FLE_WURF_HALT=1: the chain on the device ends early
+    std::vector<std::array<float, FLE_WURF_FEAT + 1>> w;
+    fle_wurf_regel() {
+        if (const char * t = std::getenv("FLE_WURF_TD")) {
+            inv_td = 1.0f / std::max(0.05f, (float) std::atof(t));
+        }
+        if (const char * p = std::getenv("FLE_WURF_REGEL")) {
+            std::ifstream f(p);
+            std::string z;
+            while (std::getline(f, z)) {
+                std::istringstream s(z);
+                if (z.rfind("td ", 0) == 0) { s >> z >> inv_td; inv_td = 1.0f / inv_td; continue; }
+                if (z.rfind("schwelle ", 0) == 0) { s >> z >> schwelle; continue; }
+                if (z.rfind("vorab ", 0) == 0) { s >> z >> vorab; continue; }
+                std::array<float, FLE_WURF_FEAT + 1> r;
+                bool ok = true;
+                for (auto & x : r) { ok = ok && (bool) (s >> x); }
+                if (ok) { w.push_back(r); }
+            }
+        }
+        const char * h = std::getenv("FLE_WURF_HALT");
+        if (h != nullptr && *h == '1' && w.empty()) {   // built-in rule (22.12.2026, fitted on recorded rounds of mixed texts, checked on a separate agent set); FLE_WURF_REGEL replaces it
+            schwelle = 0.180f; vorab = 0.480f;
+            w = {{{ 0.212369f, -1.711746f, -1.522841f, 0.431078f,  0.016709f, 0.894682f }}, {{ 0.292026f, -1.274837f, -1.162730f, 0.377941f, -0.131003f, 0.701538f }},
+                 {{ 0.270309f, -0.839706f, -0.848142f, 0.299156f, -0.297579f, 0.441069f }}, {{ 0.273832f, -0.898634f, -0.791776f, 0.280366f, -0.454142f, 0.221289f }},
+                 {{ 0.444398f, -0.573787f, -0.568228f, 0.265634f, -0.446626f, 0.181602f }}};
+        }
+        halt = h != nullptr && *h == '1' && !w.empty();
+        LOG_INF("[fle-wurf] early stop of the chain %s, vorab %.3f\n", halt ? "on" : "off", vorab);
+        LOG_INF("[fle-wurf] draft draws with the target's noise: T_d %.2f, stop threshold %.3f, %zu steps in the rule\n", 1.0f / inv_td, schwelle, w.size());
+    }
+    static const fle_wurf_regel & hol() { static const fle_wurf_regel r; return r; }
+    static int32_t weiter(const float * feat, int32_t k) {   // k drafts drawn: compute another one?
+        const auto & r = hol();
+        float p = 1.0f;
+        for (int32_t j = 0; j < k; ++j) { p *= r.p_treffer(feat, j); }
+        return p >= std::max(r.schwelle, r.vorab);
+    }
+    float p_treffer(const float * feat, int32_t j) const {
+        const auto & b = w[std::min((size_t) j, w.size() - 1)];
+        float z = b[FLE_WURF_FEAT];
+        for (int k = 0; k < FLE_WURF_FEAT; ++k) { z += b[k] * feat[j * FLE_WURF_FEAT + k]; }
+        return 1.0f / (1.0f + std::exp(-z));
+    }
+    int32_t laenge(const float * feat, int32_t n) const {
+        if (w.empty() || feat == nullptr) {
+            return n;
+        }
+        float p = 1.0f;
+        for (int32_t j = 0; j < n; ++j) {
+            const auto & b = w[std::min((size_t) j, w.size() - 1)];
+            float z = b[FLE_WURF_FEAT];
+            for (int k = 0; k < FLE_WURF_FEAT; ++k) {
+                z += b[k] * feat[j * FLE_WURF_FEAT + k];
+            }
+            p /= 1.0f + std::exp(-z);
+            if (p < schwelle) {
+                return std::max(1, j);
+            }
+        }
+        return n;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+    std::vector<size_t> kontext_n;   // FLE_MTP_VOCAB_KONTEXT: context tokens of the sequence already handed to the shortlist
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     common_batch batch;
@@ -2310,6 +2383,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
+        if (seq_id < (llama_seq_id) kontext_n.size()) { kontext_n[seq_id] = 0; }
         common_sampler_reset(smpls[seq_id].get());
 
         const int32_t N = (int32_t) prompt.size();
@@ -2524,6 +2598,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): one drafting sequence on the greedy path without effective penalties: Basalt computes the
         // whole chain in the first draft step on the device (same argmax rule); the loop takes it after that step if its first draft matches (else drafts as usual).
         int32_t fle_chain_n = 0;
+        bool    fle_wurf_an = false;
+        // with FLE_WURF_HALT the recipe's n-max is made for chains that end early: a draft without that (T 0, penalties, no Basalt on this card) stays at 3
+        static const bool fle_halt_env = [] { const char * e = std::getenv("FLE_WURF_HALT"); return e != nullptr && *e == '1'; }();
+        const int32_t fle_n_fest = fle_halt_env ? std::min((int32_t) params.n_max, 3) : (int32_t) params.n_max;
+        int32_t fle_n_kette = params.n_max;
         if (n_drafting == 1 && !chain_heads && !is_mem_shared && params.n_max > 1 && params.n_max <= 8 && fle_mtp_argmax_enabled() && params.p_min <= 0.0f) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (!drafting[seq_id]) {
@@ -2533,8 +2612,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const bool neutral = !fle_mtp_penalties_enabled() || dp.sampling == nullptr || dp.sampling->penalty_last_n == 0 ||
                         (dp.sampling->penalty_repeat == 1.0f && dp.sampling->penalty_freq == 0.0f && dp.sampling->penalty_present == 0.0f);
                 if (neutral && backend_chains[seq_id] == nullptr && dp.result_q == nullptr) {
-                    llama_fle_mtp_chain_request(ctx_dft, params.n_max);
-                    fle_chain_n = params.n_max;
+                    static const bool fle_kt = [] { const char * e = std::getenv("FLE_MTP_VOCAB_KONTEXT"); return e != nullptr && std::atoi(e) > 0; }();
+                    if (fle_kt && dp.prompt != nullptr) {
+                        if (kontext_n.size() < (size_t) n_seq) { kontext_n.resize(n_seq, 0); }
+                        size_t & k0 = kontext_n[seq_id];
+                        if (k0 > dp.prompt->size()) { k0 = 0; }
+                        llama_fle_mtp_vocab_kontext(dp.prompt->data() + k0, (int32_t) (dp.prompt->size() - k0));
+                        k0 = dp.prompt->size();
+                        llama_fle_mtp_vocab_kontext(&dp.id_last, 1);
+                    }
+                    uint64_t w_seed = 0, w_n = 0;
+                    const bool fle_w = common_sampler_wurf(dp.smpl_tgt, w_seed, w_n);
+                    fle_n_kette = fle_w ? (int32_t) params.n_max : fle_n_fest;
+                    llama_fle_mtp_chain_request(ctx_dft, fle_n_kette);
+                    fle_chain_n = fle_n_kette;
+                    if (fle_w) {
+                        fle_wurf_an = true;
+                        llama_fle_mtp_chain_wurf(fle_wurf_regel::hol().inv_td, w_seed, w_n);
+                        if (fle_wurf_regel::hol().halt) { llama_fle_mtp_chain_stopp(fle_wurf_regel::weiter); }
+                    }
                 }
             }
         }
@@ -2586,7 +2682,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         (fle_ps->penalty_repeat == 1.0f && fle_ps->penalty_freq == 0.0f && fle_ps->penalty_present == 0.0f);
 
                 // FLE_MTP_STRAFEN: main-path penalties on the draft logits (before the greedy path and the sampler chain)
-                if (fle_mtp_penalties_enabled() && backend_chains[seq_id] == nullptr && !(fle_am_gpu && fle_greedy && fle_pen_neutral)) {
+                // FLE 2.1 D1-S1 (FLE_BASALT_KETTE_TOK0=1): the first draft of a requested chain is token 0 of Basalt's chain, the logits row stays on the device;
+                // =2 also fetches the row and checks token 0 against the host argmax (counts, first mismatches logged)
+                static const int fle_k0 = [] { const char * e = std::getenv("FLE_BASALT_KETTE_TOK0"); return e == nullptr ? 0 : *e == '1' ? 1 : *e == '2' ? 2 : 0; }();
+                const bool fle_k0_here = fle_k0 > 0 && fle_greedy && fle_chain_n > 0 && fle_pen_neutral && dparams.at(seq_id).result->empty();
+
+                if (fle_mtp_penalties_enabled() && backend_chains[seq_id] == nullptr && !(fle_am_gpu && fle_greedy && fle_pen_neutral) && !fle_k0_here) {
                     const auto & fle_dp = dparams.at(seq_id);
                     float * fle_x = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
                     if (fle_dp.sampling && fle_dp.prompt && fle_dp.result && fle_x) {
@@ -2600,6 +2701,65 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                                     fle_dp.sampling->penalty_freq, fle_dp.sampling->penalty_present);
                         }
                     }
+                }
+
+                if (fle_greedy && fle_wurf_an && fle_chain_n > 0) {   // FLE_WURF: the whole chain, cut by the head's own confidence
+                    int32_t fle_ct[8];
+                    const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
+                    if (fle_nc == fle_n_kette || (fle_nc > 0 && fle_wurf_regel::hol().halt)) {
+                        auto & dp = dparams.at(seq_id);
+                        int32_t n_nimm = fle_wurf_regel::hol().laenge(llama_fle_mtp_chain_feat(), fle_nc);
+                        if (!llama_fle_basalt_owns()) {
+                            n_nimm = std::min(n_nimm, 3);
+                        }
+                        if (dp.n_max > 0) {
+                            n_nimm = std::min(n_nimm, dp.n_max);
+                        }
+                        for (int32_t k = 0; k < n_nimm; ++k) {
+                            common_sampler_accept(smpl, fle_ct[k], true);
+                            dp.result->push_back(fle_ct[k]);
+                        }
+                        fle_chain_n = 0;
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    fle_chain_n = 0;   // no chain (FLE's graph drafted): argmax drafts as usual, still valid
+                }
+
+                if (fle_k0_here) {
+                    int32_t fle_ct[8];
+                    const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
+                    fle_chain_n = 0;
+                    if (fle_nc == fle_n_kette) {
+                        if (fle_k0 == 2) {
+                            static uint64_t fle_k0_n = 0, fle_k0_diff = 0;
+                            const llama_token fle_h = fle_mtp_argmax(llama_get_logits_ith(ctx_dft, i_last[seq_id]),
+                                    llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft))));
+                            ++fle_k0_n;
+                            if (fle_h != fle_ct[0] && ++fle_k0_diff <= 5) {
+                                LOG_WRN("[fle-kette-tok0] token 0 of the chain %d != host argmax %d (%llu of %llu)\n", fle_ct[0], fle_h,
+                                        (unsigned long long) fle_k0_diff, (unsigned long long) fle_k0_n);
+                            }
+                            if (fle_k0_n % 2000 == 0) {
+                                LOG_INF("[fle-kette-tok0] check: %llu chains, token 0 != host argmax %llu\n", (unsigned long long) fle_k0_n, (unsigned long long) fle_k0_diff);
+                            }
+                        }
+                        static bool fle_k0_reported = false;
+                        if (!fle_k0_reported) {
+                            fle_k0_reported = true;
+                            LOG_INF("[fle-kette-tok0] first draft taken whole from Basalt's chain (%d tokens, FLE_BASALT_KETTE_TOK0=%d)\n", fle_nc, fle_k0);
+                        }
+                        auto & result = *dparams.at(seq_id).result;
+                        for (int32_t k = 0; k < fle_nc; ++k) {
+                            common_sampler_accept(smpl, fle_ct[k], true);
+                            result.push_back(fle_ct[k]);
+                        }
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                    // no chain (Basalt fell back to FLE's graph, or another shape): the usual path below reads the row (fle_lazy_flush)
                 }
 
                 if (fle_greedy) {
@@ -2630,7 +2790,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         int32_t fle_ct[8];
                         const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
                         fle_chain_n = 0;
-                        if (fle_nc == params.n_max && fle_ct[0] == id && result.size() == 1) {
+                        if (fle_nc == fle_n_kette && fle_ct[0] == id && result.size() == 1) {
                             for (int32_t k = 1; k < fle_nc; ++k) {
                                 common_sampler_accept(smpl, fle_ct[k], true);
                                 result.push_back(fle_ct[k]);
@@ -2641,7 +2801,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         }
                     }
 
-                    if (params.n_max <= (int) result.size()) {
+                    // FLE_WURF: before the hand-over (Basalt does not hold the state yet) FLE's graph drafts: stay at 3, else the hand-over never fits
+                    if (fle_n_fest <= (int) result.size() || (fle_wurf_an && (int) result.size() >= 3 && !llama_fle_basalt_owns())) {
                         drafting[seq_id] = false;
                         n_drafting--;
                         continue;
@@ -2702,7 +2863,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (fle_n_fest <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;

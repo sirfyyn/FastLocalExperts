@@ -4001,6 +4001,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .sampling = */ &slot.task->params.sampling,   // FLE_MTP_STRAFEN
+                            /* .smpl_tgt = */ slot.smpl.get(),               // FLE_WURF
                         };
 
                         drafting.push_back(&slot);

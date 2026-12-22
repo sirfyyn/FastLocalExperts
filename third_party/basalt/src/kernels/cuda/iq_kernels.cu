@@ -2701,6 +2701,56 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     }
 }
 
+// FLE (FLE_GU_SUB8=1, default off, 22.12.2026): native_gu_multi_kernel with four rows a warp (32 a block) through row_dot_sub8, for gate and up rows of KC
+// calls (Q4_K / Q5_K at n_embd 2048: 128): a quarter of the blocks, each lane with sixteen calls instead of four; the same calls summed in the same order, so the
+// same bits.
+template<int TG, int KC>
+__global__ void __launch_bounds__(256) native_gu_sub8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                                                             const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate,
+                                                             float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    const int row = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;   // 0 .. 2 * n_ff
+    if (row >= 2 * L.n_ff) return;   // whole 8-lane groups leave together
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+    const int xb = (int) (L.n_embd / 32);
+    float* dst = is_up ? up : gate;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = { ent_tok[e] * xb };
+                float s1[1];
+                row_dot_sub8<TG, 1, true, KC>(wr, xq, off1, 1, KC, t, s1);
+                if (t == 0) dst[(size_t) e * L.n_ff + r] = s1[0];
+            } else if (n == 2) {
+                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                float s2[2];
+                row_dot_sub8<TG, 2, true, KC>(wr, xq, off2, 2, KC, t, s2);
+                if (t < 2) dst[(size_t) (e + t) * L.n_ff + r] = t == 0 ? s2[0] : s2[1];
+            } else {
+                int off[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                float s[GRP_NC];
+                row_dot_sub8<TG, GRP_NC, false, KC>(wr, xq, off, n, KC, t, s);
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n && t == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
+            }
+        }
+    }
+}
+bool fle_gu_sub8_on() {
+    static const bool on = std::getenv("FLE_GU_SUB8") != nullptr && std::atoi(std::getenv("FLE_GU_SUB8")) != 0;
+    return on;
+}
+
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
 // value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
 __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
@@ -3290,6 +3340,16 @@ template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up, bool allow_mma, bool rows2 = false) {
+    if constexpr (TG == 12 || TG == 13) {
+        constexpr int kc = (2048 / Fmt<TG>::qk) * Fmt<TG>::ipb;
+        if (L.n_embd == 2048 && !g_old_kernels && fle_gu_sub8_on()) {
+            static bool told = false;
+            if (!told) { told = true; std::fprintf(stderr, "fle-basalt: expert gate/up products with four rows a warp (FLE_GU_SUB8, type %d, %d calls a row)\n", TG, kc); }
+            const dim3 g8((unsigned) ((2 * L.n_ff + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+            native_gu_sub8_kernel<TG, kc><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 18) {
         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
@@ -3353,8 +3413,18 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
 // through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
+// FLE (FLE_DOWN_SUB8=1, default off, 22.12.2026): also Q4_K / Q5_K rows of n_ff 512 (Tess), whose few calls leave most of a block's time to its start
+template<int TD>
+constexpr int kFleSub8Calls = TD == 12 || TD == 13 ? (512 / Fmt<TD>::qk) * Fmt<TD>::ipb : 0;
+bool fle_down_sub8_on() {
+    static const bool on = std::getenv("FLE_DOWN_SUB8") != nullptr && std::atoi(std::getenv("FLE_DOWN_SUB8")) != 0;
+    return on;
+}
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
+    if constexpr (kFleSub8Calls<TD> != 0) {
+        if (L.n_ff == 512 && fle_down_sub8_on()) return true;
+    }
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
     else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
@@ -3373,6 +3443,16 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 512) {   // 32 calls a row
                 if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
+        if constexpr (kFleSub8Calls<TD> != 0) {
+            if (L.n_ff == 512) {
+                constexpr int kc = kFleSub8Calls<TD>;
+                static bool told = false;
+                if (!told) { told = true; std::fprintf(stderr, "fle-basalt: expert down products with four rows a warp (FLE_DOWN_SUB8, type %d, %d calls a row)\n", TD, kc); }
+                if (dep) launch_dependent(native_down_sub8_kernel<TD, true, kc>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<TD, false, kc><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }
