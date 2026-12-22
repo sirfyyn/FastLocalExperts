@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/flelink-core", "crates/flelink-api", "crates/flelink"]
 
 [workspace.package]
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
 license = "MIT"
 

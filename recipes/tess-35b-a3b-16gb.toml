@@ -2,7 +2,7 @@ id = "tess-35b-a3b-16gb"
 title = "Tess v2 - Qwen4 35B A3B - FLE 2.0 - GGUF (16 GB, sped up)"
 name = "Tess v2 35B-A3B (Qwen 4), 16 GB"
 license = "Apache-2.0"
-note = "Tess v2 for 16 GB cards, everything on the card: Swift-Qwen4-35B-A3B trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.0 (Basalt decode); the vision projector runs on the CPU. 118.1 tok/s decode and 2,088 tok/s prompt reading on agent tasks on an RTX PRO 2000, 1.9x llama.cpp with unsloth's UD-Q2_K_XL; KL divergence 0.0676 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality is closer to the original but reads prompts more slowly. It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer; Basalt decode runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 16 GB cards, a small part of the routed experts in system memory and a cache for the others that fills the card up to a fixed reserve, so it also fits with a desktop on the card: Swift-Qwen4-35B-A3B trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.0 (Basalt decode); the vision projector runs on the CPU. 243 tok/s decode and 3,355 tok/s prompt reading with 65,536 tokens of context on an RTX PRO 4500 limited to 16 GB, with another 1 GB taken for a desktop; KL divergence 0.0676 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality is closer to the original but reads prompts more slowly. It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer; Basalt decode runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp"
@@ -39,12 +39,12 @@ line = "dense"
 min_version = "v2.0.0"
 
 [run]
-context = 18432
-min_context = 18432
+context = 65536
+min_context = 32768
 args = [
   "--jinja", "-ngl", "99", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1",
   "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0", "-fit", "off",
-  "-b", "1024", "-ub", "1024",
+  "-b", "2048", "-ub", "2048", "-ncmoe", "40", "--moe-cache-mib", "7000", "--moe-cache-cpu-share", "0",
   "--ple", "{extra:ple}", "-mm", "{mmproj}", "--no-mmproj-offload",
   "--spec-type", "draft-mtp", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
@@ -68,21 +68,26 @@ FLE_BASALT_COMMIT_NEBEN = "1"
 FLE_BASALT_PDL = "1"
 FLE_PREFILL_LEAN = "1"
 FLE_MOE_PF = "2"
+FLE_MOE_PINNED = "1"
+FLE_BASALT_MOE_CACHE = "1"
+FLE_MOE_CACHE_AUTO = "3400"
+FLE_MOE_ROWS = "512"
+FLE_QSA_ROWS = "512"
 
 [[run.variant]]
 os = "windows"
 drop_args = ["--no-spec-draft-backend-sampling", "-ctkd", "-ctvd"]
 args = ["-ctk", "f16", "-ctv", "f16"]
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL"]
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE"]
 
 [requires]
-ram_gib = 24
+ram_gib = 32
 vram_gib = 16
 vram_is_minimum = true
 
 [[measured]]
-tok_s = 118.1
+tok_s = 243
 gpu_gib = 15
 gpu_gib_max = 20
-on = "16 GB RTX PRO 2000, everything on the card, 18432 context, vision on the CPU, FLE 2.0.0, 18–19 Dec 2026; llama.cpp with unsloth UD-Q2_K_XL 61.4"
+on = "RTX PRO 4500 limited to 16 GB with another 1 GB taken for a desktop, 65536 context, vision on the CPU, FLE 2.0.3 engine, PCIe 5.0 x16, 22 Dec 2026: 50 requests of up to 64,842 prompt tokens"
