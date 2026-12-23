@@ -4,6 +4,7 @@
 
 pub mod adapter;
 pub mod assets;
+pub mod bench;
 pub mod catalog;
 pub mod chat;
 pub mod config;

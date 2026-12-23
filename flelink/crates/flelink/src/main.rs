@@ -1,3 +1,4 @@
+mod benchcmd;
 mod code;
 mod demo;
 mod mcp;
@@ -86,6 +87,39 @@ enum Cmd {
         /// seconds between two readings
         #[arg(long, value_name = "SEC")]
         interval: Option<f64>,
+    },
+    /// Measure a model here: reading and writing speed, drafts, memory and 48 plain questions; `--share` offers the result
+    /// to the open quant database on flelink.run (shows everything first, asks, CC0). Without a model: what serves here
+    #[command(display_order = 5)]
+    Bench {
+        /// a recipe id, a .gguf file, a .toml recipe or an https:// URL of one (loaded for the measurement); none: the
+        /// server already running
+        model: Option<String>,
+        /// the server to measure instead (default: the one `flelink status` finds)
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// measured runs (after one warm-up)
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// speed only, without the 48 questions
+        #[arg(long)]
+        quick: bool,
+        /// measure against a second model (recipe or .gguf) in the order A, B, B, A, speed only, and print the difference
+        /// with a 95 % interval
+        #[arg(long, value_name = "MODEL")]
+        compare: Option<String>,
+        /// print the record as JSON
+        #[arg(long)]
+        json: bool,
+        /// also write the record to this file
+        #[arg(long, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
+        /// offer the result to the open quant database (shows it, asks; nothing is sent without a yes)
+        #[arg(long)]
+        share: bool,
+        /// with --share: send without asking; with a model from a URL or file: start it without asking
+        #[arg(long)]
+        yes: bool,
     },
     // FLE 2.x: no `completions` (one dependency less in the FLE 2.0 package; FLE Link 0.1.x keeps it)
     /// Remove FLE Link from this computer: shows what is where and how big, asks once, then removes it
@@ -873,6 +907,50 @@ fn run() -> Result<()> {
             json,
             interval,
         }) => exit(statuscmd::run(&home, url.as_deref(), once, json, interval)?),
+        Some(Cmd::Bench {
+            model,
+            url,
+            runs,
+            quick,
+            compare,
+            json,
+            output,
+            share,
+            yes,
+        }) => {
+            if let Some(b) = compare {
+                let Some(a) = model else {
+                    return Err(flelink_core::FleError::new(
+                        "--compare needs a first model.",
+                        "flelink bench MODEL_A --compare MODEL_B",
+                    )
+                    .into());
+                };
+                let ra = recipe_to_start(&home, &a, yes)?;
+                let rb = recipe_to_start(&home, &b, yes)?;
+                return exit(benchcmd::compare(&home, &ra, &rb, runs, json, &mut |r| {
+                    flow::ensure_and_start_recipe(&home, r, &mut |e| print_event(&e))
+                })?);
+            }
+            let started = match model {
+                Some(m) => {
+                    let r = recipe_to_start(&home, &m, yes)?;
+                    let srv = flow::ensure_and_start_recipe(&home, &r, &mut |e| print_event(&e))?;
+                    Some((r, srv))
+                }
+                None => None,
+            };
+            let o = benchcmd::Opts {
+                url,
+                runs,
+                quick,
+                json,
+                output,
+                share,
+                yes,
+            };
+            exit(benchcmd::run(&home, started, &o)?)
+        }
         Some(Cmd::Uninstall { keep_models, yes }) => {
             exit(uninstallcmd::run(&home, keep_models, yes)?)
         }
