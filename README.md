@@ -10,7 +10,7 @@
 
 # FLE 2.0 · Marble
 
-**FLE is a llama.cpp fork that runs large language models fast on one GPU. Version 2.0 ships the engine, FLE Link 2.0,
+**FLE is a llama.cpp fork that runs large language models fast on one GPU. Version 2 ships the engine, FLE Link,
 the measured recipes and a status monitor as one package.**
 
 *Best performance measured on Linux.*
@@ -25,20 +25,21 @@ the measured recipes and a status monitor as one package.**
 
 </div>
 
-Download the package for your system from the [release](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.0.0),
-unpack it and run one line. FLE Link downloads the files for your card, checks that they fit and starts the engine next to it
+On Linux and Windows with an NVIDIA card, `curl -fsSL https://flelink.run/install.sh | sh` (Windows:
+`irm https://flelink.run/install.ps1 | iex`) puts FLE 2.1.0 in place. Or download the package for your system from the
+[release](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.1.0), unpack it and run one line. FLE Link downloads the files for your card, checks that they fit and starts the engine next to it
 with the measured switches:
 
 ```bash
-tar -xzf fle-5990d7e0-bin-ubuntu-cuda-13.4-x64.tar.gz
-cd fle-5990d7e0-bin-ubuntu-cuda-13.4-x64
+tar -xzf fle-b0d7a50f-bin-ubuntu-cuda-13.4-x64.tar.gz
+cd fle-b0d7a50f-bin-ubuntu-cuda-13.4-x64
 ./flelink run tess-35b-a3b                 # Tess v2 on a 32 GB card
 ./flelink run tess-35b-a3b-24gb            # 24 GB
-./flelink run tess-35b-a3b-16gb            # 16 GB, everything on the card
+./flelink run tess-35b-a3b-16gb            # 16 GB, a small part of the experts in RAM
 ./flelink run tess-35b-a3b-16gb-quality    # 16 GB with experts in RAM, closer to the original
 ```
 
-On Windows unpack `fle-5990d7e0-bin-win-cuda-13.4-x64.zip` and use `.\flelink.exe run …`. There is no Mac package. If you
+On Windows unpack `fle-b0d7a50f-bin-win-cuda-13.4-x64.zip` and use `.\flelink.exe run …`. There is no Mac package. If you
 already have the files, the engine reads the same recipe without FLE Link:
 
 ```bash
@@ -47,11 +48,22 @@ llama-server --recipe tess-35b-a3b-16gb --recipe-models <folder>   # start from 
 llama-server --recipe tess-35b-a3b-16gb --recipe-print             # show the command line, start nothing
 ```
 
-Already on FLE Link 0.1.x? It keeps running Tess v1 and tells you that FLE 2.0 is available. The one-line installer on
-flelink.run still installs FLE Link 0.1.x; for 2.0, download the package.
+Already on FLE Link 0.1.x? It keeps running Tess v1 and tells you that FLE 2 is available. The install line puts FLE 2 in
+place and keeps 0.1.x beside it as `flelink-0.1`.
 
 The engine serves an OpenAI- and Anthropic-compatible API. What you use is up to you: the terminal, the browser interface
 of FLE Link or only the API. FLE Link 2.0 has no desktop app; the desktop app stays with FLE Link 0.1.x.
+
+## What is new in 2.1
+
+- **Prompt reading runs through Basalt** on the 32 GB and 24 GB recipes, with FLE's own weights: 10,177 instead of 5,604
+  tok/s on a 32 GB card.
+- **A new draft head for Tess (MTP v3)**, and drafts and answers share their random draws, so more drafts are accepted.
+- **24 GB cards with a monitor** keep the fast path: a part of eight layers' experts moves to system memory by itself.
+- **FLE Link reports nothing on its own.** The two anonymous counts are gone.
+
+Numbers, limits and a known issue (Tess sometimes repeats itself while thinking) are in the
+[release notes](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.1.0).
 
 ## What is new in 2.0
 
@@ -83,18 +95,19 @@ All changes, switches and known limits are in the
 I build FLE for my own workstation and measure every step on it: AMD Ryzen 9 9950X3D (16 cores), 120 GB DDR5, one NVIDIA
 RTX PRO 4500 Blackwell (32 GB), Linux. The 16 GB rows come from an RTX PRO 2000 in the same machine.
 
-| Model | Card | FLE 1.x | FLE 2.0 |
+| Model | Card | FLE 1.x | FLE 2.1 |
 |---|---|---|---|
-| Tess (Qwen4-35B-A3B), v1 on 1.x, [v2 SpedUp](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp) on 2.0 | 32 GB | 239.5 tok/s (v1.5.0) | **297.5 tok/s** |
-| Tess | 24 GB, limit simulated on the 32 GB card | 244.0 tok/s (v1.5.0) | **313.2 tok/s** |
-| Tess | 16 GB | 76.1 tok/s, experts in RAM (v1.5.0) | **118.1 tok/s**, everything on the card; 74.6 with experts in RAM |
+| Tess (Qwen4-35B-A3B), v1 on 1.x, [v2 SpedUp](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp) on 2.x | 32 GB | 239.5 tok/s (v1.5.0) | **360 tok/s** |
+| Tess | 24 GB, limit simulated on the 32 GB card | 244.0 tok/s (v1.5.0) | **357 tok/s**; 342 with 1 GB taken for a desktop |
+| Tess | 16 GB | 76.1 tok/s, experts in RAM (v1.5.0) | **131 tok/s**; 76 with the quality recipe |
 | [Kate](https://huggingface.co/sirfyyn/Kate-Qwen-27B-GGUF-SpedUp-Abliterated) (27B, dense) | 32 GB | 177.1 tok/s (v1.5) | 177.7 tok/s, same switches |
 | [Rin](https://huggingface.co/sirfyyn/Rin-Deepseek-V4.1-Flash-1017-FLE-GGUF) (DeepSeek V4.1 Flash, 763B) | 32 GB and RAM | **53.4 tok/s** (v1.2.6 package check) | stays on the 1.2 line |
 | DeepSeek V4.1 Flash, ISTA-DASLab IQ2_XXS with DSpark | 32 GB and RAM | **50.6 tok/s** (v1.2.5), 37.6 without the draft | stays on the 1.2 line |
 
-Tess: 24 agent tasks with 8k to 33k token prompts at temperature 1.0, paired A-B-B-A runs. On the same machine llama.cpp
-with unsloth's quant of the same card class decodes 191 tok/s on 32 GB, 202 on 24 GB and 61.4 on 16 GB, so FLE 2.0 with
-Tess v2 is 1.6, 1.5 and 1.9 times as fast ([release notes](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.0.0)).
+Tess: agent tasks with 8k to 33k token prompts at temperature 1.0, three runs, FLE 2.1.0, 23 Dec 2026. On the same cards and
+tasks llama.cpp with unsloth's quant of the same card class decoded 191 tok/s on 32 GB, 202 on 24 GB and 63.7 on 16 GB
+(18 to 23 Dec, not in the same run), so FLE 2.1 with Tess v2 is 1.9, 1.8 and 2.1 times as fast
+([release notes](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.1.0)). The Kate row is from 2.0; 2.1.0 gives the same answers at the same speed.
 Rin, DeepSeek V4.1 Flash, Katy and Qwen3.8-Flash-Next keep running on the 1.2 line through FLE Link 0.1.x; installing FLE
 2.0 does not touch them. Rin is lossy: KL divergence 0.29 against the original, ISTA's IQ2_XXS 0.25
 ([v1.2.6](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v1.2.6)). DeepSeek: three fresh starts at 49.8, 50.8
@@ -104,10 +117,9 @@ and 50.6 tok/s; the draft does not change the output at temperature 0.
 quantized from; unsloth's UD-Q4_K_XL of the same size on the card has 0.0440 against Qwen4-35B-A3B in BF16. Both are
 measured on the same four kinds of text ([model card](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp)).
 
-**What is still slow.** Prompt reading. FLE 2.0 reads prompts about as fast as llama.cpp on 32 and 24 GB and 3.4 times as
-fast on 16 GB, but Basalt 0.7.1 reads them about three times as fast as FLE 2.0 on 32 GB (17,010 against 5,356 tok/s) and
-about twice as fast on 16 GB (4,358 against 2,052). The Basalt path in 2.0 covers decode only; prompt reading is the work
-of FLE 2.1.
+**What is still slow.** Prompt reading on 16 GB cards: 1,256 tok/s on the RTX PRO 2000, unchanged since 2.0.4. On 32 GB, FLE
+2.1.0 writes 25 % faster than Basalt 0.10.0 (Tess converted for it) on the same 24 agent tasks (358 against 288 tok/s) and reads prompts 17 % slower
+(8,757 against 10,502). On Windows and on cards before Blackwell, FLE computes without Basalt.
 
 **Still true from 1.x.** On Qwen3.8-Flash-Next, the moe line decoded 2.49 times as fast as upstream llama.cpp
 (`a8c9a4e7c`, same file, same GPU, 16 threads, [report 5.1](https://sirfyyn.github.io/FastLocalExperts/#s5-1)) and 23 %
@@ -122,7 +134,7 @@ Our models and draft heads, each measured against the original, all listed on [f
 
 | Model | What it is | Engine |
 |---|---|---|
-| [Tess v2 SpedUp](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp) | Qwen4-35B-A3B trained for agents, for 32, 24 and 16 GB cards, with our MTP v2 draft head | v2.0.0 |
+| [Tess v2 SpedUp](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp) | Qwen4-35B-A3B trained for agents, for 32, 24 and 16 GB cards, with our MTP v3 draft head | v2.0.0, v3 head from v2.1.0 |
 | [Tess v2 SpedUp Abliterated](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated) | the same, abliterated; recipes end in `-abliterated` | v2.0.0 |
 | [Tess v1](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF) | Qwen4-35B-A3B for 32, 24 and 16 GB cards, abliterated, with our MTP v2 draft head | v1.5.0 or newer |
 | [Kate](https://huggingface.co/sirfyyn/Kate-Qwen-27B-GGUF-SpedUp-Abliterated) | dense 27B, abliterated, IQ4_XS 15.48 GB with a DSpine draft head of 1.26 GB | dense line, 2.0 |
@@ -133,19 +145,19 @@ Our models and draft heads, each measured against the original, all listed on [f
 ## How it works
 
 With none of its switches set, FLE behaves like the llama.cpp it is based on; the switches are in
-[docs/fle/ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v2.0.0/docs/fle/ENV.md) and, for those new in 2.0,
+[docs/fle/ENV.md](https://github.com/sirfyyn/FastLocalExperts/blob/v2.1.0/docs/fle/ENV.md) and, for those new in 2.0,
 in the [release notes](https://github.com/sirfyyn/FastLocalExperts/releases/tag/v2.0.0). Four parts carry the speed.
 
 - **Draft heads.** A small head proposes the next tokens and the main model checks them in one pass, so it still decides
-  every token. Tess drafts three tokens with MTP v2, the code-tuned MTP head of
+  every token. Tess drafts up to five tokens with MTP v3, the code-tuned MTP head of
   [beanscrack](https://huggingface.co/beanscrack/Qwen4-35B-A3B-NVFP4-CodeMTP) trained further on Tess's own answers. Kate
   drafts with a DSpine head, Rin with DSpark, Qwen3.8-Flash-Next with its own MTP head.
 - **Expert cache.** A mixture-of-experts model uses only a few experts per token. When they do not fit on the card, FLE
   keeps the hot ones in a GPU cache and computes the rest on the CPU: Tess on 16 GB with the quality recipe, Rin and
   Qwen3.8-Flash-Next.
-- **Basalt decode kernels.** Basalt is an engine with kernels written for each model shape, Blackwell only. FLE 2.0 builds
+- **Basalt decode kernels.** Basalt is an engine with kernels written for each model shape, Blackwell only. FLE 2 builds
   its kernels for Qwen4-35B-A3B as `libfle-basalt.so` and loads them at run time. FLE keeps the server, the sampler, the
-  weights and the KV cache; Basalt computes the decode step and the check of the drafts. With images, more than one request
+  weights and the KV cache; Basalt computes the decode step and the check of the drafts, and on 24 and 32 GB the prompt. With images, more than one request
   at a time or another GPU, FLE's own graph computes, with the same outputs as FLE without Basalt.
 - **Recipes.** One TOML file holds the model files and the start arguments measured for them. They come in `recipes/` of
   the package; FLE Link and `llama-server --recipe` read the same file, pick the same variant for the system, and a flag
