@@ -24,8 +24,11 @@
 #include <unordered_map>
 #ifdef FLE_BASALT_DECODE
 #include "fle-basalt.h"
+#endif
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 // FLE prefill stage 4 measurement (FLE_PROMPT_ZEIT=1, default off): where the time of a prompt ubatch (more than 8 tokens) goes, per context
 namespace {
 struct fle_zeit_acc {
@@ -82,7 +85,6 @@ struct fle_zeit_dec {
     }
 };
 }  // namespace
-#endif
 #line 25
 
 //
