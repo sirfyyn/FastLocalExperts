@@ -118,8 +118,9 @@ quantized from; unsloth's UD-Q4_K_XL of the same size on the card has 0.0440 aga
 measured on the same four kinds of text ([model card](https://huggingface.co/sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp)).
 
 **What is still slow.** Prompt reading on 16 GB cards: 1,256 tok/s on the RTX PRO 2000, unchanged since 2.0.4. On 32 GB, FLE
-2.1.0 writes 25 % faster than Basalt 0.10.0 (Tess converted for it) on the same 24 agent tasks (358 against 288 tok/s) and reads prompts 17 % slower
-(8,757 against 10,502). On Windows and on cards before Blackwell, FLE computes without Basalt.
+2.1.0 writes Tess 25 % faster than Basalt 0.10.0 with Tess converted to its format, on the same 24 agent tasks (358 against 288
+tok/s), and reads prompts 17 % slower (8,757 against 10,502). With its own Qwen4 package Basalt 0.7.1 was faster at writing, 397
+tok/s on the same card, in a lossier format (KL divergence 0.0718 by its own figure, Tess 0.0129). On Windows and on cards before Blackwell, FLE computes without Basalt.
 
 **Still true from 1.x.** On Qwen3.8-Flash-Next, the moe line decoded 2.49 times as fast as upstream llama.cpp
 (`a8c9a4e7c`, same file, same GPU, 16 threads, [report 5.1](https://sirfyyn.github.io/FastLocalExperts/#s5-1)) and 23 %
