@@ -1548,8 +1548,8 @@ mod tests {
             files,
             [
                 "Tess-v2-Qwen4-35B-A3B-32GB.gguf",
-                // the draft head: MTP v2 of Tess v1, unchanged (G3 / MT3, 18 Dec 2026)
-                "Tess-Qwen4-35B-A3B-MTPv2-Q8_0.gguf",
+                // the draft head: MTP v3, trained for the shared-noise draw (FLE_WURF), 22 Dec 2026
+                "Tess-Qwen4-35B-A3B-MTPv3-Q8_0.gguf",
                 "mmproj-Qwen4-35B-A3B-BF16.gguf",
                 "Tess-Qwen4-35B-A3B-PLE-BF16.gguf",
                 "tess-mtp-vocab.txt"
@@ -1579,7 +1579,7 @@ mod tests {
                 && std::path::Path::new(v).file_name().unwrap() == "tess-mtp-vocab.txt"));
         assert_eq!(
             tess.draft_path(models).unwrap().file_name().unwrap(),
-            "Tess-Qwen4-35B-A3B-MTPv2-Q8_0.gguf"
+            "Tess-Qwen4-35B-A3B-MTPv3-Q8_0.gguf"
         );
         // the side files stay in v1's folder, so a v1 download (38 GiB n-gram table) is used again
         for id in ["tess-35b-a3b-24gb", "tess-35b-a3b-16gb"] {
@@ -1588,10 +1588,13 @@ mod tests {
                 r.run.variant.iter().all(|v| v.os.is_some()),
                 "{id}: one card size per recipe, variants only per system"
             );
-            // 24 GB: every expert on the card; 16 GB since 2.1.0: experts in page-locked memory, Basalt reads FLE's expert cache
+            // 16 GB: every layer's experts in page-locked memory behind the cache; 24 GB since 2.1.0: eight layers, and none
+            // when the card has no desktop on it (FLE_NCMOE_FREI)
+            let n = if id.ends_with("16gb") { "40" } else { "8" };
+            assert!(r.run.args.windows(2).any(|w| w == ["-ncmoe", n]), "{id}");
             assert_eq!(
-                r.run.args.iter().any(|a| a == "-ncmoe" || a == "--cpu-moe"),
-                id.ends_with("16gb"),
+                r.run.env.contains_key("FLE_NCMOE_FREI"),
+                id.ends_with("24gb"),
                 "{id}"
             );
             assert_eq!(r.extra, tess.extra, "{id}");
@@ -1807,10 +1810,11 @@ mod tests {
         }
     }
 
-    /// 2.1.0: prompts on Basalt's kernels, shared draws and early end of the draft chain in the two 32 GB recipes, only
-    /// where Basalt runs (Linux); Windows keeps three fixed drafts. They need the 2.1.0 engine.
+    /// 2.1.0: shared draws and early end of the draft chain in every Tess v2 recipe, prompts on Basalt's kernels where the
+    /// experts are on the card (32 and 24 GB), only where Basalt runs (Linux); Windows keeps three fixed drafts. They need
+    /// the 2.1.0 engine.
     #[test]
-    fn tess_32gb_basalt_prompt_and_shared_draws_on_linux_only() {
+    fn tess_basalt_prompt_and_shared_draws_on_linux_only() {
         let n_max = |args: &[String]| {
             args[args
                 .iter()
@@ -1821,16 +1825,16 @@ mod tests {
         };
         let mit: Vec<_> = builtin()
             .into_iter()
-            .filter(|r| r.run.env.contains_key("FLE_BASALT_PROMPT"))
+            .filter(|r| r.id.starts_with("tess-35b-a3b"))
             .collect();
-        let ids: Vec<_> = mit.iter().map(|r| r.id.as_str()).collect();
-        assert!(
-            ids.contains(&"tess-35b-a3b")
-                && ids.contains(&"tess-35b-a3b-abliterated")
-                && ids.len() == 2,
-            "{ids:?}"
-        );
+        assert_eq!(mit.len(), 8);
         for r in &mit {
+            assert_eq!(
+                r.run.env.contains_key("FLE_BASALT_PROMPT"),
+                !r.id.contains("16gb"),
+                "{}",
+                r.id
+            );
             assert_eq!(r.engine.min_version.as_deref(), Some("v2.1.0"), "{}", r.id);
             let lin = r.for_machine("linux", 64 << 30);
             assert_eq!(n_max(&lin.run.args), "5", "{}", r.id);
@@ -2240,12 +2244,8 @@ temperature = 0.2
         for &id in DRAFTS {
             let r = get(id);
             assert_eq!(r.engine.line, EngineLine::Dense, "{id}");
-            // the 32 GB recipes use the prompt path and the shared draws of FLE 2.1.0, the others run on any FLE 2.x
-            let min = if ["tess-35b-a3b", "tess-35b-a3b-abliterated"].contains(&id) {
-                "v2.1.0"
-            } else {
-                "v2.0.0"
-            };
+            // every Tess v2 recipe uses the shared draws and the early draft end of FLE 2.1.0
+            let min = "v2.1.0";
             assert_eq!(r.engine.min_version.as_deref(), Some(min), "{id}");
             // FLE 2.x: the newest release is FLE 2.1, and it is admitted; a 1.x dense build is too old for the recipe
             let picked = crate::engines::pick_tag(tags, &r.engine).unwrap();

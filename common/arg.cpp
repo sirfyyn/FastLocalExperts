@@ -1494,6 +1494,31 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     return fields;
 }
 
+// FLE_NCMOE_FREI=<MiB> (default off): with at least that much free memory on the first GPU at the start, -ncmoe / --n-cpu-moe is ignored and every expert stays on the
+// device. One recipe then serves a card with and without a desktop on it. "Free" is what the backend reports after its own context is up.
+static bool fle_ncmoe_all_on_gpu(int n_layers) {
+    const char * e = std::getenv("FLE_NCMOE_FREI");
+    const long need = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
+    if (need <= 0 || n_layers <= 0) {
+        return false;
+    }
+    ggml_backend_load_all();
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        const long mib = (long) (free / (1024 * 1024));
+        const bool all = mib >= need;
+        LOG_INF("[fle-ncmoe-frei] %ld MiB free on %s, %ld MiB needed for every expert on the device: %s\n", mib, ggml_backend_dev_name(dev), need,
+                all ? "all layers on the device" : "the first layers' experts go through the cache");
+        return all;
+    }
+    return false;
+}
+
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     // per-example default params
     // we define here to make sure it's included in llama-gen-docs
@@ -2872,6 +2897,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
+            }
+            if (fle_ncmoe_all_on_gpu(value)) {
+                return;
             }
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }

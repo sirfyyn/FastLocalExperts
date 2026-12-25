@@ -1,9 +1,9 @@
 id = "tess-35b-a3b-16gb-abliterated"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.0 - GGUF (16 GB, abliterated)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (16 GB, abliterated)"
 name = "Tess v2 35B-A3B (Qwen 4), 16 GB, abliterated"
 license = "Apache-2.0"
 on_request = true
-note = "Tess v2 for 16 GB cards, a small part of the routed experts in system memory and a cache for the others that fills the card up to a fixed reserve, so it also fits with a desktop on the card: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.0 (Basalt decode); the vision projector runs on the CPU. Runs with 65,536 tokens of context; KL divergence 0.0961 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality-abliterated is closer to the original but reads prompts more slowly. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer; Basalt decode runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 16 GB cards, a small part of the routed experts in system memory and a cache for the others that fills the card up to a fixed reserve, so it also fits with a desktop on the card: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.1 (decode with Basalt); the vision projector runs on the CPU. Runs with 65,536 tokens of context; KL divergence 0.0961 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality-abliterated is closer to the original but reads prompts more slowly. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated"
@@ -37,7 +37,7 @@ size = 404594
 prefer = ["fle"]
 strict = true
 line = "dense"
-min_version = "v2.0.0"
+min_version = "v2.1.0"
 
 [run]
 context = 65536
@@ -47,7 +47,7 @@ args = [
   "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0", "-fit", "off",
   "-b", "2048", "-ub", "2048", "-ncmoe", "40", "--moe-cache-mib", "7000", "--moe-cache-cpu-share", "0",
   "--ple", "{extra:ple}", "-mm", "{mmproj}", "--no-mmproj-offload",
-  "--spec-type", "draft-mtp", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
+  "--spec-type", "draft-mtp", "-ngld", "99", "--spec-draft-n-max", "5", "--no-spec-draft-backend-sampling",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
 ]
 unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
@@ -74,13 +74,21 @@ FLE_BASALT_MOE_CACHE = "1"
 FLE_MOE_CACHE_AUTO = "3400"
 FLE_MOE_ROWS = "512"
 FLE_QSA_ROWS = "512"
+FLE_BASALT_KETTE_TOK0 = "1"
+FLE_GRAPH_STUB = "3"
+FLE_BASALT_MAXWIN = "8"
+FLE_WURF = "1"
+FLE_WURF_TD = "0.7"
+FLE_WURF_HALT = "1"
+FLE_MTP_VOCAB_KONTEXT = "4096"
 
 [[run.variant]]
 os = "windows"
 drop_args = ["--no-spec-draft-backend-sampling", "-ctkd", "-ctvd"]
-args = ["-ctk", "f16", "-ctv", "f16"]
+args = ["-ctk", "f16", "-ctv", "f16", "--spec-draft-n-max", "3"]
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE"]
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE",
+  "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
 
 [requires]
 ram_gib = 32

@@ -41,7 +41,7 @@ struct fle_basalt_api {
     int (*mtp_init)(fle_basalt_ctx *, const fle_basalt_model_ptrs *) = nullptr;
     int (*mtp_shadow_step)(fle_basalt_ctx *, fle_basalt_mtp_shadow_args *) = nullptr;
     int (*mtp_vocab_add)(fle_basalt_ctx *, const int32_t *, int32_t) = nullptr;
-    int (*mtp_vocab)(fle_basalt_ctx *, const void *, const int32_t *, int32_t) = nullptr;            // V2c
+    int (*mtp_vocab)(fle_basalt_ctx *, const void *, const int32_t *, int32_t, int32_t) = nullptr;   // V2c
     int (*mtp_catchup)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
     int (*mtp_step)(fle_basalt_ctx *, const fle_basalt_mtp_rows_args *) = nullptr;
     int                       (*mem_info)(int, uint64_t *, uint64_t *) = nullptr;
@@ -98,7 +98,7 @@ int32_t fle_basalt_mtp_chain_get(const llama_context * ctx_dft, int32_t * tokens
 bool    fle_basalt_mtp_chain_ready(const llama_context * ctx_dft);
 bool    fle_basalt_mtp_stepped(const llama_context * ctx_dft);
 // qwen4exp.cpp: FLE's draft shortlist head on the device (fle_mtp_vocab_w, fle_mtp_vocab_ids); false without a shortlist
-bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n);
+bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n, int * type);
 // V2f (Marble, FLE_BASALT_KAND=1): the window builds the top-n candidates of every output row on the device; decode leaves the logits rows on the device (read on demand)
 // and the sampler (FLE_SAMPLE_TOPK path) takes the list.  fle_basalt_kand_get: lists of the ubatch that just ran on lctx with n_rows output rows (0 = none);
 // row j at ids + j * n / vals + j * n, bit j of bad = row j unusable.  FLE_BASALT_KAND_PRUEF=1: decode still reads the rows and checks every list (fle_basalt_kand_check).

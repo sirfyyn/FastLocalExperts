@@ -12,6 +12,10 @@
 // llama_context / llama_memory internals are read through `#define private public` in this translation unit only (no change to FLE's headers).
 #ifdef FLE_BASALT_DECODE
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1089,6 +1093,33 @@ int ple_ready_join(void * user) {
     return j->ok ? 0 : 1;
 }
 
+// Is the n-gram table (PLE) of this prompt ubatch mostly not in the page cache? 64 of its rows are looked up with mincore (no read, some 10 us). FLE_PLE_PREFETCH: 0 = never announce
+// rows, 1 = FLE announces them itself before the ubatch (qwen4exp.cpp), unset = the reading threads announce them when this returns true.
+bool ple_rows_cold(const llama_model & model, const int32_t * idx, size_t n) {
+#if defined(__linux__)
+    static const bool unset = std::getenv("FLE_PLE_PREFETCH") == nullptr;
+    const ggml_tensor * pt = model.per_layer_tok_embd;
+    if (!unset || pt == nullptr || pt->data == nullptr || n == 0 || !model.can_prefetch.count(pt)) {
+        return false;
+    }
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const size_t n_probe = std::min<size_t>(64, n);
+    int miss = 0;
+    for (size_t k = 0; k < n_probe; ++k) {
+        const uintptr_t a = (uintptr_t) pt->data + (size_t) idx[k * n / n_probe] * pt->nb[1];
+        unsigned char in = 1;
+        if (mincore((void *) (a & ~(page - 1)), 1, &in) != 0) {
+            return false;
+        }
+        miss += (in & 1) == 0;
+    }
+    return miss * 16 > (int) n_probe;   // more than 1 in 16
+#else
+    (void) model; (void) idx; (void) n;
+    return false;
+#endif
+}
+
 bool fill_row(const llama_model & model, int32_t tok, const int32_t * ple_idx, float * embd_out, float * ple_out) {
     const ggml_tensor * te = model.tok_embd;
     if (te == nullptr || te->data == nullptr || te->ne[0] != kEmbd) {
@@ -1317,9 +1348,13 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         if (ple_later) {   // the PLE rows' threads (joined by ple_ready_join: the library's wait, and always after the call)
             g.ple_job.ok = true;
             const int nt = std::max(1, std::min(rows_threads, T / 128));
+            const bool cold = ple_rows_cold(lctx.model, g.ple_idx.data(), (size_t) T * nh);
             for (int w = 0; w < nt; ++w) {
                 const int a = (int) ((int64_t) T * w / nt), b = (int) ((int64_t) T * (w + 1) / nt);
-                g.ple_job.th.emplace_back([&lctx, &ubatch, nh, n_pre, a, b] {
+                g.ple_job.th.emplace_back([&lctx, &ubatch, nh, n_pre, a, b, cold] {
+                    if (cold) {   // announce the whole part first: the disk then works on hundreds of rows at once instead of one per thread
+                        llama_prefetch_rows(lctx.model.per_layer_tok_embd, g.ple_idx.data() + (size_t) a * nh, (size_t) (b - a) * nh);
+                    }
                     for (int i = a; i < b; ++i) {
                         if (!fill_row(lctx.model, ubatch.token[i], g.ple_idx.data() + (size_t) i * nh, nullptr, g.ple_rows.data() + (size_t) (n_pre + i) * kEmbd)) {
                             g.ple_job.ok = false;
@@ -2089,7 +2124,7 @@ bool mtp_init_once(llama_context & lctx, const fle_basalt_api * api) {
             if (t == nullptr || t->data == nullptr || t->buffer == nullptr || t->extra != nullptr) {
                 continue;
             }
-            if (ggml_backend_buffer_is_host(t->buffer) && kv.first != "token_embd.weight") {
+            if (ggml_backend_buffer_is_host(t->buffer) && kv.first != "token_embd.weight" && kv.first != "output.weight") {   // output.weight on the host: only with the shortlist
                 continue;
             }
             fle_basalt_tensor f{};
@@ -2117,8 +2152,9 @@ bool mtp_init_once(llama_context & lctx, const fle_basalt_api * api) {
         const void * w = nullptr;
         const int32_t * ids = nullptr;
         int64_t n = 0;
-        const bool sub = fle_mtp_vocab_device(&w, &ids, &n);
-        const int rc = api->mtp_vocab(g.bctx, sub ? w : nullptr, sub ? ids : nullptr, sub ? (int32_t) n : 0);
+        int w_type = GGML_TYPE_Q8_0;
+        const bool sub = fle_mtp_vocab_device(&w, &ids, &n, &w_type);
+        const int rc = api->mtp_vocab(g.bctx, sub ? w : nullptr, sub ? ids : nullptr, sub ? (int32_t) n : 0, w_type);
         if (rc != FLE_BASALT_OK) {
             return false;   // no main arena yet: try again at the next draft ubatch
         }

@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "flelink"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "flelink-api"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "flelink-core"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "dirs",

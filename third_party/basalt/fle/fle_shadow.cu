@@ -487,11 +487,13 @@ struct Shadow {
     std::vector<int32_t> hmcp;
     const void* voc_w = nullptr;      // FLE's shortlist head fle_mtp_vocab_w (Q8_0 [n][2048], device, in place)
     const int32_t* voc_ids = nullptr; // FLE's fle_mtp_vocab_ids (device, ascending token ids)
-    int voc_n = 0;
+    int voc_n = 0, voc_type = kQ8_0;
+    uint16_t* voc_emb16 = nullptr;    // the same rows as BF16 in pinned host memory (token_embd BF16: the 16 GB quant), read by the GPU over the bus, 4 KB a step
     // FLE_MTP_VOCAB_KONTEXT: own copy of the shortlist with room for voc_room context tokens behind the voc_base fixed rows (ring); voc_n = rows in use
     uint8_t* voc_w_own = nullptr;
     int32_t* voc_ids_own = nullptr;
     int voc_base = 0, voc_room = 0, voc_next = 0;
+    size_t voc_rw = 0, voc_re = 0;    // bytes per row of the head and of the embedding
     std::vector<uint8_t> voc_in;      // [VOCAB] 1 = in the list
     std::vector<int32_t> voc_ring;    // token id per context row
     float* voc_logits = nullptr;      // [MT][voc_n]
@@ -549,7 +551,8 @@ struct Shadow {
         for (auto& g : gexec) if (g) cudaGraphExecDestroy(g);
         for (auto& x : q) { fr(x.k_q); fr(x.v_q); fr(x.k_scale); fr(x.v_scale); fr(x.page_table); fr(x.idx_tail); fr(x.idx_dead); fr(x.idx_pooled); fr(x.idx_block_pos); fr(x.w_raw); fr(x.w_snap); }
         fr(mq.idx_tail); fr(mq.idx_dead); fr(mq.idx_pooled); fr(mq.idx_block_pos); fr(mq.w_raw); fr(mq.w_snap);   // V2
-        fr(mtp_en); fr(mtp_hn); fr(mtp_ye); fr(mtp_yh); fr(mtp_xq); fr(d_mcpos); fr(voc_logits); fr(voc_emb); fr(voc_w_own); fr(voc_ids_own); fr(d_tok); fr(d_chain_in); fr(mtp_hin); fr(mtp_lrow);
+        fr(mtp_en); fr(mtp_hn); fr(mtp_ye); fr(mtp_yh); fr(mtp_xq); fr(d_mcpos); fr(voc_logits); fr(voc_emb); if (voc_emb16) cudaFreeHost(voc_emb16);
+        fr(voc_w_own); fr(voc_ids_own); fr(d_tok); fr(d_chain_in); fr(mtp_hin); fr(mtp_lrow);
         for (void* p : {(void*) R, (void*) inj, (void*) inj2, (void*) inj3, (void*) mixed, (void*) mixed2, (void*) mixed3, (void*) lo, (void*) rs, (void*) xn, (void*) bo,
                         (void*) z, (void*) logits, (void*) sh_g, (void*) wts, (void*) parts, (void*) shared, (void*) moe_out, (void*) sh_gate, (void*) sh_up, (void*) qkv,
                         (void*) hh, (void*) gate, (void*) beta, xq, nat_xq, scratch, (void*) ids, (void*) plan, (void*) plan_err, (void*) qfull, (void*) qcur, (void*) kcur,
@@ -2313,6 +2316,7 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt
     try {
         Shadow& s = *ctx->sh;
         const Weights& Wm = *ctx->wm;
+        if (ctx->wm != nullptr && ctx->wm->nextn.out_host) return fail("mtp shadow step: output.weight is in host memory");
         CK(cudaSetDevice(s.gpu));
         const int T = a->n_rows;
         const fle_basalt_cells& dc = a->cells;
@@ -2365,11 +2369,11 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt
             for (int st = 0; st < HC; ++st)
                 K::native_qsa_rms_norm_weighted(a->h_rows[t] + (size_t) st * N, Wm.nextn.hnorm + (size_t) st * N, s.mtp_hn + ((size_t) t * HC + st) * N, N, 1, EPS, cs);
         K::native_quantize_q8_1(s.mtp_en, s.mtp_xq, N, T, cs);
-        K::native_mmvq(kQ8_0, Wm.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
+        K::native_mmvq(Wm.nextn.eh_type, Wm.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
         for (int r0 = 0; r0 < T * HC; r0 += 8) {   // mmvq takes at most 8 rows
             const int nr = std::min(8, T * HC - r0);
             K::native_quantize_q8_1(s.mtp_hn + (size_t) r0 * N, s.mtp_xq, N, nr, cs);
-            K::native_mmvq(kQ8_0, Wm.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
+            K::native_mmvq(Wm.nextn.eh_type, Wm.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
         }
         K::add_streams_broadcast(s.mtp_yh, s.mtp_ye, s.R, N, HC, T, cs);
         // the layer
@@ -2399,7 +2403,7 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_shadow_step(fle_basalt_ctx* ctx, fle_basalt
             K::hc_fused_read(h, cs);
         }
         K::native_quantize_q8_1(s.head_mixed, s.xq, N, T, cs);
-        K::native_mmvq(kQ8_0, Wm.nextn.out_w, s.xq, s.head_logits, N, VOCAB, T, cs);
+        K::native_mmvq(Wm.nextn.out_type, Wm.nextn.out_w, s.xq, s.head_logits, N, VOCAB, T, cs);
         CK(cudaMemcpyAsync(a->logits, s.head_logits, (size_t) T * VOCAB * 4, cudaMemcpyDeviceToHost, cs));
         CK(cudaMemcpyAsync(a->h_out, s.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, cs));
         CK(cudaStreamSynchronize(cs));
@@ -2528,6 +2532,11 @@ __global__ void mtp_embd_q8_kernel(const uint8_t* __restrict__ table, const int3
     out[i] = d * (float) (int8_t) blk[2 + (i & 31)];
 }
 
+__global__ void mtp_embd_bf16_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tok, int k, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) out[i] = __uint_as_float((unsigned) table[(size_t) tok[8 + k] * N + i] << 16);
+}
+
 void mtp_alloc(Shadow& s) {
     if (s.mq_ready) return;
     s.mq.idx_tail = dalloc_zero<float>(3 * ID); s.mq.idx_dead = dalloc_zero<float>(ID);
@@ -2627,11 +2636,11 @@ void mtp_rows_in(Shadow& s, const Weights& Wm, int T, const int32_t* pos, const 
         for (int st = 0; st < HC; ++st)
             K::native_qsa_rms_norm_weighted(s.mtp_hin + (size_t) t * D + (size_t) st * N, W.nextn.hnorm + (size_t) st * N, s.mtp_hn + ((size_t) t * HC + st) * N, N, 1, EPS, cs);
     K::native_quantize_q8_1(s.mtp_en, s.mtp_xq, N, T, cs);
-    K::native_mmvq(kQ8_0, W.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
+    K::native_mmvq(W.nextn.eh_type, W.nextn.eh_e, s.mtp_xq, s.mtp_ye, N, N, T, cs);
     for (int r0 = 0; r0 < T * HC; r0 += 8) {   // mmvq takes at most 8 rows
         const int nr = std::min(8, T * HC - r0);
         K::native_quantize_q8_1(s.mtp_hn + (size_t) r0 * N, s.mtp_xq, N, nr, cs);
-        K::native_mmvq(kQ8_0, W.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
+        K::native_mmvq(W.nextn.eh_type, W.nextn.eh_h, s.mtp_xq, s.mtp_yh + (size_t) r0 * N, N, N, nr, cs);
     }
     K::add_streams_broadcast(s.mtp_yh, s.mtp_ye, s.R, N, HC, T, cs);
 }
@@ -2674,17 +2683,21 @@ int mtp_finish(Shadow& s, cudaStream_t cs, const char* what) {
 }
 }  // namespace
 
-// FLE's shortlist head (fle_mtp_vocab_w: Q8_0 [n][2048] on the device, fle_mtp_vocab_ids: ascending token ids on the device), used in place.  n = 0: the full head.
-FLE_BASALT_EXPORT int fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n) {
+// FLE's shortlist head (fle_mtp_vocab_w: ggml type w_type, [n][2048] on the device, fle_mtp_vocab_ids: ascending token ids on the device), used in place.  n = 0: the full head.
+FLE_BASALT_EXPORT int fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n, int32_t w_type) {
     if (ctx == nullptr || ctx->sh == nullptr || n < 0 || (n > 0 && (w_dev == nullptr || ids_dev == nullptr))) return FLE_BASALT_E_ARG;
     try {
         Shadow& s = *ctx->sh;
+        if (n == 0 && ctx->wm != nullptr && ctx->wm->nextn.out_host) return fail("mtp vocab: output.weight is in host memory and there is no shortlist on the device");
         CK(cudaSetDevice(s.gpu));
         if (s.voc_logits) { CK(cudaFree(s.voc_logits)); s.voc_logits = nullptr; }
         if (s.voc_emb) { CK(cudaFree(s.voc_emb)); s.voc_emb = nullptr; }
-        s.voc_w = w_dev; s.voc_ids = ids_dev; s.voc_n = n;
+        if (s.voc_emb16) { CK(cudaFreeHost(s.voc_emb16)); s.voc_emb16 = nullptr; }
+        s.voc_w = w_dev; s.voc_ids = ids_dev; s.voc_n = n; s.voc_type = w_type;
+        s.voc_rw = w_type == kQ8_0 ? (size_t) (N / 32 * 34) : w_type == kQ4K ? (size_t) (N / 256 * 144) : w_type == kQ5K ? (size_t) (N / 256 * 176) : w_type == kQ6K ? (size_t) (N / 256 * 210) : 0;
         const char* room_env = std::getenv("FLE_MTP_VOCAB_KONTEXT");
-        const int room = n > 0 && room_env != nullptr && ctx->wm != nullptr && ctx->wm->nextn.embd_host != nullptr && ctx->wm->nextn.out_w != nullptr
+        const int room = n > 0 && room_env != nullptr && ctx->wm != nullptr && ctx->wm->nextn.embd_host != nullptr && ctx->wm->nextn.out_w != nullptr && ctx->wm->nextn.out_type == w_type &&
+                                 s.voc_rw > 0
                              ? std::max(0, std::min(16384, std::atoi(room_env))) : 0;
         if (s.voc_w_own) { CK(cudaFree(s.voc_w_own)); s.voc_w_own = nullptr; }
         if (s.voc_ids_own) { CK(cudaFree(s.voc_ids_own)); s.voc_ids_own = nullptr; }
@@ -2696,18 +2709,24 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_de
         if (n > 0 && Wm != nullptr && Wm->nextn.embd_host != nullptr) {   // (token_embd on the device: no chain for now)
             std::vector<int32_t> ids((size_t) n);
             CK(cudaMemcpy(ids.data(), ids_dev, (size_t) n * 4, cudaMemcpyDeviceToHost));
-            const size_t rb = (size_t) (N / 32 * 34);   // Q8_0 row of 2048 (build_mtp checked the type and shape)
-            std::vector<uint8_t> rows((size_t) (n + room) * rb, 0);
+            const bool b16 = Wm->nextn.embd_type == kBF16;
+            const size_t rb = b16 ? (size_t) N * 2 : (size_t) (N / 32 * 34);   // a row of 2048 (build_mtp checked the type and shape)
+            s.voc_re = rb;
+            std::vector<uint8_t> rows(b16 ? 0 : (size_t) (n + room) * rb, 0);
+            if (b16) CK(cudaHostAlloc((void**) &s.voc_emb16, (size_t) (n + room) * rb, cudaHostAllocDefault));
+            uint8_t* to = b16 ? (uint8_t*) s.voc_emb16 : rows.data();
             for (int32_t j = 0; j < n; ++j) {
                 if (ids[(size_t) j] < 0 || ids[(size_t) j] >= VOCAB) throw std::runtime_error("shortlist id outside the vocabulary");
-                std::memcpy(rows.data() + (size_t) j * rb, (const uint8_t*) Wm->nextn.embd_host + (size_t) ids[(size_t) j] * rb, rb);
+                std::memcpy(to + (size_t) j * rb, (const uint8_t*) Wm->nextn.embd_host + (size_t) ids[(size_t) j] * rb, rb);
             }
-            s.voc_emb = dalloc_zero<uint8_t>(rows.size());
-            CK(cudaMemcpy(s.voc_emb, rows.data(), rows.size(), cudaMemcpyHostToDevice));
+            if (!b16) {
+                s.voc_emb = dalloc_zero<uint8_t>(rows.size());
+                CK(cudaMemcpy(s.voc_emb, rows.data(), rows.size(), cudaMemcpyHostToDevice));
+            }
             if (room > 0) {
-                s.voc_w_own = dalloc_zero<uint8_t>((size_t) (n + room) * rb);
+                s.voc_w_own = dalloc_zero<uint8_t>((size_t) (n + room) * s.voc_rw);
                 s.voc_ids_own = dalloc_zero<int32_t>((size_t) (n + room));
-                CK(cudaMemcpy(s.voc_w_own, w_dev, (size_t) n * rb, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(s.voc_w_own, w_dev, (size_t) n * s.voc_rw, cudaMemcpyDeviceToDevice));
                 CK(cudaMemcpy(s.voc_ids_own, ids_dev, (size_t) n * 4, cudaMemcpyDeviceToDevice));
                 CK(cudaDeviceSynchronize());
                 s.voc_w = s.voc_w_own; s.voc_ids = s.voc_ids_own;
@@ -2729,7 +2748,6 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_vocab_add(fle_basalt_ctx* ctx, const int32_
         Shadow& s = *ctx->sh;
         if (s.voc_room <= 0 || s.voc_w_own == nullptr) return FLE_BASALT_OK;
         CK(cudaSetDevice(s.gpu));
-        const size_t rb = (size_t) (N / 32 * 34);
         for (int32_t j = 0; j < k; ++j) {
             const int32_t id = ids[j];
             if (id < 0 || id >= VOCAB || s.voc_in[(size_t) id]) continue;
@@ -2737,8 +2755,10 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_vocab_add(fle_basalt_ctx* ctx, const int32_
             s.voc_next = (s.voc_next + 1) % s.voc_room;
             if (s.voc_ring[(size_t) slot] >= 0) s.voc_in[(size_t) s.voc_ring[(size_t) slot]] = 0;
             s.voc_ring[(size_t) slot] = id; s.voc_in[(size_t) id] = 1;
-            CK(cudaMemcpyAsync(s.voc_w_own + (size_t) row * rb, (const uint8_t*) ctx->wm->nextn.out_w + (size_t) id * rb, rb, cudaMemcpyDeviceToDevice, s.cs));
-            CK(cudaMemcpyAsync(s.voc_emb + (size_t) row * rb, (const uint8_t*) ctx->wm->nextn.embd_host + (size_t) id * rb, rb, cudaMemcpyHostToDevice, s.cs));
+            CK(cudaMemcpyAsync(s.voc_w_own + (size_t) row * s.voc_rw, (const uint8_t*) ctx->wm->nextn.out_w + (size_t) id * s.voc_rw, s.voc_rw, cudaMemcpyDefault, s.cs));
+            const uint8_t* e = (const uint8_t*) ctx->wm->nextn.embd_host + (size_t) id * s.voc_re;
+            if (s.voc_emb16) std::memcpy((uint8_t*) s.voc_emb16 + (size_t) row * s.voc_re, e, s.voc_re);   // no draft step is under way here: each one ends with a sync (mtp_finish)
+            else CK(cudaMemcpyAsync(s.voc_emb + (size_t) row * s.voc_re, e, s.voc_re, cudaMemcpyHostToDevice, s.cs));
             CK(cudaMemcpyAsync(s.voc_ids_own + row, &s.voc_ring[(size_t) slot], 4, cudaMemcpyHostToDevice, s.cs));
             s.voc_n = std::max(s.voc_n, row + 1);
         }
@@ -2838,7 +2858,7 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_
             s.mq_chain_pos0 = P;
             s.mq_chain_n = 0;
         }
-        const int n_chain = a->n_chain > 1 && a->n_chain <= 8 && a->chain_tokens != nullptr && s.voc_n > 0 && s.voc_emb != nullptr && P + a->n_chain <= s.max_cells
+        const int n_chain = a->n_chain > 1 && a->n_chain <= 8 && a->chain_tokens != nullptr && s.voc_n > 0 && (s.voc_emb != nullptr || s.voc_emb16 != nullptr) && P + a->n_chain <= s.max_cells
                                 ? a->n_chain : 0;
         const bool wurf = a->wurf_inv_td > 0.0f && a->chain_feat != nullptr;
         const size_t nhs = s.hs.size(), nhp = s.hp.size(), stride = nhs + nhp + 2;
@@ -2881,8 +2901,8 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_
                 K::hc_fused_read(h, cs);
             }
             K::native_quantize_q8_1(s.head_mixed, s.xq, N, T, cs);
-            if (s.voc_n > 0) K::native_mmvq(kQ8_0, s.voc_w, s.xq, s.voc_logits, N, s.voc_n, T, cs);
-            else K::native_mmvq(kQ8_0, Wm.nextn.out_w, s.xq, full_out, N, VOCAB, T, cs);
+            if (s.voc_n > 0) K::native_mmvq(s.voc_type, s.voc_w, s.xq, s.voc_logits, N, s.voc_n, T, cs);
+            else K::native_mmvq(Wm.nextn.out_type, Wm.nextn.out_w, s.xq, full_out, N, VOCAB, T, cs);
         };
         cl.snap = snap;
         row(s.mtp_lrow);
@@ -2914,7 +2934,8 @@ FLE_BASALT_EXPORT int fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_
                     CK(cudaMemcpyAsync(s.h_tok_pin, s.d_tok, n_tok * 4, cudaMemcpyDeviceToHost, cs));
                     CK(cudaEventRecord(s.ev_tok, cs));
                 }
-                mtp_embd_q8_kernel<<<(N + 255) / 256, 256, 0, cs>>>(s.voc_emb, s.d_tok, i - 1, s.emb);
+                if (s.voc_emb16) mtp_embd_bf16_kernel<<<(N + 255) / 256, 256, 0, cs>>>(s.voc_emb16, s.d_tok, i - 1, s.emb);
+                else mtp_embd_q8_kernel<<<(N + 255) / 256, 256, 0, cs>>>(s.voc_emb, s.d_tok, i - 1, s.emb);
                 const int32_t pi = P + i;
                 const int32_t* src = s.d_chain_in + (size_t) i * stride;
                 CK(cudaMemcpyAsync(s.step, src, nhs * 4, cudaMemcpyDeviceToDevice, cs));

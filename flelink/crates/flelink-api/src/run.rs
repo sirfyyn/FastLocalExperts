@@ -375,8 +375,6 @@ fn github_api() -> String {
 pub fn start_embedded(home: Option<PathBuf>, web_dir: Option<PathBuf>) -> Result<Embedded, String> {
     let home = home.unwrap_or_else(data_dir);
     let _ = std::fs::create_dir_all(&home);
-    // the desktop app: one anonymous count per data folder (flelink_core::count)
-    flelink_core::count::first_start(&home, "desktop");
     let st = new_studio(Options {
         home: home.clone(),
         web_dir,

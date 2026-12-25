@@ -272,7 +272,7 @@ export const T = {
   "Like the browser": "브라우저와 같게",
   "Kept in settings.json on this computer and only sent to huggingface.co. FLE Link never shows it again.": "이 컴퓨터의 settings.json에 저장되고 huggingface.co로만 보냅니다. FLE Link는 다시 보여 주지 않습니다.",
   "Only needed for gated or private repos. Public models download without it.": "제한되거나 비공개인 저장소에만 필요합니다. 공개 모델은 없이도 내려받습니다.",
-  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat, and twice for an anonymous count: on its first start and when a model first answers (no ID; DO_NOT_TRACK=1 switches it off). No tracking.": "FLE Link는 모델이나 엔진을 내려받을 때, Hugging Face를 검색할 때, 업데이트를 확인할 때(하루 한 번, 위에서 끌 수 있음), 채팅에 웹 검색이나 웹 MCP 서버를 켰을 때, 그리고 익명 집계를 위해 두 번(처음 실행할 때와 모델이 처음 답할 때, ID 없음, DO_NOT_TRACK=1로 끔)만 인터넷을 씁니다. 추적은 없습니다.",
+  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, share a benchmark, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat. It reports nothing on its own. No tracking.": "FLE Link는 모델이나 엔진을 내려받을 때, Hugging Face를 검색할 때, 측정 결과를 공유할 때, 업데이트를 확인할 때(하루 한 번, 위에서 끌 수 있음), 채팅에 웹 검색이나 웹 MCP 서버를 켰을 때만 인터넷을 씁니다. 스스로 보내는 정보는 없습니다. 추적은 없습니다.",
   // 10 Nov 2026: every page (settings, engine, agent, remote access, updates)
   "Allow": "허용",
   "It remembers this conversation across restarts and can plan its own follow-ups.": "다시 시작해도 이 대화를 기억하고, 후속 작업을 스스로 계획할 수 있습니다.",

@@ -788,8 +788,6 @@ fn run() -> Result<()> {
     let home = cli.home.unwrap_or_else(data_dir);
     // the engine's API key is kept in this data folder (an engine on the network)
     flelink_core::server::use_key_dir(&home);
-    // one anonymous count per data folder, never again after (flelink_core::count says what it sends and how to stop it)
-    flelink_core::count::first_start(&home, "cli");
     match cli.cmd {
         None => tui::run(&home, cli.attach.as_deref()),
         Some(Cmd::Config {
@@ -1371,9 +1369,6 @@ fn run() -> Result<()> {
             )?;
             if in_thought && color() {
                 eprint!("\x1b[0m");
-            }
-            if st.tokens > 0 {
-                flelink_core::count::first_answer();
             }
             println!(
                 "\n\n[{} tokens, {} tok/s decode, {} tok/s prompt]",

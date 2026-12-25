@@ -135,7 +135,7 @@ its place among the others. After the report it stays installed only on a termin
 `FLE_REQUEST_LOG=0` keeps the slot's own lines. Warnings, errors and every line it does not know pass unchanged; a log file
 (`--log-file`, stderr not a terminal) gets the old lines. The known `FLE_*` names come from the sources and `docs/fle/ENV.md`
 at configure time (`cmake/fle-env-known.cmake`, 184 names on RC2), so the list cannot go stale against a build; only a name
-one or two letters away from a known one is reported, so FLE Link's own variables (`FLE_HOME`, `FLE_NO_COUNT`, …) stay
+one or two letters away from a known one is reported, so FLE Link's own variables (`FLE_HOME`, `FLE_BENCH_URL`, …) stay
 silent. Cost: the filter runs per log line, not per token (the decode loop logs nothing at the info level).
 Measured 16 Dec 2026, A-B-C-C-B-A on the RTX PRO 2000 (Llama 3.2 1B, 6 x 256 tokens per start, temperature 0): RC2
 281.0 t/s, this branch 280.3 with the request lines and 280.6 with `FLE_COMPACT_LOG=0`; the filter itself -0.10 %, the

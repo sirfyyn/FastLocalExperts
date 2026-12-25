@@ -1,9 +1,9 @@
 id = "tess-35b-a3b-16gb-quality-abliterated"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.0 - GGUF (16 GB quality, experts in RAM, abliterated)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (16 GB quality, experts in RAM, abliterated)"
 name = "Tess v2 35B-A3B (Qwen 4), 16 GB quality, abliterated"
 license = "Apache-2.0"
 on_request = true
-note = "Tess v2 for 16 GB cards when the machine has 48 GB of system RAM or more: the 24 GB file, closer to the original (KL divergence 0.0363 against its BF16, the 16 GB file 0.0961), with the routed experts in system memory and a cache for the hot ones on the card, on FLE 2. Runs with 65,536 tokens of context, also with a desktop on the card; a slower PCIe link lowers the speed. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 16 GB cards when the machine has 48 GB of system RAM or more: the 24 GB file, closer to the original (KL divergence 0.0363 against its BF16, the 16 GB file 0.0961), with the routed experts in system memory and a cache for the hot ones on the card, on FLE 2.1. Runs with 65,536 tokens of context, also with a desktop on the card; a slower PCIe link lowers the speed. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated"
@@ -15,9 +15,9 @@ size = 20461275328
 
 [draft]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
-file = "Tess-Qwen4-35B-A3B-MTPv2-Q8_0.gguf"
-sha256 = "cf955d249ef844cc5e654a98ba88f8479be4f8be500320efcb9ffc5dcef37f2b"
-size = 2006806272
+file = "Tess-Qwen4-35B-A3B-MTPv3-Q8_0.gguf"
+sha256 = "cf71c794ec1c25ffe8298c64c98c6789b62422b4f66ca2e670e6a75f658b86e0"
+size = 2006806304
 
 [mmproj]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
@@ -43,7 +43,7 @@ size = 404594
 prefer = ["fle"]
 strict = true
 line = "dense"
-min_version = "v2.0.0"
+min_version = "v2.1.0"
 
 [run]
 context = 65536
@@ -51,7 +51,7 @@ args = [
   "--jinja", "-ngl", "99", "-b", "2048", "-ub", "2048", "-ncmoe", "40", "--moe-cache-mib", "5000", "--moe-cache-cpu-share", "0", "-t", "{physical_cores_up_to_8}", "-fa", "on",
   "--parallel", "1", "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0", "-fit", "off",
   "--ple", "{extra:ple}", "-mm", "{mmproj}", "--no-mmproj-offload",
-  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
+  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "5", "--no-spec-draft-backend-sampling",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
 ]
 unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
@@ -78,13 +78,21 @@ FLE_BASALT_MOE_CACHE = "1"
 FLE_MOE_CACHE_AUTO = "5000"
 FLE_MOE_ROWS = "512"
 FLE_QSA_ROWS = "512"
+FLE_BASALT_KETTE_TOK0 = "1"
+FLE_GRAPH_STUB = "3"
+FLE_BASALT_MAXWIN = "8"
+FLE_WURF = "1"
+FLE_WURF_TD = "0.7"
+FLE_WURF_HALT = "1"
+FLE_MTP_VOCAB_KONTEXT = "4096"
 
 [[run.variant]]
 os = "windows"
 drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
-args = ["-ctk", "f16", "-ctv", "f16"]
+args = ["-ctk", "f16", "-ctv", "f16", "--spec-draft-n-max", "3"]
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE"]
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE",
+  "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
 
 [requires]
 ram_gib = 48

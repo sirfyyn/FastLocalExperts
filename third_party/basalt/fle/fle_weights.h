@@ -126,12 +126,14 @@ struct Head {
 /// Input of a row: e = rms(token_embd[tok]) * enorm (2048), h = per stream rms(R_s) * hnorm[s] (4 x 2048, FLE's per-stream convention),
 /// res = eh_proj([e ; h_s]) per stream = eh_e * e + eh_h * h_s (eh_proj split at the block boundary into its e and h halves, Q8_0 [2048][2048] each).
 struct MtpNextn {
-    const void* eh_e = nullptr;          ///< Q8_0 [2048 rows][2048] (own copy: blocks 0..63 of each eh_proj row)
+    int eh_type = kQ8_0, out_type = kQ8_0, embd_type = kQ8_0;   ///< ggml types of eh_e / eh_h, out_w and embd / embd_host
+    const void* eh_e = nullptr;          ///< eh_type [2048 rows][2048] (own copy: blocks 0..63 of each eh_proj row)
     const void* eh_h = nullptr;          ///< Q8_0 [2048 rows][2048] (own copy: blocks 64..127)
     const float* enorm = nullptr;        ///< F32 [2048], in place
     const float* hnorm = nullptr;        ///< F32 [4][2048], in place
     HcHalf head;                         ///< nextn.hc_head_{norm,down,up} (final mixer of the draft layer); inject unused
-    const void* out_w = nullptr;         ///< output.weight Q8_0 of the draft file, in place
+    const void* out_w = nullptr;         ///< output.weight (out_type) of the draft file, in place
+    bool out_host = false;               ///< out_w is host memory: only the shortlist on the device can be multiplied
     const void* embd = nullptr;          ///< token_embd.weight of the draft file on the device, if there
     const void* embd_host = nullptr;     ///< else its host copy
 };

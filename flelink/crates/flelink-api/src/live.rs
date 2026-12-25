@@ -358,16 +358,6 @@ impl Live {
         usage: Option<&Value>,
         extra: Map<String, Value>,
     ) {
-        let out = timings["predicted_n"].as_f64().or_else(|| {
-            usage.and_then(|u| {
-                u["completion_tokens"]
-                    .as_f64()
-                    .or_else(|| u["output_tokens"].as_f64())
-            })
-        });
-        if out.is_some_and(|n| n > 0.0) {
-            flelink_core::count::first_answer();
-        }
         let mut e = Map::new();
         e.insert("t".into(), json!(now()));
         for k in [

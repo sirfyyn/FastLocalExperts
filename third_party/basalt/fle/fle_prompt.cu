@@ -39,6 +39,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -289,6 +290,9 @@ size_t ple_region(int64_t T) { return 2 * a256((size_t) T * D * 4) + a256((size_
 
 }  // namespace
 
+// dense weights the chain takes: Q8_0 on the int8 tensor cores, any other block format of dequant_bf16.cu (Q6_K of the 24 GB quant) dequantized per product
+static bool dense_ok(int t) { return t == kQ8_0 || basalt::kernels::dequant_bf16_supported(t); }
+
 // whether the chain takes these weights (types and places only, nothing allocated); native: a dense weight outside Q8_0
 bool prompt_takes(const Weights& W, std::string& why, bool& native) {
     native = false;
@@ -296,7 +300,8 @@ bool prompt_takes(const Weights& W, std::string& why, bool& native) {
     for (int il = 0; il < NL; ++il) {
         const Layer& L = W.layers[(size_t) il];
         auto need_q8 = [&](int t, const char* what) {
-            if (t != kQ8_0) { why = std::string("layer ") + std::to_string(il) + " " + what + " is " + type_name(t) + ", the prompt path takes Q8_0"; return false; }
+            if (!dense_ok(t)) { why = std::string("layer ") + std::to_string(il) + " " + what + " is " + type_name(t) + ", not a format of the prompt path"; return false; }
+            native = native || t != kQ8_0;
             return true;
         };
         if (L.qsa) {
@@ -313,7 +318,7 @@ bool prompt_takes(const Weights& W, std::string& why, bool& native) {
         if (!L.qsa && (L.w_alpha == nullptr || L.w_beta == nullptr)) { why = "beta/alpha not BF16"; return false; }
     }
     if (W.ple1.key_bf16 == nullptr || W.ple1.value_bf16 == nullptr) { why = "PLE key/value not BF16"; return false; }
-    if (W.head.t_out != kQ8_0 || W.head.w == nullptr) { why = std::string("output.weight is ") + type_name(W.head.t_out) + ", the prompt head takes Q8_0"; return false; }
+    if (!dense_ok(W.head.t_out) || W.head.w == nullptr) { why = std::string("output.weight is ") + type_name(W.head.t_out) + ", not a format of the prompt head"; return false; }
     return true;
 }
 
@@ -407,6 +412,11 @@ Prompt* prompt_make(const Weights& W, int gpu, cudaStream_t cs, const PromptIo& 
     // Basalt's Gemm: dequant / plane scratch of 16 Mi BF16 (the largest q8 plane set: qkv + z 12288 x 2048, or q|k|v 9216 x 2048), 32 MiB cuBLAS workspace
     if (!P.gemm.init(cs, (int64_t) 16 << 20, why)) return nullptr;
     P.gemm.bind_i8(P.plane, P.plane_bytes);
+    if (native) {
+        constexpr int64_t kNat = (int64_t) 4 << 20;   // FP32 rows of a native product before they round to BF16 (512 rows of 8192)
+        P.gemm.bind_native(P.dal<float>((size_t) kNat), kNat);
+        std::fprintf(stderr, "fle-basalt prompt: dense weights outside Q8_0 (e.g. %s) are dequantized per product\n", type_name(W.layers[0].t_o));
+    }
     P.mmq.reset(new PF::mmq::Context());
     P.prof = std::getenv("FLE_BASALT_PROMPT_PROF") != nullptr && std::strcmp(std::getenv("FLE_BASALT_PROMPT_PROF"), "0") != 0;
     {
@@ -487,9 +497,17 @@ void hc_half(Prompt& P, const HcHalf& H, const uint16_t* inj16, int64_t T, bool 
     PF::gr_mix_r((const uint16_t*) P.Rb, P.grs, H.norm, P.gated, m32, P.mixed_bf, T, cs, P.mixed_h);
 }
 
-void q8(Prompt& P, const uint16_t* X, int64_t T, int64_t Kin, std::initializer_list<PF::Gemm::Q8Out> outs, PF::q8::Epilogue epi) {
-    std::vector<PF::Gemm::Q8Out> v(outs);
-    P.gemm.q8_multi(X, T, Kin, v.data(), (int) v.size(), epi);
+// one X against dense weights of FLE's formats `types` (one per output): the Q8_0 ones in one int8 product, the others one by one (Store / StoreBF16)
+void q8(Prompt& P, const uint16_t* X, int64_t T, int64_t Kin, std::initializer_list<PF::Gemm::Q8Out> outs, PF::q8::Epilogue epi, std::initializer_list<int> types) {
+    std::vector<PF::Gemm::Q8Out> v;
+    const int* t = types.begin();
+    for (const PF::Gemm::Q8Out& o : outs) {
+        const int ty = *t++;
+        if (ty == kQ8_0) v.push_back(o);
+        else if (epi == PF::q8::Epilogue::StoreBF16) P.gemm.native_bf16(X, ty, o.W_blocks, (uint16_t*) o.Y, T, o.N, Kin, o.ldy);
+        else P.gemm.native(X, ty, o.W_blocks, (float*) o.Y, T, o.N, Kin, o.ldy);
+    }
+    if (!v.empty()) P.gemm.q8_multi(X, T, Kin, v.data(), (int) v.size(), epi);
 }
 
 void gdn_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t T) {
@@ -504,7 +522,7 @@ void gdn_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t T) 
     uint16_t* yn = cv.take<uint16_t>((size_t) T * ZV);
     void* work = cv.take<uint8_t>(K::gdn_work_bytes(T, HV));
     pmark(P, "gdn qkv+z");
-    q8(P, P.mixed_h, T, N, {{L.wq, C, qkv, 0}, {L.wz, ZV, z, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, P.mixed_h, T, N, {{L.wq, C, qkv, 0}, {L.wz, ZV, z, 0}}, PF::q8::Epilogue::StoreBF16, {L.t_q, L.t_z});
     const PF::Gemm::BF16Seg segs[2] = {{L.w_alpha, ab, HV, 2 * HV}, {L.w_beta, ab + HV, HV, 2 * HV}};
     P.gemm.bf16_multi(P.mixed_bf, segs, 2, T, N);
     pmark(P, "gdn ab+gates+recurrence");
@@ -515,7 +533,7 @@ void gdn_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t T) 
                            nullptr);
     pmark(P, "gdn out");
     PF::bf16_to_f16(yn, yn, T * ZV, cs);
-    q8(P, yn, T, ZV, {{L.wo, N, P.bo, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, yn, T, ZV, {{L.wo, N, P.bo, 0}}, PF::q8::Epilogue::StoreBF16, {L.t_o});
 }
 
 void qsa_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t pos0, int64_t T, int n_skip) {
@@ -541,7 +559,7 @@ void qsa_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t pos
     float* ascratch = cv.take<float>((size_t) ab_rows * P.attn_stride);
     pmark(P, "qsa proj");
     // the projections: q | k | v Q8_0 in one product, the indexer's two BF16
-    q8(P, P.mixed_h, T, N, {{L.wq, NH * 2 * HD, Qf, 0}, {L.wk, NKV * HD, Kc, 0}, {L.wv, NKV * HD, Vc, 0}}, PF::q8::Epilogue::Store);
+    q8(P, P.mixed_h, T, N, {{L.wq, NH * 2 * HD, Qf, 0}, {L.wk, NKV * HD, Kc, 0}, {L.wv, NKV * HD, Vc, 0}}, PF::q8::Epilogue::Store, {L.t_q, L.t_k, L.t_v});
     P.gemm.bf16(P.mixed_bf, L.iq_proj, qidx, T, IQ * ID, N);
     P.gemm.bf16(P.mixed_bf, L.ik_proj, raw, T, ID, N);
     pmark(P, "qsa kv+indexer+q");
@@ -609,7 +627,7 @@ void qsa_half(Prompt& P, const Layer& L, const PromptIo& io, int il, int64_t pos
     }
     pmark(P, "qsa out");
     if (!union_on || (weg & 1)) PF::to_f16(attn32, attn_h, T * NH * HD, cs);
-    q8(P, attn_h, T, NH * HD, {{L.wo, N, P.bo, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, attn_h, T, NH * HD, {{L.wo, N, P.bo, 0}}, PF::q8::Epilogue::StoreBF16, {L.t_o});
 }
 
 // The routed experts on Basalt's fused int8 v2 kernels (moe_fused_iq.cu, MIT; Q5_K added for FLE): the layer's rows to int8 once per token, the
@@ -661,9 +679,9 @@ void moe_fused(Prompt& P, const Layer& L, int64_t T, Carve& cv, float* logits, i
     ptap(P, L.il, "ids", ids, KT, KT, kTapI32);
     ptap(P, L.il, "wts", w, KT, KT, kTapF32);
     pmark(P, "moe shared");
-    q8(P, P.mixed_h, T, N, {{L.shexp.gate_data, SFF, sgate, 0}, {L.shexp.up_data, SFF, sup, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, P.mixed_h, T, N, {{L.shexp.gate_data, SFF, sgate, 0}, {L.shexp.up_data, SFF, sup, 0}}, PF::q8::Epilogue::StoreBF16, {L.shexp.gate_type, L.shexp.up_type});
     PF::swiglu_pair_f16(sgate, sup, sgate, T, SFF, cs);
-    q8(P, sgate, T, SFF, {{L.shexp.down_data, N, shared, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, sgate, T, SFF, {{L.shexp.down_data, N, shared, 0}}, PF::q8::Epilogue::StoreBF16, {L.shexp.down_type});
     ptap(P, L.il, "shared", shared, N, N, kTapBF16);
     pmark(P, "moe fused");
     FU::quantize_act_native(P.mixed, T, N, xa, cs);
@@ -752,9 +770,9 @@ void moe_half(Prompt& P, const Layer& L, int64_t T) {
     CK(cudaMemcpyAsync(P.h_ids, ids, (size_t) R * 4, cudaMemcpyDeviceToHost, cs));
     pmark(P, "moe shared");
     // the shared expert (Q8_0: gate / up, SwiGLU as FP16 rows, down) while the ids travel
-    q8(P, P.mixed_h, T, N, {{L.shexp.gate_data, SFF, sgate, 0}, {L.shexp.up_data, SFF, sup, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, P.mixed_h, T, N, {{L.shexp.gate_data, SFF, sgate, 0}, {L.shexp.up_data, SFF, sup, 0}}, PF::q8::Epilogue::StoreBF16, {L.shexp.gate_type, L.shexp.up_type});
     PF::swiglu_pair_f16(sgate, sup, sgate, T, SFF, cs);
-    q8(P, sgate, T, SFF, {{L.shexp.down_data, N, shared, 0}}, PF::q8::Epilogue::StoreBF16);
+    q8(P, sgate, T, SFF, {{L.shexp.down_data, N, shared, 0}}, PF::q8::Epilogue::StoreBF16, {L.shexp.down_type});
     ptap(P, L.il, "shared", shared, N, N, kTapBF16);
     pmark(P, "moe host grouping (idle)");
     CK(cudaStreamSynchronize(cs));
@@ -893,7 +911,7 @@ void head_rows(Prompt& P, int64_t T, int n_skip, float* dst) {
         PF::gr_mix_r((const uint16_t*) P.Rb, P.grs, H.norm, P.gated, nullptr, P.mixed_bf, T, cs, P.mixed_h);
     }
     const int64_t n = T - n_skip;
-    if (n > 0) q8(P, P.mixed_h + (size_t) n_skip * N, n, N, {{W.head.w, (int64_t) W.head.n_vocab, dst, (int64_t) W.head.n_vocab}}, PF::q8::Epilogue::Store);
+    if (n > 0) q8(P, P.mixed_h + (size_t) n_skip * N, n, N, {{W.head.w, (int64_t) W.head.n_vocab, dst, (int64_t) W.head.n_vocab}}, PF::q8::Epilogue::Store, {W.head.t_out});
 }
 
 // the step / position rows of T rows at pos0 and the skip word, uploaded on P.cs (host staging reused: the caller syncs before the next fill)
@@ -1055,8 +1073,8 @@ void prompt_mtp_rows(Prompt& P, const MtpPromptIo& io, int64_t pos0, int64_t T, 
                 K::native_qsa_rms_norm_weighted(hs + (size_t) st * Tc * N, nx.hnorm + (size_t) st * N, hn + (size_t) st * Tc * N, N, (int) Tc, EPS, cs);
             PF::to_f16(en, en16, Tc * N, cs);
             PF::to_f16(hn, hn16, Tc * D, cs);
-            q8(P, en16, Tc, N, {{nx.eh_e, N, ye, 0}}, PF::q8::Epilogue::Store);
-            for (int st = 0; st < HC; ++st) q8(P, hn16 + (size_t) st * Tc * N, Tc, N, {{nx.eh_h, N, yh + (size_t) st * Tc * N, 0}}, PF::q8::Epilogue::Store);
+            q8(P, en16, Tc, N, {{nx.eh_e, N, ye, 0}}, PF::q8::Epilogue::Store, {nx.eh_type});
+            for (int st = 0; st < HC; ++st) q8(P, hn16 + (size_t) st * Tc * N, Tc, N, {{nx.eh_h, N, yh + (size_t) st * Tc * N, 0}}, PF::q8::Epilogue::Store, {nx.eh_type});
             mtp_r_kernel<<<(unsigned) ((Tc * D + 255) / 256), 256, 0, cs>>>(yh, ye, P.Rf, (int) Tc);
             CK(cudaGetLastError());
             PF::r_narrow(P.Rb, Tc * D, cs);
@@ -1067,7 +1085,7 @@ void prompt_mtp_rows(Prompt& P, const MtpPromptIo& io, int64_t pos0, int64_t T, 
             float* Kc = cv.take<float>((size_t) Tc * NKV * HD);
             float* Vc = cv.take<float>((size_t) Tc * NKV * HD);
             float* raw = cv.take<float>((size_t) Tc * ID);
-            q8(P, P.mixed_h, Tc, N, {{L.wk, NKV * HD, Kc, 0}, {L.wv, NKV * HD, Vc, 0}}, PF::q8::Epilogue::Store);
+            q8(P, P.mixed_h, Tc, N, {{L.wk, NKV * HD, Kc, 0}, {L.wv, NKV * HD, Vc, 0}}, PF::q8::Epilogue::Store, {L.t_k, L.t_v});
             P.gemm.bf16(P.mixed_bf, L.ik_proj, raw, Tc, ID, N);
             K::QsaDecKvPost kp;
             kp.kcur = Kc; kp.vcur = Vc; kp.pos_k = P.posb + Tc * NH; kp.k_norm = L.k_norm; kp.steps = P.steps;

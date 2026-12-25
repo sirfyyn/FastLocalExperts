@@ -1132,9 +1132,6 @@ impl App {
             let res = chat::stream(&base, &model, &hist, &mut |r, t| {
                 let _ = t2.send(Msg::Tok(r, t.to_string()));
             });
-            if res.as_ref().is_ok_and(|s| s.tokens > 0) {
-                flelink_core::count::first_answer();
-            }
             let _ = tx.send(Msg::Done(res.map_err(|e| format!("{e:#}"))));
         });
     }

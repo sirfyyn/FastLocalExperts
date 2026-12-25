@@ -160,8 +160,8 @@ export const DE = {
   "Kept in settings.json on this computer and only sent to huggingface.co. FLE Link never shows it again.":
     "Liegt in settings.json auf diesem Rechner und geht nur an huggingface.co. FLE Link zeigt ihn nie wieder an.",
   "Only needed for gated or private repos. Public models download without it.": "Nur für gesperrte oder private Repos nötig. Öffentliche Modelle laden ohne.",
-  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat, and twice for an anonymous count: on its first start and when a model first answers (no ID; DO_NOT_TRACK=1 switches it off). No tracking.":
-    "FLE Link geht nur ins Internet, wenn du ein Modell oder eine Engine lädst, Hugging Face durchsuchst, nach Updates schaust (einmal am Tag, oben abschaltbar) oder Websuche bzw. einen Web-MCP-Server für den Chat einschaltest, und zweimal für eine anonyme Zählung: beim ersten Start und wenn ein Modell zum ersten Mal antwortet (ohne Kennung; DO_NOT_TRACK=1 schaltet sie ab). Kein Tracking.",
+  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, share a benchmark, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat. It reports nothing on its own. No tracking.":
+    "FLE Link geht nur ins Internet, wenn du ein Modell oder eine Engine lädst, Hugging Face durchsuchst, eine Messung teilst, nach Updates schaust (einmal am Tag, oben abschaltbar) oder Websuche bzw. einen Web-MCP-Server für den Chat einschaltest. Von selbst meldet es nichts. Kein Tracking.",
 
   // second round: settings, engine (advanced), remote, updates
   "(for models that can)": "(bei Modellen, die das können)", "(needs a model whose chat template supports them)": "(braucht ein Modell, dessen Chat-Vorlage sie unterstützt)",

@@ -225,7 +225,7 @@ typedef struct fle_basalt_mtp_rows_args {
     int32_t*            chain_got;      // host out: drafts of the chain (<= n_chain)
 } fle_basalt_mtp_rows_args;
 int         fle_basalt_mtp_vocab_add(fle_basalt_ctx* ctx, const int32_t* ids, int32_t k);   // FLE_MTP_VOCAB_KONTEXT: tokens of the context join the shortlist (known ones are skipped, the oldest leave when full)
-int         fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n);   // FLE's shortlist head in place (n = 0: full head)
+int         fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n, int32_t w_type);   // FLE's shortlist head in place (n = 0: full head)
 int         fle_basalt_mtp_catchup(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
 int         fle_basalt_mtp_step(fle_basalt_ctx* ctx, const fle_basalt_mtp_rows_args* args);
 // Prefill (API 10): a draft-context prompt ubatch (n_rows > 8, no outputs) on the library's prompt chain: K / V and indexer rows of the draft layer, its indexer state

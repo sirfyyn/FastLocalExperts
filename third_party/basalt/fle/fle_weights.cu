@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
@@ -384,6 +385,15 @@ HcMat Weights::make_hc8_any(const TensorRef& t, size_t row_off, int rows, int co
     if (t.type == kF16) return make_hc8((const uint8_t*) t.data + row_off * (size_t) cols * 2, rows, cols, g, what);
     if (t.type == kQ8_0) return make_hc8_q8_0((const uint8_t*) t.data + row_off * (size_t) (cols / 32) * 34, rows, cols, g, what);
     if (t.type == kBF16) return make_hc8_bf16((const uint8_t*) t.data + row_off * (size_t) cols * 2, rows, cols, g, what);
+    if ((t.type == kQ4K || t.type == kQ5K || t.type == kQ6K) && cols % 256 == 0) {   // the 16 GB quant's draft layer: dequantized once, then as BF16
+        uint16_t* tmp = nullptr;
+        cuda_check(cudaMalloc(&tmp, (size_t) rows * cols * 2), what);
+        basalt::kernels::dequant_bf16(t.type, t.data, (int64_t) row_off, rows, cols, tmp, nullptr);
+        sync_check(what);
+        const HcMat m = make_hc8_bf16(tmp, rows, cols, g, what);
+        cuda_check(cudaFree(tmp), what);
+        return m;
+    }
     throw std::runtime_error(std::string("hyper-connection matrix is not F16, BF16 or Q8_0 (") + type_name(t.type) + "): " + what);
 }
 
@@ -759,8 +769,10 @@ void Weights::build_mtp() {
     build_layer_into(40, mtp);   // blk.40 of the draft file: HC (Q8_0), QSA attention with indexer, MoE (256 x Q8_0 stacked) + shared expert
     if (!mtp.qsa) throw std::runtime_error("draft layer 40 is not a QSA layer");
     // eh_proj Q8_0 {4096 in, 2048 out}: each output row holds e (input 0..2047, blocks 0..63) then h (2048..4095, blocks 64..127) -> two [2048][2048] Q8_0 copies
-    const TensorRef& teh = tensor("blk.40.nextn.eh_proj.weight", kQ8_0, {2 * kEmbd, kEmbd});
-    const size_t half_row = (size_t) (kEmbd / 32) * 34, row = 2 * half_row;
+    const TensorRef& teh = tensor("blk.40.nextn.eh_proj.weight", -1, {2 * kEmbd, kEmbd});
+    if (teh.type != kQ8_0 && teh.type != kQ4K && teh.type != kQ5K && teh.type != kQ6K) throw std::runtime_error(std::string("eh_proj is ") + type_name(teh.type));
+    nextn.eh_type = teh.type;
+    const size_t row = teh.nbytes / kEmbd, half_row = row / 2;   // 2048 values are whole blocks in every one of these formats
     void* eh_e = dalloc(half_row * kEmbd, kMemMtp, "eh_proj e half");
     void* eh_h = dalloc(half_row * kEmbd, kMemMtp, "eh_proj h half");
     cuda_check(cudaMemcpy2D(eh_e, half_row, teh.data, row, half_row, kEmbd, cudaMemcpyDeviceToDevice), "eh_proj e half");
@@ -774,11 +786,18 @@ void Weights::build_mtp() {
     nextn.head.down = make_hc8_any(thd, 0, kLr, kHcDim, 32, "hc_head down");
     const TensorRef& thu = tensor("blk.40.nextn.hc_head_up.weight", -1, {kLr, kHcDim});
     nextn.head.up = make_hc8_any(thu, 0, kHcDim, kLr, 16, "hc_head up");
-    const TensorRef& to = tensor("output.weight", kQ8_0, {kEmbd, 248320});
+    const TensorRef& to = tensor_any("output.weight");   // device or host memory (out_host)
+    if (to.ne[0] != kEmbd || to.ne[1] != 248320 || to.ne[2] != 1 || to.ne[3] != 1) throw std::runtime_error("unexpected output.weight shape (draft)");
+    if (to.type != kQ8_0 && to.type != kQ4K && to.type != kQ5K && to.type != kQ6K) throw std::runtime_error(std::string("output.weight (draft) is ") + type_name(to.type));
     need_aligned(to.data, 16, "output.weight (draft)");
+    nextn.out_type = to.type;
     nextn.out_w = to.data;
+    cudaPointerAttributes ao{};
+    nextn.out_host = !(cudaPointerGetAttributes(&ao, to.data) == cudaSuccess && ao.type == cudaMemoryTypeDevice);
+    cudaGetLastError();
     const TensorRef& te = tensor_any("token_embd.weight");
-    if (te.type != kQ8_0 || te.ne[0] != kEmbd || te.ne[1] != 248320) throw std::runtime_error("unexpected token_embd shape/type (draft)");
+    nextn.embd_type = te.type;
+    if ((te.type != kQ8_0 && te.type != kBF16) || te.ne[0] != kEmbd || te.ne[1] != 248320) throw std::runtime_error("unexpected token_embd shape/type (draft)");
     cudaPointerAttributes a{};
     if (cudaPointerGetAttributes(&a, te.data) == cudaSuccess && a.type == cudaMemoryTypeDevice && a.device == gpu) nextn.embd = te.data;
     else {

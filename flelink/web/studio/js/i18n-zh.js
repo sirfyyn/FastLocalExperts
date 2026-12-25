@@ -272,7 +272,7 @@ export const T = {
   "Like the browser": "跟随浏览器",
   "Kept in settings.json on this computer and only sent to huggingface.co. FLE Link never shows it again.": "保存在这台电脑的 settings.json 中，只发送给 huggingface.co。FLE Link 不会再显示它。",
   "Only needed for gated or private repos. Public models download without it.": "只有受限或私有仓库才需要。公开模型无需它即可下载。",
-  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat, and twice for an anonymous count: on its first start and when a model first answers (no ID; DO_NOT_TRACK=1 switches it off). No tracking.": "FLE Link 只在你下载模型或引擎、搜索 Hugging Face、检查更新（每天一次，可在上面关闭）、为对话开启网页搜索或网络 MCP 服务器时，以及为匿名统计联网两次（首次启动时和模型第一次回答时；不含 ID；设置 DO_NOT_TRACK=1 即关闭）。没有跟踪。",
+  "FLE Link talks to the internet only when you download a model or an engine, search Hugging Face, share a benchmark, look for updates (once a day, switchable above), or turn on web search or a web MCP server for the chat. It reports nothing on its own. No tracking.": "FLE Link 只在你下载模型或引擎、搜索 Hugging Face、分享测试结果、检查更新（每天一次，可在上面关闭）、为对话开启网页搜索或网络 MCP 服务器时联网。它不会自行上报任何信息。没有跟踪。",
   // 10 Nov 2026: every page (settings, engine, agent, remote access, updates)
   "Allow": "允许",
   "It remembers this conversation across restarts and can plan its own follow-ups.": "它会在重启之间记住这次对话，并能自行安排后续工作。",

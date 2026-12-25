@@ -1,9 +1,9 @@
 id = "tess-35b-a3b-24gb-abliterated"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.0 - GGUF (24 GB, abliterated)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (24 GB, abliterated)"
 name = "Tess v2 35B-A3B (Qwen 4), 24 GB, abliterated"
 license = "Apache-2.0"
 on_request = true
-note = "Tess v2 for 24 GB cards: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, as our own quant with a draft head, on FLE 2.0 (Basalt decode); everything runs on the card, the vision projector on the CPU. 324 tok/s decode on agent tasks (RTX PRO 4500 limited to 24,564 MiB), 1.6x llama.cpp with unsloth's UD-IQ4_XS; smaller than UD-IQ4_XS and KL divergence 0.0363 against its BF16 (UD-IQ4_XS: 0.0653 against Qwen4). It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.0 or newer; Basalt decode runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 24 GB cards: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, as our own quant with a draft head, on FLE 2.1 (prompt reading and decode with Basalt); without a desktop on the card everything but the vision projector runs there, with one a part of eight layers' experts moves to system memory by itself. 333 tok/s decode and 7,121 tok/s prompt reading on agent tasks (RTX PRO 4500 limited to 24,564 MiB), 331 and 4,505 tok/s with 1 GB taken for a desktop; 1.6x the decode of llama.cpp with unsloth's UD-IQ4_XS; smaller than UD-IQ4_XS and KL divergence 0.0363 against its BF16 (UD-IQ4_XS: 0.0653 against Qwen4). It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated"
@@ -15,9 +15,9 @@ size = 20461275328
 
 [draft]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
-file = "Tess-Qwen4-35B-A3B-MTPv2-Q8_0.gguf"
-sha256 = "cf955d249ef844cc5e654a98ba88f8479be4f8be500320efcb9ffc5dcef37f2b"
-size = 2006806272
+file = "Tess-Qwen4-35B-A3B-MTPv3-Q8_0.gguf"
+sha256 = "cf71c794ec1c25ffe8298c64c98c6789b62422b4f66ca2e670e6a75f658b86e0"
+size = 2006806304
 
 [mmproj]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
@@ -43,16 +43,16 @@ size = 404594
 prefer = ["fle"]
 strict = true
 line = "dense"
-min_version = "v2.0.0"
+min_version = "v2.1.0"
 
 [run]
 context = 65536
 args = [
   "--jinja", "-ngl", "99", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1",
   "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0",
-  "-b", "1024", "-ub", "1024", "-fit", "off",
+  "-b", "1024", "-ub", "1024", "-fit", "off", "-ncmoe", "8", "--moe-cache-mib", "2000", "--moe-cache-cpu-share", "0",
   "--ple", "{extra:ple}", "-mm", "{mmproj}", "--no-mmproj-offload",
-  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "3", "--no-spec-draft-backend-sampling",
+  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "-otd", "^output\\.weight$=CPU", "--spec-draft-n-max", "5", "--no-spec-draft-backend-sampling",
   "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
 ]
 unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
@@ -76,13 +76,29 @@ FLE_MOE_PF = "2"
 FLE_HC_PF = "1"
 FLE_QSA_ROWS = "512"
 FLE_PREFILL_LEAN = "1"
+FLE_NCMOE_FREI = "23850"
+FLE_MOE_PINNED = "1"
+FLE_MOE_ROWS = "512"
+FLE_MOE_CACHE_AUTO = "3700"
+FLE_BASALT_MOE_CACHE = "1"
+FLE_BASALT_PROMPT = "2"
+FLE_BASALT_PROMPT_CHUNK = "1024"
+FLE_BASALT_KETTE_TOK0 = "1"
+FLE_GRAPH_STUB = "3"
+FLE_DOWN_SUB8 = "1"
+FLE_BASALT_MAXWIN = "8"
+FLE_WURF = "1"
+FLE_WURF_TD = "0.7"
+FLE_WURF_HALT = "1"
+FLE_MTP_VOCAB_KONTEXT = "4096"
 
 [[run.variant]]
 os = "windows"
 drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
-args = ["-ctk", "f16", "-ctv", "f16", "-b", "512", "-ub", "512"]
+args = ["-ctk", "f16", "-ctv", "f16", "-b", "512", "-ub", "512", "--spec-draft-n-max", "3"]
 drop_env = ["FLE_HC_PF", "FLE_QSA_ROWS", "FLE_PREFILL_LEAN", "FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL"]
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE", "FLE_BASALT_PROMPT", "FLE_BASALT_PROMPT_CHUNK", "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB",
+  "FLE_DOWN_SUB8", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
 
 [requires]
 ram_gib = 24
@@ -90,7 +106,7 @@ vram_gib = 23
 vram_is_minimum = true
 
 [[measured]]
-tok_s = 324
+tok_s = 333
 gpu_gib = 23
 gpu_gib_max = 30
-on = "RTX PRO 4500 limited to 24,564 MiB, 64k context, vision on the CPU, FLE 2.0.0, 18–19 Dec 2026; llama.cpp with unsloth UD-IQ4_XS 202"
+on = "RTX PRO 4500 limited to 24,564 MiB, 64k context, vision on the CPU, FLE 2.1.0, 50 requests of up to 64,842 prompt tokens, 23 Dec 2026; 331 with another 1 GB taken for a desktop; llama.cpp with unsloth UD-IQ4_XS 202 (18-19 Dec)"

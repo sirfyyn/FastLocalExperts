@@ -1030,7 +1030,16 @@ static ggml_tensor * fle_mtp_vocab_sub(const llama_model & model, ggml_tensor * 
     st.ids   = ggml_new_tensor_1d(st.ctx, GGML_TYPE_I32, n_sub);
     ggml_set_name(st.w_sub, "fle_mtp_vocab_w");
     ggml_set_name(st.ids,   "fle_mtp_vocab_ids");
-    st.buf = ggml_backend_alloc_ctx_tensors_from_buft(st.ctx, ggml_backend_buffer_get_type(src_buf));
+    // the whole output matrix may live in host memory (-otd "^output\\.weight$=CPU", 0.5 GB of device memory less): the shortlist still goes to the draft layer's device
+    ggml_backend_buffer_t dst_buf = src_buf;
+    if (ggml_backend_buffer_is_host(src_buf)) {
+        for (const auto & layer : model.layers) {
+            if (layer.nextn.eh_proj != nullptr && layer.nextn.eh_proj->buffer != nullptr) {
+                dst_buf = layer.nextn.eh_proj->buffer;
+            }
+        }
+    }
+    st.buf = ggml_backend_alloc_ctx_tensors_from_buft(st.ctx, ggml_backend_buffer_get_type(dst_buf));
     if (st.buf == nullptr) {
         LLAMA_LOG_WARN("[fle-mtp-vocab] out of memory for the sub-matrix (%.1f MB): shortlist off\n", ggml_nbytes(st.w_sub) / 1e6);
         ggml_free(st.ctx);
@@ -2271,12 +2280,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
 #ifdef FLE_BASALT_DECODE
 // V2c (Marble): FLE's draft shortlist head for Basalt's draft step, in place (device tensors; false without a shortlist or when it lives on the host)
-bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n) {
+bool fle_mtp_vocab_device(const void ** w, const int32_t ** ids, int64_t * n, int * type) {
     const auto & st = fle_mtp_vocab();
-    if (st.off || st.w_sub == nullptr || st.ids == nullptr || st.buf == nullptr || ggml_backend_buffer_is_host(st.buf) || st.w_sub->type != GGML_TYPE_Q8_0) {
+    if (st.off || st.w_sub == nullptr || st.ids == nullptr || st.buf == nullptr || ggml_backend_buffer_is_host(st.buf) ||
+        (st.w_sub->type != GGML_TYPE_Q8_0 && st.w_sub->type != GGML_TYPE_Q4_K && st.w_sub->type != GGML_TYPE_Q5_K && st.w_sub->type != GGML_TYPE_Q6_K)) {
         return false;
     }
     *w   = st.w_sub->data;
+    *type = (int) st.w_sub->type;
     *ids = (const int32_t *) st.ids->data;
     *n   = st.ids->ne[0];
     return true;

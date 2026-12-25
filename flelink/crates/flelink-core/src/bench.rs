@@ -546,6 +546,21 @@ pub fn public(record: &Value) -> Value {
     if let Some(o) = r.as_object_mut() {
         o.remove("local");
     }
+    // a model given as a file may carry paths in its start arguments: only the file name leaves the machine
+    if let Some(args) = r["settings"]["args"].as_array_mut() {
+        for x in args {
+            let Some(t) = x.as_str() else { continue };
+            let b = t.as_bytes();
+            let absolute = t.starts_with('/')
+                || t.starts_with('~')
+                || t.starts_with("\\\\")
+                || (b.len() > 2 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'));
+            if absolute {
+                let name = t.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+                *x = json!(name);
+            }
+        }
+    }
     r["schema"] = json!(SCHEMA);
     r["license"] = json!("CC0-1.0");
     r
@@ -610,6 +625,18 @@ pub fn share(record: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_keeps_no_absolute_path_in_the_arguments() {
+        let r = json!({"schema": 1, "local": {"path": "/mnt/x/a.gguf"},
+            "settings": {"args": ["-md", "/mnt/models/me/head.gguf", "C:\\\\Users\\\\me\\\\b.gguf", "{draft}", "-c", "4096"]}});
+        let p = public(&r);
+        assert_eq!(
+            p["settings"]["args"],
+            json!(["-md", "head.gguf", "b.gguf", "{draft}", "-c", "4096"])
+        );
+        assert!(p.get("local").is_none());
+    }
 
     #[test]
     fn fle_is_told_from_llama_cpp_without_metrics() {

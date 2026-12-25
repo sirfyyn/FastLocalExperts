@@ -309,13 +309,13 @@ mod tests {
         let get = |id: &str| all.iter().find(|r| r.id == id).unwrap();
         let (m24, here24) = speed_for(get("tess-35b-a3b-24gb"), &on24).unwrap();
         assert!(
-            here24 && (m24.tok_s - 313.2).abs() < 0.05,
+            here24 && (m24.tok_s - 357.0).abs() < 0.05,
             "24 GB: {}",
             m24.tok_s
         );
         let (m32, here32) = speed_for(get("tess-35b-a3b"), &on24).unwrap();
         assert!(
-            !here32 && (m32.tok_s - 297.5).abs() < 0.05,
+            !here32 && (m32.tok_s - 360.0).abs() < 0.05,
             "32 GB: {}",
             m32.tok_s
         );
