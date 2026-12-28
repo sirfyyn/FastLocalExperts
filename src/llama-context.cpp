@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #ifdef FLE_BASALT_DECODE
 #include "fle-basalt.h"
 #endif
@@ -414,6 +415,35 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+#ifdef FLE_BASALT_DECODE
+    // FLE_BASALT_PROMPT_UB: the target's graph is reserved for the small ubatch (also in the no_alloc pass of -fit), n_batch holds a large one
+    if (model.arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_layer() == 40 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            cparams.causal_attn && !cparams.embeddings) {
+        const uint32_t ub_big = std::min(cparams.n_ctx, fle_basalt_prompt_ub());
+        const uint32_t ub_rsv = std::min(cparams.n_ubatch, fle_basalt_prompt_ub_reserve());
+        if (ub_big > ub_rsv) {
+            fle_pub_big      = ub_big;
+            cparams.n_ubatch = ub_rsv;
+            cparams.n_batch  = std::max(cparams.n_batch, ub_big);
+        }
+    }
+    // a draft context reads the target's batches whole
+    if (params.ctx_other != nullptr && params.ctx_other->fle_pub_big > 0) {
+        cparams.n_batch = std::max(cparams.n_batch, std::min(cparams.n_ctx, params.ctx_other->n_batch()));
+        // FLE_BASALT_MTP_PROMPT_UB (default: the target's prompt ubatch; 0 = off, the draft's own ubatch as before)
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.causal_attn && !cparams.embeddings) {
+            const char * e = std::getenv("FLE_BASALT_MTP_PROMPT_UB");
+            const long   v = e != nullptr ? std::atol(e) : (long) params.ctx_other->fle_pub_big + 64;
+            const uint32_t ub_big = v > 0 ? std::min(cparams.n_ctx, (uint32_t) std::min(v, 32768L)) : 0;
+            if (ub_big > cparams.n_ubatch) {
+                fle_mtp_big = ub_big;
+                LLAMA_LOG_INFO("%s: draft prompt ubatches of up to %u rows for Basalt, FLE's draft graph reserved for %u (FLE_BASALT_MTP_PROMPT_UB)\n", __func__, fle_mtp_big,
+                        cparams.n_ubatch);
+            }
+        }
+    }
+#endif
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -691,7 +721,7 @@ llama_context::llama_context(
         // at least this many tokens lend, so every call is split as with -ub alone; FLE_UBATCH_LEND_MIB: the size of the lend groups
         // (default 0.3 MiB per token of -ub above FLE_UBATCH_SMALL plus the reserve); FLE_UBATCH_LEND_RESERVE_MIB (default 512)
         size_t lend_bytes = 0;
-        if (const char * e = getenv("FLE_UBATCH_LEND"); e != nullptr && atoi(e) != 0 && cparams.moe_cache_size > 0 && !model.no_alloc()) {
+        if (const char * e = getenv("FLE_UBATCH_LEND"); e != nullptr && atoi(e) != 0 && fle_pub_big == 0 && cparams.moe_cache_size > 0 && !model.no_alloc()) {
             auto env_u = [](const char * name, long dflt) { const char * v = getenv(name); return v != nullptr && *v != '\0' ? std::max(0L, atol(v)) : dflt; };
             const uint32_t small = (uint32_t) std::max(1L, env_u("FLE_UBATCH_SMALL", 512));
             if (cparams.n_ubatch <= small) {
@@ -749,6 +779,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) { fle_basalt_context_gone(this); }
+#endif
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -1219,6 +1252,9 @@ uint32_t llama_context::n_batch() const {
 }
 
 uint32_t llama_context::n_ubatch() const {
+    if (fle_pub_big > 0) {
+        return fle_pub_big; // FLE_BASALT_PROMPT_UB: the rows one prompt call reads (the server's cuts before the end of a prompt follow it)
+    }
     return fle_ub_big > 0 ? fle_ub_big : cparams.n_ubatch; // FLE_UBATCH_LEND: callers see -ub, not the current size
 }
 
@@ -2033,18 +2069,48 @@ bool llama_context::set_adapter_cvec(
 thread_local bool fle_graph_stub_req = false;
 thread_local bool fle_graph_stub_built = false;
 
+#ifdef FLE_BASALT_DECODE
+// FLE_GRAPH_STUB, see process_ubatch
+static int fle_stub_env() {
+    static const int level = [] { const char * e = std::getenv("FLE_GRAPH_STUB"); return e == nullptr ? 1 : std::atoi(e); }();
+    return level;
+}
+#endif
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const bool fle_zt = (ubatch.n_tokens > 8 && fle_zeit_on()) || fle_zeit_klein();
     double fle_zt0 = fle_zt ? fle_zeit_ms() : 0.0, fle_zt1 = 0, fle_zt2 = 0, fle_zt3 = 0, fle_zt4 = 0;
 #ifdef FLE_BASALT_DECODE
     bool fle_basalt_replaced = false;
     if (fle_basalt_shadow_on()) { fle_basalt_replaced = fle_basalt_shadow_pre(*this, ubatch); }   // S2a: snapshot of FLE's state for Basalt, before the memory is applied; S2b: true = Basalt replaces this ubatch
+    if (!fle_basalt_replaced && fle_pub_big > 0 && ubatch.n_tokens > cparams.n_ubatch) {
+        // FLE_BASALT_PROMPT_UB: FLE's graph is not reserved for this many rows; decode splits the batch again while nothing of it is applied
+        if (fle_resplit_ok) {
+            fle_basalt_prompt_resplit();
+            fle_resplit = true;
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        LLAMA_LOG_WARN("%s: Basalt left a prompt ubatch of %u rows inside a batch to FLE's graph (reserved for %u): the compute buffer grows\n", __func__,
+                ubatch.n_tokens, cparams.n_ubatch);
+    }
+    // FLE_BASALT_MTP_PROMPT_UB: a draft ubatch larger than FLE's draft graph is reserved for: Basalt computes it without a graph, or the batch is split again
+    const bool fle_mtp_lean = fle_basalt_replaced && fle_mtp_big > 0 && gtype == LLM_GRAPH_TYPE_DECODER_MTP && ubatch.n_tokens > cparams.n_ubatch;
+    if (!fle_basalt_replaced && fle_mtp_big > 0 && ubatch.n_tokens > cparams.n_ubatch) {
+        fle_mtp_big_ok = false; // not before Basalt has taken a small one again
+        if (fle_resplit_ok) {
+            fle_resplit = true;
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        LLAMA_LOG_WARN("%s: Basalt left a draft ubatch of %u rows inside a batch to FLE's graph (reserved for %u): the compute buffer grows\n", __func__,
+                ubatch.n_tokens, cparams.n_ubatch);
+    }
     // FLE_GRAPH_STUB (default on, 0 = off; 22.12.2026): a prompt ubatch Basalt replaces gets a stub graph (inputs, logits, h_nextn; no layers), the full graph
     // is built only if Basalt falls back. Graph build + alloc were 1.0 ms per 1k prompt rows.
     // 1 = prompt ubatches of the target (zt11b 22.12.: -0.9 %, 8/8 identical), 2 = its decode windows and steps too, 3 = and the draft context's ubatches
-    static const int fle_stub_env = [] { const char * e = std::getenv("FLE_GRAPH_STUB"); return e == nullptr ? 1 : std::atoi(e); }();
-    const bool fle_stub_want = fle_basalt_replaced &&
-            (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? fle_stub_env >= 3 : fle_stub_env >= (ubatch.n_tokens > 8 ? 1 : 2));
+    const bool fle_stub_want = fle_basalt_replaced && !fle_mtp_lean &&
+            (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? fle_stub_env() >= 3 : fle_stub_env() >= (ubatch.n_tokens > 8 ? 1 : 2));
 #else
     const bool fle_stub_want = false;
 #endif
@@ -2057,6 +2123,47 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
     if (fle_zt) { fle_zt2 = fle_zeit_ms(); }
+
+#ifdef FLE_BASALT_DECODE
+    if (fle_mtp_lean) {
+        // no outputs, and Basalt reads the h rows in the target's h_nextn device buffer (state rows): the only tensor its hook looks up by name is a view of that buffer
+        auto * res_lean = get_gf_res_prev();
+        gf_res_prev_active = nullptr;
+        res_lean->reset();
+        ggml_tensor * h_src = cparams.ctx_state_src != nullptr ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+        if (h_src != nullptr && h_src->buffer != nullptr && h_src->data != nullptr) {
+            ggml_tensor * h_in = ggml_view_2d(res_lean->get_ctx(), h_src, h_src->ne[0], 1, h_src->nb[1], 0);
+            if (ggml_backend_view_init(h_in) == GGML_STATUS_SUCCESS) {
+                ggml_set_name(h_in, "fle_mtp_h_in");
+                ggml_build_forward_expand(res_lean->get_gf(), h_in);
+                fle_basalt_replaced = fle_basalt_replace_run(*this, ubatch, res_lean);
+            } else {
+                fle_basalt_replaced = false;
+            }
+        } else {
+            fle_basalt_replaced = false;
+        }
+        if (fle_basalt_replaced) {
+            if (fle_zt) {
+                auto & a = fle_zeit_of(fle_zeit_key(this, ubatch.n_tokens));
+                a.pre += fle_zt1 - fle_zt0; a.apply += fle_zt2 - fle_zt1; a.run += fle_zeit_ms() - fle_zt2;
+                ++a.n;
+                a.rows += ubatch.n_tokens;
+            }
+            ret = GGML_STATUS_SUCCESS;
+            return res_lean;
+        }
+        // Basalt failed on these rows: back to the draft's own ubatches for good.  The first ubatch of a batch is taken back and split again, a later one goes to the full graph
+        LLAMA_LOG_WARN("%s: Basalt did not compute a draft ubatch of %u rows: draft prompts are read in ubatches of %u again (FLE_BASALT_MTP_PROMPT_UB off)\n", __func__,
+                ubatch.n_tokens, cparams.n_ubatch);
+        fle_mtp_big = 0;
+        if (fle_resplit_ok && memory->seq_rm(ubatch.seq_id[0][0], ubatch.pos[0], -1)) {
+            fle_resplit = true;
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+    }
+#endif
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -2128,6 +2235,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 #ifdef FLE_BASALT_DECODE
     if (fle_basalt_replaced) { fle_basalt_replaced = fle_basalt_replace_run(*this, ubatch, res); }   // S2b: Basalt computes this step (true) instead of graph_compute
+    if (fle_basalt_replaced && fle_mtp_big > 0 && ubatch.n_tokens > 8) { fle_mtp_big_ok = true; }   // FLE_BASALT_MTP_PROMPT_UB: draft prompt rows run on Basalt here
     if (!fle_basalt_replaced && fle_stub_now) {
         // Basalt fell back: the full graph after all (FLE_GRAPH_STUB)
         static int fle_stub_fb = 0;
@@ -2554,8 +2662,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    uint32_t n_ubatch_split = cparams.n_ubatch;
+    bool     fle_again      = false; // the batch was split again: take its first ubatch without next()
+#ifdef FLE_BASALT_DECODE
+    // FLE_BASALT_PROMPT_UB: a large split only for a batch Basalt's prompt chain takes, and only when its graph is the lean stub (graph() in qwen4exp.cpp)
+    if (fle_pub_big > cparams.n_ubatch && n_tokens_all > cparams.n_ubatch && !embd_all && !has_samplers && fle_stub_env() >= 1 &&
+            (!cparams.embeddings_nextn || (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr)) &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
+        const int takes = fle_basalt_prompt_takes(*this, balloc->get_batch());
+        if (takes > 0) {
+            n_ubatch_split = fle_pub_big;
+        } else if (takes < 0) {
+            LLAMA_LOG_WARN("%s: Basalt's prompt chain is off: prompts are read in ubatches of %u (FLE_BASALT_PROMPT_UB off)\n", __func__, cparams.n_ubatch);
+            fle_pub_big = 0;
+        }
+    }
+    // FLE_BASALT_MTP_PROMPT_UB: a draft batch without outputs whose h rows lie in the target's device buffer, after a small prompt ubatch has gone through Basalt
+    if (fle_mtp_big > cparams.n_ubatch && fle_mtp_big_ok && n_tokens_all > cparams.n_ubatch && n_outputs_all == 0 && has_state_row && !embd_all &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
+        n_ubatch_split = fle_mtp_big;
+    }
+#endif
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_split, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2666,7 +2796,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+#ifdef FLE_BASALT_DECODE
+        fle_resplit    = false;
+        fle_resplit_ok = n_tokens_prev == 0;
+#endif
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+#ifdef FLE_BASALT_DECODE
+        fle_resplit_ok = false;
+        if (!res && fle_resplit) {
+            // FLE_BASALT_PROMPT_UB: the pre-hook declined the large ubatch, the memory is as before the batch
+            fle_resplit = false;
+            LLAMA_LOG_INFO("%s: Basalt declined a prompt ubatch of %u rows, the batch is split again at %u\n", __func__, ubatch.n_tokens, cparams.n_ubatch);
+            mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+            if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: failed to split the batch again\n", __func__);
+                return -2;
+            }
+            fle_again = true;
+            continue; // to the loop condition
+        }
+#endif
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2739,6 +2889,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         fle_kand_ids.assign(k_ids, k_ids + (size_t) n_outputs*k_n);
                         fle_kand_vals.assign(k_vals, k_vals + (size_t) n_outputs*k_n);
                         if (fle_basalt_kand_pruef()) {
+                            fle_basalt_kand_whole_rows(this);   // FLE_BASALT_VHEAD: the plain head's rows, computed apart from the lists they check
                             ggml_backend_tensor_get(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                             fle_basalt_kand_check(logits_out, n_outputs, (int32_t) n_vocab, k_n, k_ids, k_vals, k_bad);
                             fle_lazy = true;   // already read
@@ -2786,6 +2937,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             fle_lazy   = true;
                         }
                     }
+                }
+                if (!fle_lazy) {
+                    fle_basalt_kand_whole_rows(this);   // FLE_BASALT_VHEAD: rows of a window whose lists decode does not take (outputs in several ubatches)
                 }
                 if (!fle_lazy)
 #endif
@@ -2897,7 +3051,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-    } while (mctx->next());
+    } while (std::exchange(fle_again, false) || mctx->next());
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -5595,6 +5749,62 @@ bool llama_fle_basalt_owns(void) {
 #endif
 }
 
+// FLE_PROMPT_SCHNITTFREI, declared in tools/server/server-fle-ckpt.h; without the Basalt build nothing is ever ready
+extern "C" LLAMA_API int32_t llama_fle_marken_bereit(struct llama_context * ctx, llama_seq_id seq_id, llama_pos n_past, size_t * bytes, size_t * row_bytes);
+extern "C" LLAMA_API void    llama_fle_marken(struct llama_context * ctx, llama_seq_id seq_id, int32_t n, const llama_pos * n_tokens, uint8_t * const * dst, size_t size,
+                                              void (*wait)(void * user, int32_t i), void * user);
+extern "C" LLAMA_API size_t  llama_fle_marke(const struct llama_context * ctx, int32_t i);
+extern "C" LLAMA_API size_t  llama_fle_state_small(struct llama_context * ctx, llama_seq_id seq_id, llama_pos n_tokens, uint8_t * dst, size_t size);
+int32_t llama_fle_marken_bereit(struct llama_context * ctx, llama_seq_id seq_id, llama_pos n_past, size_t * bytes, size_t * row_bytes) {
+    *bytes = *row_bytes = 0;
+#ifdef FLE_BASALT_DECODE
+    if (ctx != nullptr && fle_basalt_shadow_on()) {
+        return fle_basalt_marken_bereit(*ctx, seq_id, n_past, bytes, row_bytes);
+    }
+#else
+    (void) ctx; (void) seq_id; (void) n_past;
+#endif
+    return 0;
+}
+void llama_fle_marken(struct llama_context * ctx, llama_seq_id seq_id, int32_t n, const llama_pos * n_tokens, uint8_t * const * dst, size_t size,
+                      void (*wait)(void * user, int32_t i), void * user) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_marken(ctx, seq_id, n, n_tokens, dst, size, wait, user);
+#else
+    (void) ctx; (void) seq_id; (void) n; (void) n_tokens; (void) dst; (void) size; (void) wait; (void) user;
+#endif
+}
+size_t llama_fle_marke(const struct llama_context * ctx, int32_t i) {
+#ifdef FLE_BASALT_DECODE
+    return fle_basalt_marke(ctx, i);
+#else
+    (void) ctx; (void) i;
+    return 0;
+#endif
+}
+size_t llama_fle_state_small(struct llama_context * ctx, llama_seq_id seq_id, llama_pos n_tokens, uint8_t * dst, size_t size) {
+#ifdef FLE_BASALT_DECODE
+    return ctx != nullptr ? fle_basalt_state_klein(*ctx, seq_id, n_tokens, dst, size) : 0;
+#else
+    (void) ctx; (void) seq_id; (void) n_tokens; (void) dst; (void) size;
+    return 0;
+#endif
+}
+
+// FLE_BASALT_FRUEH, declared in common/speculative.cpp (struct in include/fle_wurf.h)
+struct fle_frueh_req;
+extern "C" LLAMA_API void llama_fle_frueh(const struct llama_context * ctx_tgt, const struct fle_frueh_req * req);
+#ifdef FLE_BASALT_DECODE
+void fle_basalt_frueh(const llama_context * ctx_tgt, const fle_frueh_req * req);
+#endif
+void llama_fle_frueh(const struct llama_context * ctx_tgt, const struct fle_frueh_req * req) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_frueh(ctx_tgt, req);
+#else
+    (void) ctx_tgt; (void) req;
+#endif
+}
+
 void llama_fle_mtp_chain_stopp(int32_t (*weiter)(const float * feat, int32_t k)) {
 #ifdef FLE_BASALT_DECODE
     fle_basalt_mtp_chain_stopp(weiter);
@@ -5628,6 +5838,16 @@ int32_t llama_fle_mtp_chain_get(llama_context * ctx_dft, int32_t * tokens, int32
 #endif
 }
 
+// FLE: the server falls asleep, declared in tools/server/server-fle-ckpt.h: call it before the contexts and the model are freed; no more decodes on them afterwards
+extern "C" LLAMA_API void llama_fle_basalt_ende(void);
+void llama_fle_basalt_ende(void) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) {
+        fle_basalt_ende();
+    }
+#endif
+}
+
 // FLE: --recipe set FLE_* after libllama was loaded; the Basalt autoload (fle-basalt.cpp) had read FLE_BASALT before that
 void llama_fle_env_changed(void) {
 #ifdef FLE_BASALT_DECODE
@@ -5644,6 +5864,7 @@ void llama_context::fle_lazy_flush() {
     const int64_t n = fle_lazy_n;
     fle_lazy_n = 0;
     if (fle_lazy_t != nullptr && logits.data != nullptr) {
+        fle_basalt_kand_whole_rows(this);   // FLE_BASALT_VHEAD: the window left only the lists' logits
         ggml_backend_tensor_get(fle_lazy_t, logits.data, 0, (size_t) n*model.vocab.n_tokens()*sizeof(float));
     }
     fle_lazy_t = nullptr;

@@ -1272,7 +1272,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
             const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            if ((flags & TENSOR_SKIP) && !load_mtp) {   // left out on purpose, no warning for the start report
+                LLAMA_LOG_INFO("tensor %s (size = %zu bytes) stays in the file: nothing uses the MTP layer here\n", tn.str().c_str(), nbytes);
+            } else {
+                LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            }
 
             size_data -= nbytes;
             n_created++;
@@ -1288,6 +1292,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
             op = GGML_OP_MUL_MAT_ID;
+        } else if (tn.suffix != nullptr && (strcmp(tn.suffix, "rest2") == 0 || strcmp(tn.suffix, "rest") == 0 ||
+                strcmp(tn.suffix, "rest_scale") == 0 || strcmp(tn.suffix, "rest_slot") == 0)) {
+            // FLE: the second weight terms of NVFP4 experts, read by Basalt's kernels only.  No ggml op takes them, so any test by op would move
+            // them to the CPU without a word; NONE keeps the layer's first buffer type
+            op = GGML_OP_NONE;
         } else {
             op = info.op;
         }

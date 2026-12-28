@@ -16,6 +16,18 @@
 #include <map>
 #include <mutex>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <string>
+#include <thread>
+#if defined(__linux__)
+#include <cerrno>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #ifdef FLE_BASALT_DECODE
 #include "../fle-basalt.h"
 #endif
@@ -685,11 +697,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+static llm_graph_input_ptr fle_ple_note_input(ggml_context * ctx0, const llama_model & model, const llama_memory_hybrid_idx_context * mctx, int64_t n_tokens);
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
+
+    // FLE_GRAPH_STUB_LEAN (default 1, 0 = the stub graph as below; FLE_BASALT_PROMPT_UB's large ubatches are always lean): when the h rows go straight to the
+    // h_nextn device buffer, the stub of a prompt ubatch needs no tensor of its row count (embedding, PLE and hc_init rows were 48 KiB per token): only the PLE
+    // input's hash, whose rows go to Basalt, and the head over the output rows, whose logits tensor Basalt fills
+    // 2 (default since 25.12.2026): the decode windows (up to 8 rows) as well; their graph is built again whenever the row count changes, 1: prompt ubatches only
+    static const int fle_lean = [] { const char * e = std::getenv("FLE_GRAPH_STUB_LEAN"); return e == nullptr ? 2 : std::atoi(e); }();
+    if (fle_graph_stub_req && (fle_lean >= (n_tokens > 8 ? 1 : 2) || n_tokens > (int64_t) cparams.n_ubatch) && !cparams.embeddings &&
+            (!cparams.embeddings_nextn || h_nextn_dev != nullptr) &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) {
+        fle_graph_stub_built = true;
+        if (hparams.ple_n_heads > 0) {
+            res->add_input(fle_ple_note_input(ctx0, model, static_cast<const llama_memory_hybrid_idx_context *>(mctx), n_tokens));
+        }
+        ggml_tensor * out_rows = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, hc, n_outputs);
+        ggml_set_input(out_rows);
+        ggml_set_name(out_rows, "fle_stub_rows");
+        hc_mix stub_mix = build_hc_mix(out_rows, model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, nullptr, -1);
+        cb(stub_mix.cur, "result_norm", -1);
+        res->t_embd = stub_mix.cur;
+        res->t_logits = build_lora_mm(model.output, stub_mix.cur, model.output_s);
+        cb(res->t_logits, "result_output", -1);
+        return;
+    }
 
     auto * inp = build_inp_mem_hybrid();
 
@@ -975,6 +1012,30 @@ static std::vector<int32_t> fle_mtp_vocab_read(const llama_model & model, const 
     return list;
 }
 
+// FLE_MTP_HNORM_VOLL (after llama.cpp PR 33778 by Aman Gupta, MIT): one RMS over the whole hc*n_embd residual in front of the draft head, as heads trained that way expect; else one RMS
+// per hc stream, the convention MTP v2 / v3 were trained with.  Unset: the draft file's field fle.mtp.hnorm ("voll") decides, and the variable is set for Basalt's kernels, which read it
+// at the first draft row (this graph is built before, when the context is reserved).
+static bool fle_mtp_hnorm_voll(const llama_model & model) {
+    static const bool voll = [&] {
+        const char * e = std::getenv("FLE_MTP_HNORM_VOLL");
+        if (e != nullptr && *e != 0) {
+            return std::atoi(e) != 0;
+        }
+        const auto it = model.gguf_kv.find("fle.mtp.hnorm");
+        if (it == model.gguf_kv.end() || it->second != "voll") {
+            return false;
+        }
+#ifdef _WIN32
+        _putenv_s("FLE_MTP_HNORM_VOLL", "1");
+#else
+        setenv("FLE_MTP_HNORM_VOLL", "1", 1);
+#endif
+        LLAMA_LOG_INFO("fle-mtp: the draft head's input norm runs over the whole width (fle.mtp.hnorm)\n");
+        return true;
+    }();
+    return voll;
+}
+
 // Returns the sub-matrix (and the mapping in *ids) or nullptr = old path.
 static ggml_tensor * fle_mtp_vocab_sub(const llama_model & model, ggml_tensor * head_w, ggml_tensor * head_s, ggml_tensor ** ids) {
     auto & st = fle_mtp_vocab();
@@ -1145,7 +1206,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * h_norm = fle_mtp_hnorm_voll(model)
+        ? ggml_reshape_3d(ctx0, build_norm(ggml_reshape_2d(ctx0, h, hc*n_embd, n_tokens), ggml_reshape_1d(ctx0, layer.nextn.hnorm, hc*n_embd), nullptr, LLM_NORM_RMS, il), n_embd, hc, n_tokens)
+        : build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
@@ -2030,6 +2093,324 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     return cur;
 }
 
+// --- FLE: the n-gram table (PLE) beside the graph ------------------------------------------------------------------------------------------
+// The table (38 GiB for Tess) is mapped and read row by row, ple_n_heads rows a token, each on a page of its own. In RAM that costs 0.02 ms per decode
+// window; a row that is not in the page cache is a disk read in the middle of the window (0.20-0.29 ms on new text, measured 25.12.2026).
+//   FLE_PLE_WARM=1 (default)    a background thread reads the table into the page cache after the start (llama_fle_ple_warm), when enough RAM is available
+//   FLE_PLE_ANSAGE=1 (default)  the rows are announced as soon as the tokens are known (llama_fle_ple_announce), and not at all while windows find them in RAM
+//   FLE_PLE_SCHNELL=1 (default) set_input: the predecessors of consecutive tokens come from the ubatch instead of one map lookup each
+
+// the rows of one token: ctx[0] = the token, ctx[s] = the token s positions back (EOS where the window is cut)
+static inline void fle_ple_hash(const llama_hparams & hparams, const int64_t * ctx, int32_t * out) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+// the rows of the tokens tok[i0 .. i0 + n) of one text sequence, idx [n * ple_n_heads]; tok[0 .. i0) are the tokens before them. Same rule as set_input below
+void fle_ple_rows_of(const llama_hparams & hparams, const llama_token * tok, int64_t i0, int64_t n, int32_t * idx);
+void fle_ple_rows_of(const llama_hparams & hparams, const llama_token * tok, int64_t i0, int64_t n, int32_t * idx) {
+    const int64_t n_gram = hparams.ple_ngram_size;
+    const int64_t eos    = hparams.ple_eos_token_id;
+    int64_t ctx[LLAMA_MAX_PLE_NGRAM] = {};
+    for (int64_t i = 0; i < n; ++i) {
+        ctx[0] = tok[i0 + i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const int64_t p = i0 + i - s;
+            const llama_token t = cut || p < 0 ? LLAMA_TOKEN_NULL : tok[p];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        fle_ple_hash(hparams, ctx, idx + i * (int64_t) hparams.ple_n_heads);
+    }
+}
+
+static bool fle_ple_ansage_an() {
+    static const bool an = [] { const char * e = std::getenv("FLE_PLE_ANSAGE"); return e == nullptr || std::atoi(e) != 0; }();
+    return an;
+}
+
+// > 0: one of the last 64 decode windows waited for the disk
+static std::atomic<int> g_fle_ple_kalt{64};
+
+// the time a decode window spent on its host rows (fle-basalt-shadow.cpp): 4 to 8 us a row from RAM, one disk read is 70 us and more
+void fle_ple_fenster_zeit(double ms, int n_rows);
+void fle_ple_fenster_zeit(double ms, int n_rows) {
+    if (ms > 0.02 + 0.01 * n_rows) {
+        g_fle_ple_kalt.store(64, std::memory_order_relaxed);
+    } else {
+        const int k = g_fle_ple_kalt.load(std::memory_order_relaxed);
+        if (k > 0) {
+            g_fle_ple_kalt.store(k - 1, std::memory_order_relaxed);
+        }
+    }
+}
+
+// The C functions below are declared in common/speculative.h (FLE, not part of llama.h).
+extern "C" {
+LLAMA_API bool llama_fle_ple_kalt(void);
+LLAMA_API void llama_fle_ple_announce(const struct llama_context * ctx, const llama_token * tok, int32_t n_prev, int32_t n_new);
+LLAMA_API void llama_fle_ple_warm(const struct llama_model * model);
+}
+
+bool llama_fle_ple_kalt(void) {
+    return fle_ple_ansage_an() && g_fle_ple_kalt.load(std::memory_order_relaxed) > 0;
+}
+
+// a hint only: the rows of tok[n_prev .. n_prev + n_new) will be read soon; tok[0 .. n_prev) are the tokens before them (at least the n-gram length, or the whole sequence)
+void llama_fle_ple_announce(const struct llama_context * ctx, const llama_token * tok, int32_t n_prev, int32_t n_new) {
+    if (ctx == nullptr || tok == nullptr || n_prev < 0 || n_new <= 0 || !llama_fle_ple_kalt()) {
+        return;
+    }
+    const llama_model & model = *llama_get_model(ctx);
+    const auto & hparams = model.hparams;
+    if (model.arch != LLM_ARCH_QWEN4EXP || hparams.ple_n_heads == 0 || model.per_layer_tok_embd == nullptr || !model.can_prefetch.count(model.per_layer_tok_embd)) {
+        return;
+    }
+    std::vector<int32_t> idx((size_t) n_new * hparams.ple_n_heads);
+    fle_ple_rows_of(hparams, tok, n_prev, n_new, idx.data());
+    llama_prefetch_rows(model.per_layer_tok_embd, idx.data(), idx.size());
+}
+
+#if defined(__linux__)
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22   // Linux 5.14
+#endif
+
+static uint64_t fle_ple_mem_available() {   // bytes, 0 = unknown
+    std::ifstream f("/proc/meminfo");
+    std::string k, u;
+    uint64_t v = 0;
+    while (f >> k >> v) {
+        if (k == "MemAvailable:") {
+            return v * 1024;
+        }
+        std::getline(f, u);
+    }
+    return 0;
+}
+
+// what the control groups (v2) of this process still allow, with the page cache they could give back; UINT64_MAX = no limit
+static uint64_t fle_ple_cgroup_free() {
+    std::ifstream f("/proc/self/cgroup");
+    std::string z;
+    uint64_t frei = UINT64_MAX;
+    while (std::getline(f, z)) {
+        if (z.rfind("0::/", 0) != 0) {
+            continue;
+        }
+        // up to the root and including it: in a container "/" is the container's own group and carries its limit; on a host the root has no memory.max
+        for (std::string p = z.substr(3);; p.resize(p.find_last_of('/'))) {
+            std::ifstream m("/sys/fs/cgroup" + p + "/memory.max"), c("/sys/fs/cgroup" + p + "/memory.current");
+            uint64_t lim = 0, cur = 0;
+            if ((m >> lim) && (c >> cur)) {   // "max" is no number
+                std::ifstream s("/sys/fs/cgroup" + p + "/memory.stat");
+                std::string k;
+                uint64_t v = 0;
+                while (s >> k >> v) {
+                    if (k == "inactive_file" || k == "active_file") {
+                        cur -= std::min(cur, v);
+                    }
+                }
+                frei = std::min(frei, lim > cur ? lim - cur : 0);
+            }
+            if (p.empty()) {
+                break;
+            }
+        }
+    }
+    return frei;
+}
+
+// [beg, end) is one read-only mapping of a file: only then may its pages be dropped from the page table (in ordinary memory MADV_DONTNEED would clear them)
+static bool fle_ple_is_file_map(uintptr_t beg, uintptr_t end) {
+    std::ifstream f("/proc/self/maps");
+    std::string z;
+    while (std::getline(f, z)) {
+        unsigned long long a = 0, b = 0, inode = 0;
+        char rechte[8] = {};
+        if (std::sscanf(z.c_str(), "%llx-%llx %7s %*x %*s %llu", &a, &b, rechte, &inode) == 4 && a <= beg && beg < b) {
+            return end <= b && rechte[0] == 'r' && rechte[1] == '-' && inode != 0;
+        }
+    }
+    return false;
+}
+
+struct fle_ple_warm_t {
+    std::thread       th;
+    std::atomic<bool> stop{false};
+
+    ~fle_ple_warm_t() { ende(); }
+
+    void ende() {
+        stop = true;
+        if (th.joinable()) {
+            th.join();
+        }
+        stop = false;
+    }
+
+    // only madvise on the mapped range, no access of its own
+    void lauf(uintptr_t beg, uintptr_t end) {
+        syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0 /* this thread */, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+        setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 19);   // this thread only
+
+        const size_t stueck = (size_t) 4 << 20, vorlauf = (size_t) 8 << 20;   // 32 to 64 reads of 128 KB under way: enough for the disk, and a row the decode needs does not wait behind more
+        const size_t happen = (size_t) 128 << 10;   // one MADV_WILLNEED reads at most the larger of read_ahead_kb and max_sectors_kb (128 KB by default), the rest of a longer range is silently left out
+        const auto t0 = std::chrono::steady_clock::now();
+        uintptr_t angesagt = beg;
+        for (uintptr_t a = beg; a < end; a += stueck) {
+            if (stop) {
+                return;
+            }
+            if (((a - beg) & (((size_t) 256 << 20) - 1)) == 0 && std::min(fle_ple_mem_available(), fle_ple_cgroup_free()) < ((uint64_t) 8 << 30)) {
+                LLAMA_LOG_WARN("fle-ple-warm: less than 8 GiB of RAM available, stopped after %.1f of %.1f GiB\n", (a - beg) / 1073741824.0, (end - beg) / 1073741824.0);
+                return;
+            }
+            for (; angesagt < end && angesagt < a + vorlauf; angesagt += happen) {   // a few reads under way at any time
+                madvise((void *) angesagt, std::min<size_t>(happen, end - angesagt), MADV_WILLNEED);
+            }
+            // wait for the pages, then take them out of this process's page table again: they stay in the page cache, and the process does not look 38 GiB larger
+            if (madvise((void *) a, std::min<size_t>(stueck, end - a), MADV_POPULATE_READ) == 0) {
+                madvise((void *) a, std::min<size_t>(stueck, end - a), MADV_DONTNEED);
+            } else {
+                if (errno != EINVAL) {
+                    return;   // the range is gone, or a read error: the rows are read on demand as before
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));   // an older kernel: the announcement alone, at most 4 GB/s
+            }
+        }
+        // with the RAM full of other files' pages the kernel drops some of the new ones again: look once and read those pieces a second time
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+        std::vector<unsigned char> da(stueck / page + 1);
+        size_t fehlt = 0;
+        for (uintptr_t a = beg; a < end; a += stueck) {
+            if (stop) {
+                return;
+            }
+            const size_t n = std::min<size_t>(stueck, end - a), np = (n + page - 1) / page;
+            if (mincore((void *) a, n, da.data()) != 0) {
+                break;
+            }
+            size_t weg = 0;
+            for (size_t i = 0; i < np; ++i) {
+                weg += (da[i] & 1) == 0;
+            }
+            if (weg == 0) {
+                continue;
+            }
+            fehlt += weg;
+            if (std::min(fle_ple_mem_available(), fle_ple_cgroup_free()) < (uint64_t) (end - beg) + ((uint64_t) 8 << 30)) {   // both count the page cache as available: below this the table no longer fits as a whole, a second reading only pushes out the first
+                LLAMA_LOG_WARN("%s", "fle-ple-warm: the n-gram table no longer fits into the available RAM, a part of it stays on disk\n");
+                return;
+            }
+            for (size_t o = 0; o < n; o += happen) {
+                madvise((void *) (a + o), std::min<size_t>(happen, n - o), MADV_WILLNEED);
+            }
+            if (madvise((void *) a, n, MADV_POPULATE_READ) == 0) {
+                madvise((void *) a, n, MADV_DONTNEED);
+            } else if (errno != EINVAL) {
+                return;   // the range is gone, or a read error
+            }
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LLAMA_LOG_INFO("fle-ple-warm: the n-gram table (%.1f GiB) was read into RAM in %.1f s (%.2f GiB found missing afterwards and read again)\n", (end - beg) / 1073741824.0, s, fehlt * page / 1073741824.0);
+    }
+};
+
+static fle_ple_warm_t & fle_ple_warm_g() {
+    static fle_ple_warm_t w;
+    return w;
+}
+#endif
+
+// model: read its n-gram table into the page cache in the background; nullptr: stop (before the model is freed)
+void llama_fle_ple_warm(const struct llama_model * model) {
+#if defined(__linux__)
+    auto & w = fle_ple_warm_g();
+    w.ende();
+    const char * e = std::getenv("FLE_PLE_WARM");
+    const int an = e != nullptr ? std::atoi(e) : 1;
+    if (model == nullptr || an <= 0) {
+        return;
+    }
+    const ggml_tensor * t = model->per_layer_tok_embd;
+    if (t == nullptr || t->data == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) || !model->can_prefetch.count(t)) {
+        return;   // no table, or not a mapped one
+    }
+    const uint64_t bytes = ggml_nbytes(t);
+    if (bytes < ((uint64_t) 64 << 20)) {
+        return;
+    }
+    // the rest of the model that lives in host memory may be mapped too: the table must not push it out of the page cache
+    uint64_t andere = 0;
+    for (const auto & kv : model->tensors_by_name) {
+        const ggml_tensor * o = kv.second;
+        if (o != nullptr && o != t && o->data != nullptr && o->buffer != nullptr && ggml_backend_buffer_is_host(o->buffer)) {
+            andere += ggml_nbytes(o);
+        }
+    }
+    const uint64_t reserve = (uint64_t) 16 << 30, da = fle_ple_mem_available(), cg = fle_ple_cgroup_free();
+    if (an == 1 && std::min(da, cg) < bytes + andere + reserve) {
+        LLAMA_LOG_INFO("fle-ple-warm: the n-gram table (%.1f GiB) stays on disk: %.1f GiB of RAM available, %.1f wanted (FLE_PLE_WARM=2 reads it anyway)\n",
+                bytes / 1073741824.0, std::min(da, cg) / 1073741824.0, (bytes + andere + reserve) / 1073741824.0);
+        return;
+    }
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t beg = (uintptr_t) t->data / page * page, end = ((uintptr_t) t->data + bytes + page - 1) / page * page;
+    if (!fle_ple_is_file_map(beg, end)) {
+        LLAMA_LOG_INFO("%s", "fle-ple-warm: the n-gram table is not mapped from its file, nothing to read ahead\n");
+        return;
+    }
+    LLAMA_LOG_INFO("fle-ple-warm: reading the n-gram table (%.1f GiB) into RAM in the background (FLE_PLE_WARM=0 turns it off)\n", bytes / 1073741824.0);
+    w.th = std::thread([&w, beg, end] { w.lauf(beg, end); });
+#else
+    (void) model;
+#endif
+}
+
+// FLE_BASALT_PROMPT_VORAUS, declared in common/speculative.h; a no-op without the Basalt build
+extern "C" LLAMA_API void llama_fle_prompt_next(const struct llama_context * ctx, const llama_token * tokens, int32_t n);
+void llama_fle_prompt_next(const struct llama_context * ctx, const llama_token * tokens, int32_t n) {
+#ifdef FLE_BASALT_DECODE
+    if (fle_basalt_shadow_on()) {
+        fle_basalt_prompt_next(ctx, tokens, n);
+    }
+#else
+    (void) ctx; (void) tokens; (void) n;
+#endif
+}
+
+// FLE_CKPT_ASYNC, declared in tools/server/server-fle-ckpt.h; without the Basalt build 0 = "not done"
+extern "C" LLAMA_API size_t llama_fle_state_seq_get_async(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags);
+extern "C" LLAMA_API void   llama_fle_state_wait(void);
+size_t llama_fle_state_seq_get_async(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+#ifdef FLE_BASALT_DECODE
+    if (ctx != nullptr && fle_basalt_shadow_on()) {
+        return fle_basalt_state_async(*ctx, dst, size, seq_id, flags);
+    }
+#else
+    (void) ctx; (void) dst; (void) size; (void) seq_id; (void) flags;
+#endif
+    return 0;
+}
+void llama_fle_state_wait(void) {
+#ifdef FLE_BASALT_DECODE
+    fle_basalt_state_wait();
+#endif
+}
+
 // PLE n-gram hash embedding: each token gathers ple_n_heads rows of a shared table.
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
@@ -2049,6 +2430,7 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    bool fle_note_only = false;     // lean stub graph: rows is not part of the graph, the ids only go to Basalt
 
     const llama_model & model;
 
@@ -2076,11 +2458,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
     std::vector<int32_t> idx(n_heads * n_tokens);
+    std::vector<int64_t> ctx(n_gram);
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -2090,13 +2472,30 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
-    mctx->get_prev_tokens(*ubatch, n_prev, prev);
+    // FLE_PLE_SCHNELL: consecutive tokens of one sequence are their own predecessors, only the first n_prev rows need the cells
+    static const bool fle_schnell = [] { const char * e = std::getenv("FLE_PLE_SCHNELL"); return e == nullptr || std::atoi(e) != 0; }();
+    bool fle_lauf = fle_schnell && ubatch->token != nullptr && !ubatch->is_mixed() && n_tokens > n_prev;
+    for (int64_t i = 1; fle_lauf && i < n_tokens; ++i) {
+        fle_lauf = ubatch->pos[i] == ubatch->pos[0] + (llama_pos) i && ubatch->seq_id[i][0] == ubatch->seq_id[0][0];
+    }
+    if (fle_lauf) {
+        llama_ubatch kopf = *ubatch;
+        kopf.n_tokens = (uint32_t) n_prev;
+        mctx->get_prev_tokens(kopf, n_prev, prev);
+        prev.resize(n_tokens*n_prev);
+        for (int64_t i = n_prev; i < n_tokens; ++i) {
+            for (int64_t j = 0; j < n_prev; ++j) {
+                prev[i*n_prev + j] = ubatch->token[i - n_prev + j];
+            }
+        }
+    } else {
+        mctx->get_prev_tokens(*ubatch, n_prev, prev);
+    }
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -2106,18 +2505,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             ctx[s] = cut ? eos : t;
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        fle_ple_hash(hparams, ctx.data(), idx.data() + i * n_heads);
     }
 
     {
@@ -2130,6 +2518,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         bool pf_off = pf_mode == 0;
 #ifdef FLE_BASALT_DECODE
         if (pf_mode < 0 && chain_env && n_tokens > 8 && fle_basalt_shadow_on()) { pf_off = true; }
+        // FLE_PLE_ANSAGE: a decode window whose predecessors found every row in RAM needs no madvise per row
+        if (pf_mode < 0 && n_tokens <= 8 && fle_ple_ansage_an() && !llama_fle_ple_kalt() && fle_basalt_shadow_on()) { pf_off = true; }
 #else
         (void) chain_env;
 #endif
@@ -2143,7 +2533,18 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     if (fle_basalt_shadow_on()) { fle_basalt_note_ple_rows(idx.data(), idx.size()); }   // S2a: the shadow rebuilds the PLE row from these rows
 #endif
 #line 1792
+    if (fle_note_only) {
+        return;
+    }
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+// FLE_GRAPH_STUB_LEAN: the PLE input without a graph behind it
+static llm_graph_input_ptr fle_ple_note_input(ggml_context * ctx0, const llama_model & model, const llama_memory_hybrid_idx_context * mctx, int64_t n_tokens) {
+    auto inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx->get_attn());
+    inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) model.hparams.ple_n_heads * n_tokens);
+    inp->fle_note_only = true;
+    return inp;
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

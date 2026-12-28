@@ -548,4 +548,13 @@ private:
     // (host buffer of the device, i.e. pinned: the copy stays asynchronous like the logits copy it replaces)
     int32_t                 fle_am_n   = 0;
     ggml_backend_buffer_ptr fle_am_buf;
+    // FLE_BASALT_PROMPT_UB: prompt batches Basalt's chain takes are split into ubatches of fle_pub_big rows (they build a stub graph only), everything else into
+    // cparams.n_ubatch = FLE_BASALT_PROMPT_UB_RESERVE rows, the size the compute buffers are reserved for. 0 = off
+    uint32_t fle_pub_big    = 0;
+    bool     fle_resplit_ok = false; // nothing of the batch is applied yet: process_ubatch may hand a large ubatch back ...
+    bool     fle_resplit    = false; // ... and did, decode splits the batch again at cparams.n_ubatch
+    // FLE_BASALT_MTP_PROMPT_UB: the same for the draft (MTP) context of such a target: prompt rows Basalt's draft layer takes run in ubatches of up to fle_mtp_big rows, without
+    // any graph (so its compute buffer stays at cparams.n_ubatch rows), once a small one has gone through Basalt (fle_mtp_big_ok). 0 = off
+    uint32_t fle_mtp_big    = 0;
+    bool     fle_mtp_big_ok = false;
 };

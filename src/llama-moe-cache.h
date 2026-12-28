@@ -10,6 +10,9 @@
 struct llama_model;
 struct llm_graph_context;
 
+// FLE_BASALT_PROMPT_LEIHE: called before FLE's own graph reads or writes a bank of the cache (fle-basalt-shadow.cpp sets it: Basalt's prompt chain may have borrowed slots); nullptr: nobody borrows
+extern void (*llama_moe_cache_before_banks)();
+
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
     int32_t       il;

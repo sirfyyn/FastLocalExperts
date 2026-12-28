@@ -2021,6 +2021,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 layer.ffn_up_exps_s = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
             }
 
+            // FLE: second weight terms of NVFP4 experts (two more bits a weight for some of them); Basalt's kernels find them in the tensor map,
+            // ggml's graph computes with the first terms alone. FLE_BASALT_NVFP4_REST=0 leaves them in the file
+            if (layer.ffn_down_exps && layer.ffn_down_exps->type == GGML_TYPE_NVFP4) {
+                const char * rest_env = getenv("FLE_BASALT_NVFP4_REST");
+                const int rest_flags = rest_env != nullptr && strcmp(rest_env, "0") == 0 ? TENSOR_SKIP : 0;
+                for (const llm_tensor id : { LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS, LLM_TENSOR_FFN_EXPS }) {
+                    for (const char * suffix : { "rest2", "rest", "rest_scale", "rest_slot" }) {
+                        if (const ggml_tensor * m = ml.get_tensor_meta(tn(id, suffix, i).str().c_str())) {
+                            create_tensor(tn(id, suffix, i), { m->ne[0], m->ne[1], m->ne[2] }, rest_flags);
+                        }
+                    }
+                }
+            }
+
             // recurrent / linear-attention weight scales (per-tensor, shape {1})
             if (!layer.ssm_in_s && layer.ssm_in) {
                 layer.ssm_in_s = create_tensor(tn(LLM_TENSOR_SSM_IN, "scale", i), {1}, TENSOR_NOT_REQUIRED);

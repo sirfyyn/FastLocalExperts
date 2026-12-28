@@ -557,7 +557,7 @@ public:
 
         pos[i] = p;
 
-        used.insert(i);
+        used.insert(used.end(), i); // FLE: the same, cells are mostly filled in order
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -669,7 +669,7 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        seq_pos[s].emplace_hint(seq_pos[s].end(), pos[i], i); // FLE: a growing sequence appends, no search then
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

@@ -1672,6 +1672,9 @@ struct llama_moe_cache::impl {
         if (backend != devices[g.id].backend || g.lent) {
             return 0;
         }
+        if (llama_moe_cache_before_banks != nullptr) {
+            llama_moe_cache_before_banks();
+        }
         prefetch_wait_all(g.id); // a slot read here may still be written by the side stream
 
         // large batches only read the cache, so the experts used in generation stay in it
@@ -1709,6 +1712,9 @@ struct llama_moe_cache::impl {
         group & g = groups[l.ig];
 
         GGML_ASSERT(backend == devices[g.id].backend);
+        if (llama_moe_cache_before_banks != nullptr) {
+            llama_moe_cache_before_banks();
+        }
 
         // FLE_BASALT_MOE_CACHE: FLE's own graph may change the slots, Basalt mirrors the slot maps again before its next window
         gen++;
@@ -2024,6 +2030,8 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 bool llama_moe_cache::hybrid() const {
     return pimpl->hybrid;
 }
+
+void (*llama_moe_cache_before_banks)() = nullptr;
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
     return pimpl->copy(backend, src, dst, graph);
