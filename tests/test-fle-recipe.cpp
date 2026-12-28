@@ -4,6 +4,7 @@
 #include "fle-recipe.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -147,6 +148,26 @@ int main() {
     assert(r.args[r.args.size() - 1] == "f16" && r.args[r.args.size() - 2] == "-ctk"); // -ctk was last: replaced in place
     assert(count(r.args, "-ctk") == 1 && !has(r.args, "q8_0"));
     assert(env_of(r, "A") == "<unset>" && env_of(r, "C") == "3");
+
+    // FLE Link keeps the files of each repository in <models folder>/<owner>__<name>/
+    {
+        namespace fs = std::filesystem;
+        fs::create_directories("fle-unit-models/o__n/sub");
+        for (const char * n : { "a-00001-of-00002.gguf", "a-00002-of-00002.gguf", "d.gguf", "ple.gguf" }) {
+            std::ofstream(fs::path("fle-unit-models/o__n") / n) << "x";
+        }
+        fle_recipe_ctx fc = ctx;
+        fc.models_dir = "fle-unit-models";
+        r = fle_recipe_result();
+        assert(fle_recipe_load(fc, r, err));
+        assert(r.missing.empty() && r.args[1] == "fle-unit-models/o__n/a-00001-of-00002.gguf");
+        assert(has(r.args, "fle-unit-models/o__n/d.gguf"));
+        for (const char * n : { "a-00001-of-00002.gguf", "a-00002-of-00002.gguf", "d.gguf", "ple.gguf", "sub" }) {
+            fs::remove(fs::path("fle-unit-models/o__n") / n);
+        }
+        fs::remove("fle-unit-models/o__n");
+        fs::remove("fle-unit-models");
+    }
 
     // [[run.variant]] with os: applied only on that system, after the best variant without os (as FLE Link does)
     {
