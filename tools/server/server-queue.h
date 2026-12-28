@@ -106,7 +106,9 @@ public:
     // ref: https://github.com/ggml-org/llama.cpp/pull/27041
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
-    void yield_to_queue(std::function<void()> && work);
+    // FLE: us_last = how long this kind of work took the last time (in and out, start with -1). Below 20 ms it runs without the worker thread, whose two wake-ups cost more
+    //      than the tasks gain that wait for the end of the round (FLE_SERVER_DIREKT=0: always the worker)
+    void yield_to_queue(std::function<void()> && work, int64_t * us_last = nullptr);
 
     // for metrics
     size_t queue_tasks_deferred_size() {

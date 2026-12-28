@@ -224,8 +224,17 @@ void server_queue::worker_stop() {
     worker.thread.join();
 }
 
-void server_queue::yield_to_queue(std::function<void()> && work) {
+void server_queue::yield_to_queue(std::function<void()> && work, int64_t * us_last) {
     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
+
+    static const bool fle_direkt = [] { const char * e = getenv("FLE_SERVER_DIREKT"); return e == nullptr || atoi(e) != 0; }();
+    const int64_t t_start = ggml_time_us();
+    if (fle_direkt && us_last != nullptr && *us_last >= 0 && *us_last < 20000) {
+        *us_last = -1; // stays so when work() throws
+        work();
+        *us_last = ggml_time_us() - t_start;
+        return;
+    }
 
     QUE_DBG("%s", "yielding to queue\n");
 
@@ -243,6 +252,9 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
         work();
     } catch (...) {
         exception = std::current_exception();
+    }
+    if (us_last != nullptr) {
+        *us_last = exception ? -1 : ggml_time_us() - t_start;
     }
 
     {

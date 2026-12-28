@@ -210,6 +210,10 @@ public:
     server_tokens(server_tokens&&) = default;
     server_tokens& operator=(server_tokens&&) = default;
 
+    // FLE: true when the prompt holds images or audio; without them index = position and every entry is a token id
+    bool has_media() const { return !map_idx_to_media.empty(); }
+    const llama_tokens & get_tokens_raw() const { return tokens; }
+
     // Allow accessing elements using [] operator
     llama_token operator[](size_t index) { return tokens[index]; }
     const llama_token& operator[](size_t index) const { return tokens[index]; }

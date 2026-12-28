@@ -206,10 +206,58 @@ struct server_batch {
     float  alora_scale       = -1.0f;
     size_t alora_disabled_id = 0;
 
+    // FLE_PROMPT_BATCH_VORAUS: the batch that probably follows the current one, rendered on a thread while the device computes. render() takes it when every entry is the
+    // same as in the batch the server really built, else it renders as always
+    common_batch naechste;
+    std::thread  naechste_th;
+    bool         naechste_da = false;
+    bool         view_fertig = false; // view.batch already holds the rendered entries
+
+    server_batch() = default;
+    ~server_batch() { voraus_ende(); }
+
+    // needed before the contexts are freed
+    void voraus_ende() {
+        if (naechste_th.joinable()) {
+            naechste_th.join();
+        }
+        naechste_da = false;
+    }
+
+    // tok: the prompt tokens from position pos0 on; schnitt() says how many of them the next batch holds (<= 0: unknown); the last token of the prompt (n_total) is an output
+    void voraus(std::vector<llama_token> && tok, int32_t id_slot, llama_pos pos0, std::function<int32_t()> && schnitt, int32_t n_total) {
+        voraus_ende();
+        if (!naechste.batch) {
+            return;
+        }
+        naechste_da = true;
+        try {
+            naechste_th = std::thread([this, tok = std::move(tok), id_slot, pos0, schnitt = std::move(schnitt), n_total] {
+                naechste.clear();
+                const int32_t n = std::min(schnitt(), (int32_t) tok.size());
+                for (int32_t i = 0; i < n; ++i) {
+                    naechste.add(tok[i], pos0 + i, id_slot, pos0 + i == n_total - 1);
+                }
+                if (n > 0) {
+                    naechste.get(); // renders into naechste.batch
+                }
+            });
+        } catch (const std::system_error &) {
+            naechste_da = false;
+        }
+    }
+
+    llama_batch_ext * get() {
+        return view_fertig ? view.batch.get() : view.get();
+    }
+
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
         this->n_embd = n_embd;
+        voraus_ende();
         view = common_batch(ctx);
+        naechste = common_batch(ctx);
+        view_fertig = false;
         tokens.reserve(n_tokens_alloc);
     }
 
@@ -280,6 +328,23 @@ struct server_batch {
     void render(int32_t off, int32_t n_tokens) {
         GGML_ASSERT(off >= 0 && off < size());
         GGML_ASSERT(n_tokens > 0 && off + n_tokens <= size());
+
+        view_fertig = false;
+        if (naechste_da) {
+            voraus_ende();
+            bool gleich = naechste.size() == n_tokens;
+            for (int32_t i = 0; gleich && i < n_tokens; i++) {
+                const auto & t = tokens[off + i];
+                const auto & v = naechste.tokens[i];
+                gleich = t.i_embd < 0 && t.token == v.id && t.pos[0] == v.pos[0] && t.id_slot == v.seq_id && t.output == v.output &&
+                         t.decision_order == 0 && t.decision_group == 0;
+            }
+            if (gleich) {
+                std::swap(view, naechste);
+                view_fertig = true;
+                return;
+            }
+        }
 
         view.clear();
         for (int32_t i = off; i < off + n_tokens; i++) {
@@ -464,6 +529,12 @@ struct server_slot {
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
+
+    fle_ckpt::prompt_zeit fle_pz; // FLE_PROMPT_ZEIT
+
+    // FLE_PROMPT_SCHNITTFREI: the checkpoints of this prompt, planned when its reading got to fle_plan_ab tokens (-1 = not yet)
+    std::vector<fle_ckpt::schnitt> fle_plan;
+    int32_t                        fle_plan_ab = -1;
 
     void reset() {
         SLT_DBG(*this, "%s", "\n");
@@ -908,6 +979,7 @@ struct server_slot {
         other.i_batch = i_batch;
 
         other.stats = stats;
+        other.fle_pz = fle_pz;
 
         other.prompt = prompt.clone();
         other.init_sampler();
@@ -1220,6 +1292,10 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    fle_ckpt::kopie  fle_kopie;  // FLE_CKPT_PIN
+    fle_ckpt::marken fle_marken; // FLE_PROMPT_SCHNITTFREI
+    bool             fle_marken_aus = false;
+
     server_metrics metrics;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1240,7 +1316,18 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // FLE_SERVER_DIREKT: how long the last draft, the last decode of a few rows and the draft context's part of it took, see server_queue::yield_to_queue()
+    int64_t fle_us_entwurf  = -1;
+    int64_t fle_us_fenster  = -1;
+    int64_t fle_us_nachhol  = -1;
+
     void destroy() {
+        batch.voraus_ende();
+        llama_fle_prompt_next(nullptr, nullptr, -1);
+        llama_fle_ple_warm(nullptr);
+        fle_kopie.freigeben();
+        fle_marken.freigeben();
+
         spec.reset();
         spec_init.reset();
 
@@ -1264,6 +1351,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            llama_fle_basalt_ende();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1742,14 +1830,149 @@ private:
         params = params_base;
 
         if (!is_resume) {
+            fle_prompt_warm();
+            llama_fle_ple_warm(model_tgt); // FLE_PLE_WARM: in the background, the server is ready meanwhile
             return init();
         }
+        llama_fle_ple_warm(model_tgt);
 
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
         return true;
+    }
+
+    // FLE_PROMPT_WARM (default 1): with Basalt's prompt path the first prompt also pays for the library's weight copies, buffers and CUDA
+    // modules and for the draft layer (about 400 ms with Tess). Read one internal prompt before the server reports ready, then drop it.
+    // It uses the two contexts only: no slot, task, sampler, metric or prompt cache entry knows about it, both memories are empty before and after.
+    // Not on the way out of sleep: a request is waiting then.
+    void fle_prompt_warm() {
+        // before the first token owns() is false, unless this build has no Basalt
+        if (!fle_ckpt::warm_an() || !fle_ckpt::basalt_prompt() || !params_base.warmup || params_base.sleep_idle_seconds > 0 || llama_fle_basalt_owns() ||
+                ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) == nullptr) {
+            return;
+        }
+
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        llama_memory_t mem_dft = ctx_dft != nullptr ? llama_get_memory(ctx_dft) : nullptr;
+
+        if (params_base.embedding || params_base.pooling_type == LLAMA_POOLING_TYPE_RANK || decision.type != COMMON_DECISION_TYPE_NONE ||
+                has_cap_tts() || mem_tgt == nullptr || !llama_get_causal_attn(ctx_tgt)) {
+            return;
+        }
+
+        // the MTP head carries one h row from call to call, which get_state()/set_state() cover; other drafts are left cold
+        const auto & types = params_base.speculative.types;
+        const bool has_mtp = spec && std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
+
+        // a full ubatch, but not more than about a second
+        const int32_t n_full = std::min(std::min<int32_t>(llama_n_ubatch(ctx_tgt), llama_n_batch(ctx_tgt)), 8192);
+        const int32_t n_max  = n_ctx_slot() - 1;
+
+        const int64_t t_start = ggml_time_us();
+        const auto t_ms = [&]() { return (ggml_time_us() - t_start) / 1000.0; };
+
+        std::vector<uint8_t> state_spec;
+        common_speculative_get_state(spec.get(), 0, state_spec);
+
+        int32_t pos   = 0;
+        int32_t n_win = 0;
+        bool    ok    = true;
+        bool    ours  = false;
+
+        try {
+            const llama_tokens text = common_tokenize(vocab, fle_ckpt::warm_text(), true, false);
+            llama_fle_prompt_next(ctx_tgt, nullptr, 0); // FLE_BASALT_PROMPT_VORAUS: both page-locked buffers now
+
+            common_batch cur(ctx_tgt);
+
+            // one batch on target and draft as in decode(), the last n_out rows are outputs
+            const auto read_rows = [&](int32_t n, int32_t n_out) {
+                cur.clear();
+                for (int32_t i = 0; i < n; ++i) {
+                    cur.add(text[pos % text.size()], pos, 0, i >= n - n_out);
+                    ++pos;
+                }
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cur.get()) != 0) {
+                    return false;
+                }
+                llama_synchronize(ctx_tgt);
+                return !has_mtp || common_speculative_process(spec.get(), cur);
+            };
+
+            // a few rows to ask whether Basalt takes this model at all: it holds the state afterwards
+            // with a MoE cache enough of them for the prompt path, which only reads the cache; decode windows and small ubatches fill its slots
+            const bool    has_moe_cache = params_base.moe_cache_size > 0;
+            const int32_t n_probe       = std::min(has_moe_cache ? 256 : 64, n_full);
+
+            ok   = !text.empty() && n_full >= 64 && n_max >= 512 && read_rows(n_probe, 0);
+            ours = ok && llama_fle_basalt_owns();
+
+            for (const int32_t n_rows : { 700, n_full }) {
+                const int32_t n = std::min(std::min(n_rows, n_full), n_max - pos);
+                // the 700 rows also after a slow first step (experts in host memory, cold kernels): without them the first request is cut at its checkpoints, later ones are not
+                if (!ours || !ok || n < 64 || t_ms() > (n_rows == 700 ? 60000.0 : 1000.0) || fle_is_interrupted()) {
+                    break;
+                }
+                // FLE_PROMPT_SCHNITTFREI: the state after these rows, saved by the prompt chain. The checkpoint below is made at the same place, and the library compares the two
+                size_t n_state = 0, n_zeile = 0;
+                const bool marke = n_rows == 700 && params_base.n_ctx_checkpoints > 0 && fle_ckpt::schnittfrei() > 0 && fle_ckpt::schnitte() > 0 &&
+                        llama_fle_marken_bereit(ctx_tgt, 0, pos, &n_state, &n_zeile) > 0 && fle_marken.holen(n_state, 1) > 0;
+                if (marke) {
+                    fle_marken.anmelden(ctx_tgt, 0, { { pos + n, false } });
+                }
+
+                ok = read_rows(n, 0);
+
+                // the write-back of the state and the buffer of the checkpoint copies
+                if (ok && n_rows == 700 && params_base.n_ctx_checkpoints > 0) {
+                    fle_kopie.update_tgt(std::make_shared<common_prompt_checkpoint>(), ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                if (marke) {
+                    fle_marken.abmelden();
+                    fle_marken.holen(n_state, fle_ckpt::marken_max); // now, and not in the middle of the first prompt
+                }
+            }
+
+            // the last rows of a prompt and a few verification windows (3 drafts), without a MoE cache only: its hot set and its profile stay as loaded
+            if (ours && ok && has_mtp && !has_moe_cache && pos + 32 <= n_max && !fle_is_interrupted()) {
+                const int32_t n_tok = std::min(4, common_speculative_n_max(&params_base.speculative) + 1);
+
+                ok = read_rows(4, 1);
+                for (; ok && n_tok > 1 && n_win < 4; ++n_win) {
+                    ok = read_rows(n_tok, n_tok);
+                    llama_memory_seq_rm(mem_tgt, 0, pos, -1); // as after an acceptance: nothing to remove, the window is committed
+                }
+            }
+        } catch (const std::exception & err) {
+            SRV_WRN("FLE_PROMPT_WARM: %s\n", err.what());
+            ok = false;
+        }
+
+        fle_kopie.warten();
+
+        llama_synchronize(ctx_tgt);
+        llama_memory_clear(mem_tgt, true);
+        llama_perf_context_reset(ctx_tgt);
+
+        if (ctx_dft != nullptr) {
+            llama_synchronize(ctx_dft);
+            if (mem_dft != nullptr && mem_dft != mem_tgt) {
+                llama_memory_clear(mem_dft, true);
+            }
+            llama_perf_context_reset(ctx_dft);
+        }
+
+        common_speculative_set_state(spec.get(), 0, state_spec);
+
+        if (!ok) {
+            SRV_WRN("FLE_PROMPT_WARM: the warm-up prompt failed after %d tokens, the first request starts cold\n", pos);
+        } else if (!ours) {
+            SRV_INF("%s", "FLE_PROMPT_WARM: Basalt does not read the prompts of this model, no warm-up\n");
+        } else {
+            SRV_INF("FLE_PROMPT_WARM: prompt path warmed with %d tokens (%d decode windows) in %.0f ms\n", pos, n_win, t_ms());
+        }
     }
 
     // unlike load_model(), this is only called once during initialization
@@ -2802,9 +3025,98 @@ private:
         return true;
     }
 
+    // FLE_PROMPT_SCHNITTFREI: where the batch of this prompt ends that starts at `start`, with the checkpoints of the plan inside it; 0 = cut it as always
+    int32_t fle_marken_planen(server_slot & slot, int32_t start, int32_t n_batch, int32_t n_ubatch, int64_t pg) {
+        const int32_t n_total = slot.task->n_tokens();
+        n_batch = std::min(n_batch, n_ubatch); // one ubatch: the short rest of a longer batch may go through the decode windows, which save no states
+        size_t n_state = 0, n_zeile = 0;
+        if (fle_marken_aus || std::min(n_batch, n_total - start) < fle_ckpt::schnittfrei_min || slot.need_embd() || fle_prompt_slot() != &slot ||
+                llama_fle_marken_bereit(ctx_tgt, slot.id, start, &n_state, &n_zeile) <= 0) {
+            return 0;
+        }
+        // the draft's part of a checkpoint is the h row before it, read from the target's rows of the batch
+        std::vector<uint8_t> st;
+        if (spec && common_speculative_get_state(spec.get(), slot.id, st) && st.size() != n_zeile) {
+            return 0;
+        }
+        if (slot.fle_plan_ab < 0) {
+            slot.fle_plan = fle_ckpt::schnittplan(slot.task->params.message_spans, start, n_total, n_batch, n_ubatch, pg,
+                    slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back()->n_tokens, params_base.checkpoint_min_step);
+            slot.fle_plan_ab = start;
+        }
+        const int32_t ende = fle_ckpt::schnittfrei_ende(slot.fle_plan, start, n_total, n_batch);
+        std::vector<fle_ckpt::schnitt> hier;
+        for (const auto & s : slot.fle_plan) {
+            if (s.pos > start && s.pos <= ende) {
+                hier.push_back(s);
+            }
+        }
+        if (ende > 0 && !hier.empty()) {
+            if (fle_marken.holen(n_state, (int) hier.size()) < (int) hier.size()) {
+                return 0; // no page-locked memory
+            }
+            fle_marken.anmelden(ctx_tgt, slot.id, hier);
+        }
+        return ende;
+    }
+
+    // after a decode (and the draft context's part of it): the checkpoints whose states were saved in it
+    void fle_marken_ernten(bool batch_zu_ende) {
+        server_slot * slot = nullptr;
+        for (auto & s : slots) {
+            slot = s.is_processing() && s.fle_plan_ab >= 0 ? &s : slot;
+        }
+        for (size_t i = 0; i < fle_marken.liste.size() && slot != nullptr && slot->task; ++i) {
+            if (fle_marken.fertig[i]) {
+                continue;
+            }
+            const auto & s = fle_marken.liste[i];
+            if (llama_fle_marke(ctx_tgt, (int32_t) i) > 0) {
+                create_checkpoint(*slot, slot->prompt.n_tokens() - s.pos, s.pos - 1, s.pos - 1, s.pin, (int) i);
+                fle_marken.fertig[i] = true;
+            } else if (batch_zu_ende) {
+                SLT_WRN(*slot, "FLE_PROMPT_SCHNITTFREI: no context checkpoint at n_tokens = %d, Basalt left these rows to FLE\n", s.pos);
+            }
+        }
+        if (batch_zu_ende) {
+            fle_marken.abmelden();
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool fle_pin = false) {
+    // fle_marke >= 0: the state is that entry of fle_marken, saved inside the batch that was just decoded, and not the one the contexts are in
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool fle_pin = false, int fle_marke = -1) {
+        uint8_t fle_dft[256];
+        size_t  fle_n_dft = 0;
+        if (fle_marke >= 0 && ctx_dft) {
+            fle_n_dft = llama_fle_state_small(ctx_dft, slot.id, (llama_pos) (slot.prompt.n_tokens() - n_tokens_cur), fle_dft, sizeof(fle_dft));
+            if (fle_n_dft == 0 || fle_n_dft != llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                fle_marken_aus = true;
+                SLT_WRN(slot, "%s", "FLE_PROMPT_SCHNITTFREI: the draft context has a state of its own, no checkpoints inside a batch: prompts are cut again\n");
+                return;
+            }
+        }
+
         const int id_task = slot.task->id;
+
+        // FLE_CKPT_PIN: right after a restore the slot stands on that very checkpoint, do not copy it again
+        if (fle_ckpt::pin_an()) {
+            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+            for (const auto & it : slot.prompt.checkpoints) {
+                if (it->n_tokens == n_tokens_new && it->pos_min == pos_min && it->pos_max == pos_max && (it->fle_pinned || !fle_pin)) {
+                    SLT_TRC(slot, "keeping the context checkpoint at n_tokens = %" PRId64 "\n", n_tokens_new);
+                    return;
+                }
+            }
+        }
+
+        if (fle_ckpt::zeit_an()) { // the wait for the last decode is not part of the checkpoint
+            llama_synchronize(ctx_tgt);
+            if (ctx_dft) {
+                llama_synchronize(ctx_dft);
+            }
+        }
+        const int64_t t_fle_start = ggml_time_us();
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -2862,10 +3174,25 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (fle_marke >= 0) {
+            fle_marken.uebernehmen(ckpt, fle_marke);
+            cur.data_dft.assign(fle_dft, fle_dft + fle_n_dft);
+            // the draft's speculative state is the h row of the last token before the checkpoint
+            if (spec && common_speculative_get_state(spec.get(), slot.id, cur.data_spec) && !cur.data_spec.empty()) {
+                const int64_t zeile = cur.n_tokens - 1 - batch.view.tokens[0].pos[0];
+                GGML_ASSERT(zeile >= 0 && zeile < batch.view.size() && cur.data_spec.size() % sizeof(float) == 0);
+                if (!llama_get_embeddings_nextn_rows(ctx_tgt, zeile, 1, (float *) cur.data_spec.data())) {
+                    GGML_ABORT("FLE_PROMPT_SCHNITTFREI: the h row of a checkpoint is not there\n");
+                }
+            }
+        } else {
+        if (!fle_kopie.update_tgt(ckpt, ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         if (cur.fle_pinned) {
             SLT_INF(slot, "FLE_CKPT_PRAEFIX: pinned prefix checkpoint (n_tokens = %" PRId64 ", size = %.3f MiB)\n", cur.n_tokens, (float) cur.size() / 1024 / 1024);
@@ -2873,6 +3200,10 @@ private:
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
         metrics.n_ckpt_created++;
+
+        slot.fle_pz.n_ckpt++;
+        slot.fle_pz.bytes   += cur.size();
+        slot.fle_pz.us_ckpt += ggml_time_us() - t_fle_start;
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -3343,6 +3674,8 @@ private:
                     }
 
                     size_t nwrite_ckpt = 0;
+                    fle_kopie.warten(); // the last checkpoint is complete
+                    fle_marken.warten();
                     if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
@@ -3929,6 +4262,7 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        fle_marken.abmelden(); // (left over when a decode failed)
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
@@ -3986,7 +4320,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // FLE: without images the prompt is the token list itself, no copy per draft (it only changes after common_speculative_draft())
+                        const bool fle_direkt = !fle_ckpt::spec_prompt_kopie() && !slot.prompt.tokens.has_media();
+                        if (!fle_direkt) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3995,7 +4333,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ fle_direkt ? &slot.prompt.tokens.get_tokens_raw() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -4020,7 +4358,7 @@ private:
                         g_fle_rz.entwurf += ggml_time_us() - fle_te;
                     }
                 }
-            });
+            }, &fle_us_entwurf);
         }
 
         // make checkpoints if needed
@@ -4123,6 +4461,9 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+                        slot.fle_pz = {};
+                        slot.fle_plan.clear();
+                        slot.fle_plan_ab = -1;
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4371,6 +4712,9 @@ private:
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
+                                    fle_kopie.warten(); // the last checkpoint is complete
+                                    fle_marken.warten();
+
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
@@ -4450,6 +4794,8 @@ private:
                     // note: the prompt timing is advanced in post_decode(), so it does not cover
                     //       the tokens added to the batch below
                     slot.print_timings_pp();
+
+                    const int64_t t_fle_batch = ggml_time_us();
 
                     // truncate any tokens that are beyond n_past for this slot
                     const llama_pos p0 = slot.prompt.tokens.pos_next();
@@ -4561,7 +4907,15 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
                     const int64_t fle_pg = fle_ckpt::praefix_grenze(spans, slot.task->n_tokens(), slot.prompt.checkpoints); // FLE_CKPT_PRAEFIX, -1 = off
 
+                    // FLE_PROMPT_CUTS: fewer cuts when Basalt reads the prompt (server-fle-ckpt.h), 0 = off
+                    const int     fle_cuts  = do_checkpoint && fle_ckpt::basalt_prompt() ? fle_ckpt::schnitte() : 0;
+                    const int32_t fle_start = slot.prompt.n_tokens();
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                    // FLE_PROMPT_SCHNITTFREI: > 0 = this batch goes on to that token, the checkpoints on the way are saved inside it
+                    const int32_t fle_ende = fle_cuts > 0 && fle_ckpt::schnittfrei() > 0 && n_tokens_prev == 0 && batch.size() == 0 && !has_mtmd && !wait_shared && alora_scale <= 0.0f
+                            ? fle_marken_planen(slot, fle_start, n_batch, n_ubatch, fle_pg) : 0;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
@@ -4605,12 +4959,24 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (fle_ende > 0) {
+                            if (slot.prompt.n_tokens() >= fle_ende) {
+                                break;
+                            }
+                            continue;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && (spans.is_user_start(slot.prompt.n_tokens()) || (int64_t) slot.prompt.n_tokens() == fle_pg)) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || (int64_t) pos == fle_pg || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (fle_cuts > 0) {
+                                const bool is_first = std::none_of(spans.spans.begin(), spans.spans.end(), [&](const auto & s) { return s.role == COMMON_CHAT_ROLE_USER && (int32_t) s.pos < pos; });
+                                if ((int64_t) pos == fle_pg || ((pos == last_user_pos || is_first) && pos >= fle_ckpt::schnitt_min(fle_cuts))) {
+                                    break;
+                                }
+                            } else if (pos == last_user_pos || (int64_t) pos == fle_pg || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -4628,6 +4994,12 @@ private:
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
+                                    if (fle_cuts > 0) {
+                                        const auto pos = slot.prompt.n_tokens();
+                                        should_break = offset == 4
+                                            ? fle_start == 0 || has_mtmd || pos - fle_start > fle_ckpt::schnitt_rest
+                                            : pos > last_user_pos;
+                                    }
                                     break;
                                 }
                             }
@@ -4641,6 +5013,8 @@ private:
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+
+                    slot.fle_pz.n_batch += n_tokens_cur > 0 ? 1 : 0;
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
@@ -4665,11 +5039,15 @@ private:
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
 
+                        slot.fle_pz.n_last = n_tokens_cur;
+                        slot.fle_pz.t_last = t_fle_batch;
+
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end && !is_fle_pg) {
+                        // FLE_PROMPT_CUTS: they take the place of those at user messages (min step below)
+                        if (!is_user_start && !near_prompt_end && !is_fle_pg && fle_cuts == 0) {
                             do_checkpoint = false;
                         }
                     }
@@ -4689,8 +5067,17 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end || is_fle_pg ||
+                            is_last_user_message || near_prompt_end || is_fle_pg || (fle_cuts > 0 && is_user_start) ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    // FLE_PROMPT_SCHNITTFREI: the plan says whether a cut would have been here, and the checkpoint may exist since the last batch
+                    if (slot.fle_plan_ab >= 0) {
+                        if (fle_ende > 0) {
+                            do_checkpoint = pos_min >= 0 && std::any_of(slot.fle_plan.begin(), slot.fle_plan.end(), [&](const auto & s) { return s.pos == n_tokens_start; });
+                        }
+                        do_checkpoint = do_checkpoint && std::none_of(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [&](const auto & c) {
+                            return c->id_task == slot.task->id && c->n_tokens == n_tokens_start;
+                        });
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
@@ -4768,6 +5155,24 @@ private:
         return true;
     }
 
+    // the only active slot, if it is in the middle of reading a plain text prompt (index = position), else nullptr
+    const server_slot * fle_prompt_slot() const {
+        const server_slot * s = nullptr;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            if (s != nullptr) {
+                return nullptr;
+            }
+            s = &slot;
+        }
+        if (s == nullptr || s->state != SLOT_STATE_PROCESSING_PROMPT || !s->task || s->task->type != SERVER_TASK_TYPE_COMPLETION || s->task->tokens.has_media()) {
+            return nullptr;
+        }
+        return s;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4801,15 +5206,52 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // FLE_PROMPT_BATCH_VORAUS: the next prompt batch and the draft context's batch, built beside the device
+        if (batch.view.size() >= 256 && fle_ckpt::basalt_prompt()) {
+            const server_slot * s = (fle_ckpt::batch_voraus() & 1) != 0 && off + batch.view.size() == batch.size() ? fle_prompt_slot() : nullptr;
+            if (s != nullptr) {
+                const auto &  alle  = s->task->tokens.get_tokens_raw();
+                const int32_t start = s->prompt.n_tokens();
+                const int32_t n_b   = llama_n_batch(ctx_tgt);
+                if (start < (int32_t) alle.size() && s->prompt.tokens.pos_next() == start) {
+                    const auto & spans = s->task->params.message_spans;
+                    const bool   ckpt  = params_base.n_ctx_checkpoints > 0 && (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
+                    const int64_t pg   = fle_ckpt::praefix_grenze(spans, (int64_t) alle.size(), s->prompt.checkpoints);
+                    batch.voraus(std::vector<llama_token>(alle.begin() + start, alle.begin() + std::min<size_t>(alle.size(), (size_t) start + n_b)), s->id, start,
+                            [spans = spans, start, n_total = (int32_t) alle.size(), n_b, n_ub = (int32_t) llama_n_ubatch(ctx_tgt), pg, ckpt,
+                                    ende = s->fle_plan_ab >= 0 ? fle_ckpt::schnittfrei_ende(s->fle_plan, start, (int32_t) alle.size(), std::min(n_b, (int32_t) llama_n_ubatch(ctx_tgt))) : 0] {
+                                return ende > 0 ? ende - start : fle_ckpt::naechster_schnitt(spans, start, n_total, n_b, n_ub, pg, ckpt);
+                            }, (int32_t) alle.size());
+                }
+            }
+            if ((fle_ckpt::batch_voraus() & 2) != 0) {
+                common_speculative_vorab(spec.get(), &batch.view);
+            }
+        }
+
+        // FLE_BASALT_PROMPT_VORAUS: tell the library how the prompt goes on
+        if (batch.view.size() >= 256 && fle_ckpt::basalt_prompt()) {
+            const server_slot * s = fle_prompt_slot();
+            if (s != nullptr && s->id == 0) {
+                const auto & t = s->task->tokens.get_tokens_raw();
+                llama_fle_prompt_next(ctx_tgt, t.data(), (int32_t) t.size());
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
-        });
+        }, batch.view.size() <= 64 ? &fle_us_fenster : nullptr);
+
+        if (ret != 0) {
+            common_speculative_vorab(spec.get(), nullptr); // the view is about to change
+        }
 
         if (ret != 0) {
             {
@@ -4862,6 +5304,14 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+
+            if (fle_ckpt::zeit_an()) {
+                for (auto & slot : slots) {
+                    if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                        slot.fle_pz.t_dec = ggml_time_us();
+                    }
+                }
+            }
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -4871,7 +5321,7 @@ private:
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
-            });
+            }, batch.view.size() <= 64 ? &fle_us_nachhol : nullptr);
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -4879,6 +5329,10 @@ private:
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
             }
+        }
+
+        if (!fle_marken.liste.empty()) {
+            fle_marken_ernten(off + batch.view.size() >= batch.size());
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
@@ -5004,6 +5458,13 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+
+                if (fle_ckpt::zeit_an() && slot.fle_pz.t_last > 0) {
+                    const auto & pz = slot.fle_pz;
+                    SLT_INF(slot, "fle-zeit prompt: %d batches, %d checkpoints in %.2f ms (%.1f MiB), last batch (%d rows) started %.2f ms and decoded %.2f ms before the first token\n",
+                            pz.n_batch, pz.n_ckpt, pz.us_ckpt / 1000.0, pz.bytes / 1024.0 / 1024.0, pz.n_last,
+                            (t_now - pz.t_last) / 1000.0, (t_now - pz.t_dec) / 1000.0);
+                }
             }
 
             slot.stats.update_gen_last();
@@ -5054,7 +5515,11 @@ private:
                     fle_t0 = ggml_time_us();
                     g_fle_rz.warten += fle_t0 - fle_tw;
                 }
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // FLE: the copy serves the restore below, for contexts that cannot take back a part of the draft (use_ckpt_tgt); the others never read it (12 us a round).  FLE_SPEC_KLON=1: always
+                static const bool fle_klon = [] { const char * v = getenv("FLE_SPEC_KLON"); return v != nullptr && atoi(v) != 0; }();
+                const bool klon = fle_klon || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                  (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(klon ? common_sampler_clone(slot.smpl.get()) : nullptr);
                 const int64_t fle_t1 = g_fle_rz.an ? ggml_time_us() : 0;
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);

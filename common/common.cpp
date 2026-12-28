@@ -1722,7 +1722,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // a draft head of its own (-md) does the drafting: the MTP layer inside the main model's file would lie on the device unused (Tess: 470 to 596 MiB).
+    // The draft model itself sets load_mtp (common_base_params_to_speculative, common_speculative_init_result).  FLE_MTP_BEIDE=1: both, as before
+    static const bool beide = [] { const char * e = std::getenv("FLE_MTP_BEIDE"); return e != nullptr && std::atoi(e) != 0; }();
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp || (spec_mtp && (beide || !params.speculative.has_dft()));
 
     return mparams;
 }

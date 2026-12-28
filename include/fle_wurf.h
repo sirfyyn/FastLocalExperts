@@ -10,7 +10,24 @@
 #else
 #define FLE_WURF_HD
 #endif
+#define FLE_WURF_OHNE 0xffffffffffffffffull   // as the seed of a chain: no noise (temperature 0; request seeds have 32 bits), the draft is the plain argmax
 #define FLE_WURF_FEAT 5   // per draft: log q(draft), max log q, entropy, margin of the draw (<= 10), log(1 - q(draft))
+
+// FLE_BASALT_FRUEH: what the drafter knows about this round before its chain runs (common/speculative.cpp to src/fle-basalt-shadow.cpp, llama_fle_frueh)
+struct fle_frueh_req {
+    int32_t         pos0;        // position of the sampled token = first row of the next window
+    int32_t         id_last;     // the sampled token
+    int32_t         n_vor;       // tokens in vor
+    int32_t         vor[16];     // the text's last n_vor tokens before id_last, oldest first (more than an n-gram, or the whole text)
+    int32_t         art;         // the target's sampler: 1 = draws with the noise below, 2 = takes the largest logit, 0 = not foreseen
+    int32_t         top_k;
+    float           top_p, temp;
+    uint64_t        seed, n;     // the noise: index of the token drawn from the window's first row
+    const float *   h0;          // [8192] the target's h row in front of id_last
+    // the drafts the round will use, out of the chain's n drafts tok and their numbers feat: writes them to out[8], returns how many (0 = none, or not foreseen)
+    int32_t      (* plan)(void * user, const int32_t * tok, const float * feat, int32_t n, int32_t * out);
+    void *          user;
+};
 
 FLE_WURF_HD static inline uint64_t fle_wurf_mix(uint64_t z) {   // splitmix64 finalizer
     z += 0x9e3779b97f4a7c15ull;

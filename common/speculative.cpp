@@ -24,7 +24,9 @@
 #include <random>
 #include <cinttypes>
 #include <memory>
+#include <system_error>
 #include <thread>
+#include <unordered_map>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -318,6 +320,9 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    // (optional) see common_speculative_vorab()
+    virtual void vorab(const common_batch * /*batch*/) {}
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -2166,38 +2171,127 @@ struct fle_wurf_regel {
     float inv_td = 1.0f / 0.7f, schwelle = 0.0f, vorab = 0.0f;   // "vorab <v>": below it the next draft is not even computed
     bool  halt = false;   // FLE_WURF_HALT=1: the chain on the device ends early
     std::vector<std::array<float, FLE_WURF_FEAT + 1>> w;
-    fle_wurf_regel() {
+
+    // the rule the draft head carries in its own file (metadata fle.wurf.regel and fle.wurf.regel_t0, written by tools/nvfp4-quant/head_rule.py), in the format of FLE_WURF_REGEL:
+    // a rule is fitted to one head, so the two travel together.  FLE_WURF_REGEL / _T0 win over it, FLE_WURF_KOPFREGEL=0 leaves it out
+    static std::string & kopf(bool t0) { static std::string t[2]; return t[t0 ? 1 : 0]; }
+
+    // "vorab <v>", (sampling only) "td <T_d>" and "schwelle <s>", and six weights a step; true: at least one step, which then replaces w
+    bool lies(std::istream & f, bool t0, bool vorab_fest) {
+        std::vector<std::array<float, FLE_WURF_FEAT + 1>> neu;
+        float td = 0.0f, s = -1.0f, v = -1.0f;
+        std::string z, wort;
+        while (std::getline(f, z)) {
+            std::istringstream i(z);
+            float x;
+            if (z.rfind("td ", 0) == 0)       { if (i >> wort >> x) { td = x; } continue; }
+            if (z.rfind("schwelle ", 0) == 0) { if (i >> wort >> x) { s = x; } continue; }
+            if (z.rfind("vorab ", 0) == 0)    { if (i >> wort >> x) { v = x; } continue; }
+            std::array<float, FLE_WURF_FEAT + 1> r;
+            bool ok = true;
+            for (auto & y : r) { ok = ok && (bool) (i >> y); }
+            if (ok) { neu.push_back(r); }
+        }
+        if (neu.empty()) { return false; }
+        w = neu;
+        if (!t0 && td > 0.0f) { inv_td = 1.0f / td; }
+        if (!t0 && s >= 0.0f) { schwelle = s; }
+        if (v >= 0.0f && !vorab_fest) { vorab = v; }
+        return true;
+    }
+
+    // at the start, before the first draft: the rules of this head (and no longer those of a head loaded before it)
+    static void aus_kopf(const llama_model * m) {
+        const char * k = std::getenv("FLE_WURF_KOPFREGEL");
+        for (const bool t0 : {false, true}) {
+            const char * key = t0 ? "fle.wurf.regel_t0" : "fle.wurf.regel";
+            std::string & t = kopf(t0);
+            t.clear();
+            platz(t0).reset();
+            char probe[1];
+            const int32_t n = k != nullptr && *k == '0' ? -1 : llama_model_meta_val_str(m, key, probe, sizeof(probe));
+            if (n > 0) {
+                t.resize((size_t) n + 1);
+                llama_model_meta_val_str(m, key, &t[0], t.size());
+                t.resize((size_t) n);
+            }
+        }
+        const char * an = std::getenv("FLE_WURF");
+        if (an != nullptr && *an != '0') {   // both now: the log shows at the start which rule runs
+            hol(false);
+            hol(true);
+        }
+    }
+
+    explicit fle_wurf_regel(bool t0 = false) {
+        if (t0) {   // temperature 0: no noise, own weights (25.12.2026, fitted on the greedy rounds of recorded agent traffic); FLE_WURF_HALT_T0=0: fixed drafts of 3 as before
+            const char * h = std::getenv("FLE_WURF_HALT");
+            const char * z = std::getenv("FLE_WURF_HALT_T0");
+            const char * v = std::getenv("FLE_WURF_VORAB_T0");
+            inv_td = 1.0f; vorab = v != nullptr ? (float) std::atof(v) : 0.560f;
+            w = {{{ 0.978725f, 0.978725f, -0.044285f, 0.0f, -0.791589f, 1.210524f }}, {{ -0.235347f, -0.235347f, -1.053989f, 0.0f, -0.693700f, 1.140252f }},
+                 {{ 0.399635f, 0.399635f, -0.569447f, 0.0f, -0.808992f, 0.756028f }}, {{ 0.328230f, 0.328230f, -0.278946f, 0.0f, -0.681673f, 0.237411f }},
+                 {{ 0.251839f, 0.251839f, -0.180140f, 0.0f, -0.777118f, -0.072056f }}};
+            const char * woher = "built-in rule";
+            bool da = false;
+            if (const char * p = std::getenv("FLE_WURF_REGEL_T0")) {   // "vorab <v>" and six weights per step, as in FLE_WURF_REGEL
+                std::ifstream f(p);
+                da = lies(f, true, v != nullptr);
+                if (da) { woher = p; } else { LOG_WRN("[fle-wurf] FLE_WURF_REGEL_T0: no rule in %s\n", p); }
+            }
+            if (!da && !kopf(true).empty()) {
+                std::istringstream f(kopf(true));
+                if (lies(f, true, v != nullptr)) { woher = "the draft head's own rule"; } else { LOG_WRN("[fle-wurf] the draft head's fle.wurf.regel_t0 holds no rule\n"); }
+            }
+            halt = h != nullptr && *h == '1' && !(z != nullptr && *z == '0');
+            LOG_INF("[fle-wurf] temperature 0: early stop of the chain %s, vorab %.3f, %zu steps (%s)\n", halt ? "on" : "off", vorab, w.size(), woher);
+            return;
+        }
         if (const char * t = std::getenv("FLE_WURF_TD")) {
             inv_td = 1.0f / std::max(0.05f, (float) std::atof(t));
         }
+        const char * woher = "no rule";
         if (const char * p = std::getenv("FLE_WURF_REGEL")) {
             std::ifstream f(p);
-            std::string z;
-            while (std::getline(f, z)) {
-                std::istringstream s(z);
-                if (z.rfind("td ", 0) == 0) { s >> z >> inv_td; inv_td = 1.0f / inv_td; continue; }
-                if (z.rfind("schwelle ", 0) == 0) { s >> z >> schwelle; continue; }
-                if (z.rfind("vorab ", 0) == 0) { s >> z >> vorab; continue; }
-                std::array<float, FLE_WURF_FEAT + 1> r;
-                bool ok = true;
-                for (auto & x : r) { ok = ok && (bool) (s >> x); }
-                if (ok) { w.push_back(r); }
-            }
+            if (lies(f, false, false)) { woher = p; } else { LOG_WRN("[fle-wurf] FLE_WURF_REGEL: no rule in %s\n", p); }
         }
         const char * h = std::getenv("FLE_WURF_HALT");
+        if (h != nullptr && *h == '1' && w.empty() && !kopf(false).empty()) {
+            std::istringstream f(kopf(false));
+            if (lies(f, false, false)) { woher = "the draft head's own rule"; } else { LOG_WRN("[fle-wurf] the draft head's fle.wurf.regel holds no rule\n"); }
+        }
         if (h != nullptr && *h == '1' && w.empty()) {   // built-in rule (22.12.2026, fitted on recorded rounds of mixed texts, checked on a separate agent set); FLE_WURF_REGEL replaces it
             schwelle = 0.180f; vorab = 0.480f;
+            woher = "built-in rule";
+            const char * neu = std::getenv("FLE_WURF_REGEL22");
+            if (neu == nullptr || *neu != '0') {   // 26.12.2026: seven steps, fitted to the head's states on 140 check texts with the words of the context, thresholds for tonight's round cost
+                schwelle = 0.180f; vorab = 0.520f;
+                w = {{{ 0.229300f, -1.703855f, -1.291152f, 0.529084f, 0.029098f, 0.857498f }},
+                     {{ 0.249955f, -1.549524f, -1.115466f, 0.436754f, -0.045190f, 0.433696f }},
+                     {{ 0.239760f, -1.377755f, -1.005760f, 0.339018f, -0.146527f, 0.294498f }},
+                     {{ 0.198586f, -0.848173f, -0.753521f, 0.311392f, -0.183259f, 0.117519f }},
+                     {{ 0.268981f, -0.553268f, -0.503665f, 0.223853f, -0.273403f, -0.002856f }},
+                     {{ 0.248226f, -0.325557f, -0.409438f, 0.189049f, -0.293158f, -0.033320f }},
+                     {{ 0.363313f, -0.328101f, -0.316645f, 0.137550f, -0.324417f, -0.057711f }}};
+            } else
             w = {{{ 0.212369f, -1.711746f, -1.522841f, 0.431078f,  0.016709f, 0.894682f }}, {{ 0.292026f, -1.274837f, -1.162730f, 0.377941f, -0.131003f, 0.701538f }},
                  {{ 0.270309f, -0.839706f, -0.848142f, 0.299156f, -0.297579f, 0.441069f }}, {{ 0.273832f, -0.898634f, -0.791776f, 0.280366f, -0.454142f, 0.221289f }},
                  {{ 0.444398f, -0.573787f, -0.568228f, 0.265634f, -0.446626f, 0.181602f }}};
         }
         halt = h != nullptr && *h == '1' && !w.empty();
         LOG_INF("[fle-wurf] early stop of the chain %s, vorab %.3f\n", halt ? "on" : "off", vorab);
-        LOG_INF("[fle-wurf] draft draws with the target's noise: T_d %.2f, stop threshold %.3f, %zu steps in the rule\n", 1.0f / inv_td, schwelle, w.size());
+        LOG_INF("[fle-wurf] draft draws with the target's noise: T_d %.2f, stop threshold %.3f, %zu steps in the rule (%s)\n", 1.0f / inv_td, schwelle, w.size(), woher);
     }
-    static const fle_wurf_regel & hol() { static const fle_wurf_regel r; return r; }
-    static int32_t weiter(const float * feat, int32_t k) {   // k drafts drawn: compute another one?
-        const auto & r = hol();
+    static std::unique_ptr<fle_wurf_regel> & platz(bool t0) { static std::unique_ptr<fle_wurf_regel> p[2]; return p[t0 ? 1 : 0]; }
+    static const fle_wurf_regel & hol(bool t0 = false) {   // made by aus_kopf() or on the first draft call, both on the thread that drafts
+        auto & p = platz(t0);
+        if (!p) { p.reset(new fle_wurf_regel(t0)); }
+        return *p;
+    }
+    static int32_t weiter(const float * feat, int32_t k) { return hol().reicht(feat, k); }   // k drafts drawn: compute another one?
+    static int32_t weiter_t0(const float * feat, int32_t k) { return hol(true).reicht(feat, k); }
+    int32_t reicht(const float * feat, int32_t k) const {
+        const auto & r = *this;
         float p = 1.0f;
         for (int32_t j = 0; j < k; ++j) { p *= r.p_treffer(feat, j); }
         return p >= std::max(r.schwelle, r.vorab);
@@ -2228,8 +2322,235 @@ struct fle_wurf_regel {
     }
 };
 
+// FLE_KONTEXT_KOPIE: what followed the last place in the context that ends with the same tokens as the text now. Agent traffic repeats itself: file contents, names, JSON keys.
+// The head's first draft confirms the place; then the copied tokens replace the rest of its chain, which is not computed.
+struct fle_kontext_kopie {
+    static int art() {   // 0 off, 1 on, 2 count only
+        static const int n = [] { const char * e = std::getenv("FLE_KONTEXT_KOPIE"); return e != nullptr ? std::max(0, std::min(2, std::atoi(e))) : 0; }();
+        return n;
+    }
+    static int32_t n_min() {
+        static const int32_t n = [] { const char * e = std::getenv("FLE_KONTEXT_KOPIE_MIN"); return e != nullptr ? std::max(2, std::min(64, std::atoi(e))) : 8; }();
+        return n;
+    }
+
+    llama_tokens s;                                  // the text: prompt, accepted tokens, the sampled token
+    std::unordered_map<uint64_t, int32_t> letzte;    // hash of n_min tokens -> the index after their last occurrence
+    std::vector<int32_t> davor;                      // [index after the tokens] the occurrence before it, -1 = none
+
+    llama_tokens kopie;                              // proposal of this round
+    size_t       laenge_alt = 0;                     // length of s when it was made, 0 = no open proposal
+    bool         bestaetigt = false;
+
+    uint64_t n_runden = 0, n_treffer = 0, n_best = 0, n_richtig = 0, n_real = 0;
+
+    // appends the new tokens; a text that does not continue the old one starts over
+    void nachfuehren(const llama_tokens & prompt, llama_token id_last) {
+        const size_t n_alt = s.size();
+        if (n_alt > prompt.size() + 1 || !std::equal(s.begin(), s.begin() + std::min(n_alt, prompt.size()), prompt.begin()) ||
+                (n_alt == prompt.size() + 1 && s.back() != id_last)) {
+            s.clear();
+            letzte.clear();
+            davor.clear();
+            laenge_alt = 0;
+        }
+        for (size_t i = s.size(); i < prompt.size() + 1; ++i) {
+            s.push_back(i < prompt.size() ? prompt[i] : id_last);
+            davor.resize(s.size() + 1, -1);
+            if ((int32_t) s.size() >= n_min()) {
+                uint64_t h = 1469598103934665603ull;
+                for (size_t j = s.size() - n_min(); j < s.size(); ++j) {
+                    h = (h ^ (uint64_t) (uint32_t) s[j]) * 1099511628211ull;
+                }
+                const auto r = letzte.emplace(h, (int32_t) s.size());
+                if (!r.second) {
+                    davor[s.size()] = r.first->second;
+                    r.first->second = (int32_t) s.size();
+                }
+            }
+        }
+        if (laenge_alt > 0) {   // how the last proposal went
+            n_real += s.size() - laenge_alt;
+            for (size_t t = 0; bestaetigt && t < kopie.size() && laenge_alt + t < s.size() && kopie[t] == s[laenge_alt + t]; ++t) {
+                ++n_richtig;
+            }
+            laenge_alt = 0;
+        }
+    }
+
+    // up to n_max tokens after the longest (of the last 8) matching places, the latest one when equal; empty = no place
+    const llama_tokens & suche(int32_t n_max) {
+        ++n_runden;
+        kopie.clear();
+        bestaetigt = false;
+        const int32_t n = (int32_t) s.size();
+        int32_t best = -1, best_len = 0;
+        int32_t j = n >= n_min() ? davor[n] : -1;
+        for (int k = 0; k < 8 && j > 0; ++k, j = davor[j]) {
+            int32_t len = 0;
+            while (len < 64 && len < j && s[j - 1 - len] == s[n - 1 - len]) {
+                ++len;
+            }
+            if (len >= n_min() && len > best_len) {
+                best = j;
+                best_len = len;
+            }
+        }
+        if (best < 0) {
+            return kopie;
+        }
+        ++n_treffer;
+        for (int32_t t = 0; t < n_max; ++t) {
+            kopie.push_back(s[best + t % (n - best)]);   // a repetition shorter than the draft goes on repeating
+        }
+        laenge_alt = s.size();
+        return kopie;
+    }
+
+    void bericht() const {
+        if (n_runden > 0) {
+            LOG_INF("[fle-kontext-kopie] %s: %llu drafts, %llu with a match of at least %d tokens (%.1f %%), %llu confirmed by the head; after those places the text went on with "
+                    "%.2f of the copied tokens, the rounds with a match brought %.2f tokens\n", art() == 1 ? "on" : "counted only", (unsigned long long) n_runden,
+                    (unsigned long long) n_treffer, n_min(), 100.0 * (double) n_treffer / (double) n_runden, (unsigned long long) n_best,
+                    n_best > 0 ? (double) n_richtig / (double) n_best : 0.0, n_treffer > 0 ? (double) n_real / (double) n_treffer : 0.0);
+        }
+    }
+
+    // the chain on the device asks after every draft: it ends after the first one when that is the first copied token
+    inline static llama_token ziel = LLAMA_TOKEN_NULL;
+    inline static int32_t (*regel)(const float *, int32_t) = nullptr;
+    static int32_t weiter(const float * feat, int32_t k) {
+        if (k == 1 && ziel >= 0 && ((const int32_t *) feat)[-16] == ziel) {   // the drafts stand 16 words before the numbers of the stop rule (fle_basalt.h)
+            return 0;
+        }
+        return regel != nullptr ? regel(feat, k) : 1;
+    }
+};
+
+// FLE_RUNDEN_TAFEL=1: what a round costs by its number of drafts.  The draft call by the drafts computed; the time from its end to the next draft call (window, acceptance,
+// catch-up, everything the host does) by the drafts checked.  A fit through both gives the numbers the stop rule is made for.
+struct fle_runden_tafel {
+    static bool an() {
+        static const bool n = [] { const char * e = std::getenv("FLE_RUNDEN_TAFEL"); return e != nullptr && *e == '1'; }();
+        return n;
+    }
+    struct zelle { uint64_t n = 0; double ms = 0.0, token = 0.0; };
+    std::array<zelle, 9> kette, rest;
+    int64_t t_an = 0, t_ab = 0;
+    size_t  n_alt = 0;
+    int32_t gerechnet = 0, geprueft = -1;
+
+    static void dazu(zelle & z, double ms, double token) { ++z.n; z.ms += ms; z.token += token; }
+    void beginn(size_t n_prompt) {
+        t_an = ggml_time_us();
+        const double ms = 1e-3 * (double) (t_an - t_ab);
+        if (geprueft >= 0 && n_prompt > n_alt && n_prompt - n_alt <= (size_t) geprueft + 1 && ms < 50.0) {   // the round after the last draft, same request
+            dazu(rest[(size_t) geprueft], ms, (double) (n_prompt - n_alt));
+        }
+        geprueft  = -1;
+        gerechnet = 0;
+    }
+    void ende(size_t n_prompt, size_t n_entwurf) {
+        t_ab     = ggml_time_us();
+        n_alt    = n_prompt;
+        geprueft = (int32_t) std::min<size_t>(n_entwurf, 8);
+        if (gerechnet > 0) { dazu(kette[(size_t) std::min(gerechnet, 8)], 1e-3 * (double) (t_ab - t_an), 0.0); }
+    }
+    static void gerade(const std::array<zelle, 9> & z, double & a, double & b) {   // least squares through the rounds
+        double n = 0, x = 0, y = 0, xx = 0, xy = 0;
+        for (size_t i = 0; i < z.size(); ++i) { const double k = (double) z[i].n; n += k; x += k * i; y += z[i].ms; xx += k * i * i; xy += i * z[i].ms; }
+        const double d = n * xx - x * x;
+        b = d > 0 ? (n * xy - x * y) / d : 0.0;
+        a = n > 0 ? (y - b * x) / n : 0.0;
+    }
+    void bericht() const {
+        double n = 0, ms = 0, tok = 0;
+        for (const auto & z : rest)  { n += (double) z.n; ms += z.ms; tok += z.token; }
+        for (const auto & z : kette) { ms += z.ms; }
+        if (n < 1) { return; }
+        for (size_t i = 0; i < rest.size(); ++i) {
+            if (rest[i].n + kette[i].n == 0) { continue; }
+            LOG_INF("[fle-runden] %zu drafts: checked in %llu rounds, window and host %.3f ms, %.2f tokens | computed in %llu chains, %.3f ms\n", i, (unsigned long long) rest[i].n,
+                    rest[i].n > 0 ? rest[i].ms / (double) rest[i].n : 0.0, rest[i].n > 0 ? rest[i].token / (double) rest[i].n : 0.0, (unsigned long long) kette[i].n,
+                    kette[i].n > 0 ? kette[i].ms / (double) kette[i].n : 0.0);
+        }
+        double a, b, c, d;
+        gerade(rest, a, b);
+        gerade(kette, c, d);
+        LOG_INF("[fle-runden] %.0f rounds, %.3f tokens and %.3f ms a round, %.1f tokens/s; fit: %.3f + %.3f a checked draft, chain %.3f + %.3f a computed draft: KOSTEN=%.3f,%.3f,%.3f\n",
+                n, tok / n, ms / n, 1e3 * tok / ms, a, b, c, d, a + c, b, d);
+    }
+};
+
+// FLE_PLE_ANSAGE: the n-gram rows of the next window, announced as soon as its tokens are known: neu == nullptr = the sampled token (before the draft is
+// computed), else the drafts. Returns at once while the rows come from RAM
+static void fle_ple_ansagen(const llama_context * ctx_tgt, const common_speculative_draft_params & dp, const llama_tokens * neu) {
+    if (dp.prompt == nullptr || !llama_fle_ple_kalt()) {
+        return;
+    }
+    constexpr size_t n_vor = 16, n_neu = 16; // n_vor: more than an n-gram
+    std::array<llama_token, n_vor + 1 + n_neu> t;
+    size_t n = 0;
+    for (size_t i = dp.prompt->size() - std::min(n_vor, dp.prompt->size()); i < dp.prompt->size(); ++i) {
+        t[n++] = (*dp.prompt)[i];
+    }
+    size_t n_alt = n;
+    t[n++] = dp.id_last;
+    if (neu != nullptr) {
+        n_alt = n;
+        for (size_t i = 0; i < std::min(n_neu, neu->size()); ++i) {
+            t[n++] = (*neu)[i];
+        }
+    }
+    llama_fle_ple_announce(ctx_tgt, t.data(), (int32_t) n_alt, (int32_t) (n - n_alt));
+}
+
+extern "C" LLAMA_API void llama_fle_frueh(const struct llama_context * ctx_tgt, const struct fle_frueh_req * req);   // FLE_BASALT_FRUEH (src/llama-context.cpp)
+
+// which drafts of the chain on the device the round takes
+struct fle_auswahl {
+    bool                t0    = false;   // the stop rule of temperature 0
+    fle_kontext_kopie * kk    = nullptr; // FLE_KONTEXT_KOPIE: this round's proposal
+    int32_t             n_max = 0;       // the server's limit, 0 = none
+    int32_t             n_min = 0;
+    int32_t             n_kette = 0;     // drafts asked for
+    int32_t             n_rs  = 0;       // drafts the target can take back without a checkpoint
+
+    bool bestaetigt(const int32_t * tok) const { return kk != nullptr && !kk->kopie.empty() && tok[0] == kk->kopie[0]; }   // the head agrees with the place in the context
+
+    int32_t nimm(const int32_t * tok, const float * feat, int32_t n, const llama_token ** q) const {
+        *q = tok;
+        int32_t n_nimm = fle_wurf_regel::hol(t0).laenge(feat, n);
+        if (bestaetigt(tok) && fle_kontext_kopie::art() == 1) {
+            *q     = kk->kopie.data();
+            n_nimm = (int32_t) kk->kopie.size();
+        }
+        if (!llama_fle_basalt_owns()) {
+            n_nimm = std::min(n_nimm, 3);
+        }
+        return n_max > 0 ? std::min(n_nimm, n_max) : n_nimm;
+    }
+
+    // fle_frueh_req::plan: the same answer before the drafter gives it
+    static int32_t plan(void * user, const int32_t * tok, const float * feat, int32_t n, int32_t * out) {
+        const auto & w = *(const fle_auswahl *) user;
+        if (n != w.n_kette && !(n > 0 && fle_wurf_regel::hol(w.t0).halt)) {
+            return 0;
+        }
+        const llama_token * q = nullptr;
+        const int32_t n_nimm = w.nimm(tok, feat, n, &q);
+        if (n_nimm < 1 || n_nimm > 7 || n_nimm < w.n_min || n_nimm > w.n_rs) {   // no draft, or one the server takes a checkpoint for first
+            return 0;
+        }
+        std::copy(q, q + n_nimm, out);
+        return n_nimm;
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<size_t> kontext_n;   // FLE_MTP_VOCAB_KONTEXT: context tokens of the sequence already handed to the shortlist
+    std::map<llama_seq_id, fle_kontext_kopie> kontext_k;   // FLE_KONTEXT_KOPIE
+    fle_runden_tafel tafel;                                // FLE_RUNDEN_TAFEL
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     common_batch batch;
@@ -2274,6 +2595,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // the catch-up batch of a prompt batch, built and rendered while the target decodes that batch (vorab(), only with dev_rows: the entries then name rows, not values)
+    common_batch         batch_vor;
+    std::thread          vor_th;
+    const common_batch * vor_von = nullptr; // the target batch it belongs to
+    bool                 vor_ok  = false;
+
+    void vor_warten() {
+        if (vor_th.joinable()) {
+            vor_th.join();
+        }
+    }
+
+    // the target batch as rows for the draft context: each token with the target's h row before it, the first one of a sequence with the pending row
+    // false: not a plain text batch
+    bool nachhol_batch(const common_batch & von, common_batch & nach) const {
+        std::vector<bool> gesehen(n_seq, false);
+        nach.clear();
+        for (int32_t k = 0; k < von.size(); ++k) {
+            const auto & t = von.tokens[k];
+            if (t.id == LLAMA_TOKEN_NULL || t.seq_id < 0 || t.seq_id >= (llama_seq_id) n_seq) {
+                return false;
+            }
+            const int32_t idx = nach.add(t.id, t.pos[0], t.seq_id, false);
+            nach.set_embd_state_row(idx, gesehen[t.seq_id] ? k - 1 : n_batch_tgt + t.seq_id);
+            gesehen[t.seq_id] = true;
+        }
+        return true;
+    }
+
+    void vorab(const common_batch * von) override {
+        vor_warten();
+        vor_von = nullptr;
+        if (von == nullptr || !dev_rows || von->size() <= 0 || von->size() > n_batch_tgt) {
+            return;
+        }
+        if (!batch_vor.batch) {
+            batch_vor = common_batch(params.ctx_dft);
+        }
+        vor_ok = false;
+        try {
+            vor_th = std::thread([this, von] {
+                vor_ok = nachhol_batch(*von, batch_vor);
+                if (vor_ok) {
+                    batch_vor.get(); // renders into batch_vor.batch
+                }
+            });
+            vor_von = von;
+        } catch (const std::system_error &) {
+            // no thread: process() builds the batch
+        }
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2286,6 +2659,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+        fle_wurf_regel::aus_kopf(llama_get_model(ctx_dft));
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -2364,6 +2738,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        for (const auto & k : kontext_k) {
+            k.second.bericht();
+        }
+        tafel.bericht();
+        vor_warten();
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2404,6 +2783,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
+        vor_warten();
+        const bool vor_da = vor_ok && vor_von == &batch_in && batch_in.size() > 0 && batch_vor.size() == batch_in.size() && // the catch-up batch is ready
+                batch_vor.tokens.front().pos[0] == batch_in.tokens.front().pos[0] && batch_vor.tokens.back().pos[0] == batch_in.tokens.back().pos[0] &&
+                batch_vor.tokens.front().id == batch_in.tokens.front().id && batch_vor.tokens.back().id == batch_in.tokens.back().id;
+        vor_von = nullptr;
+
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -2455,7 +2840,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
+            for (int k = 0; !vor_da && k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
@@ -2492,7 +2877,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, vor_da ? batch_vor.batch.get() : batch.get());
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2553,6 +2938,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (fle_runden_tafel::an() && n_seq == 1 && dparams[0].drafting && dparams[0].prompt != nullptr) {
+            tafel.beginn(dparams[0].prompt->size());
+        }
+
         batch.clear();
 
         // keep track of which sequences are still drafting
@@ -2593,12 +2982,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (drafting[seq_id]) {
+                fle_ple_ansagen(params.ctx_tgt, dparams[seq_id], nullptr);
+            }
+        }
+
         int i = 0;
 
         // FLE Marble V2c-B (FLE_BASALT_MTP=1, FLE_BASALT_MTP_KETTE=1): one drafting sequence on the greedy path without effective penalties: Basalt computes the
         // whole chain in the first draft step on the device (same argmax rule); the loop takes it after that step if its first draft matches (else drafts as usual).
         int32_t fle_chain_n = 0;
         bool    fle_wurf_an = false;
+        bool    fle_t0      = false;   // the chain at temperature 0: no noise, its own stop rule
+        fle_kontext_kopie * fle_kk = nullptr;   // FLE_KONTEXT_KOPIE: this round has a proposal
+        fle_auswahl fle_wahl;
         // with FLE_WURF_HALT the recipe's n-max is made for chains that end early: a draft without that (T 0, penalties, no Basalt on this card) stays at 3
         static const bool fle_halt_env = [] { const char * e = std::getenv("FLE_WURF_HALT"); return e != nullptr && *e == '1'; }();
         const int32_t fle_n_fest = fle_halt_env ? std::min((int32_t) params.n_max, 3) : (int32_t) params.n_max;
@@ -2622,14 +3020,59 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         llama_fle_mtp_vocab_kontext(&dp.id_last, 1);
                     }
                     uint64_t w_seed = 0, w_n = 0;
-                    const bool fle_w = common_sampler_wurf(dp.smpl_tgt, w_seed, w_n);
+                    bool fle_w = common_sampler_wurf(dp.smpl_tgt, w_seed, w_n);
+                    if (!fle_w && dp.sampling != nullptr && dp.sampling->temp <= 0.0f && dp.smpl_tgt != nullptr && llama_fle_basalt_owns() && fle_wurf_regel::hol(true).halt) {
+                        fle_w = fle_t0 = true;
+                        w_seed = FLE_WURF_OHNE;
+                    }
                     fle_n_kette = fle_w ? (int32_t) params.n_max : fle_n_fest;
                     llama_fle_mtp_chain_request(ctx_dft, fle_n_kette);
                     fle_chain_n = fle_n_kette;
                     if (fle_w) {
                         fle_wurf_an = true;
-                        llama_fle_mtp_chain_wurf(fle_wurf_regel::hol().inv_td, w_seed, w_n);
-                        if (fle_wurf_regel::hol().halt) { llama_fle_mtp_chain_stopp(fle_wurf_regel::weiter); }
+                        llama_fle_mtp_chain_wurf(fle_wurf_regel::hol(fle_t0).inv_td, w_seed, w_n);
+                        if (fle_wurf_regel::hol(fle_t0).halt) { llama_fle_mtp_chain_stopp(fle_t0 ? fle_wurf_regel::weiter_t0 : fle_wurf_regel::weiter); }
+                        if (fle_kontext_kopie::art() != 0 && dp.prompt != nullptr) {
+                            auto & kk = kontext_k[seq_id];
+                            kk.nachfuehren(*dp.prompt, dp.id_last);
+                            if (!kk.suche(std::min((int32_t) params.n_max, 7)).empty()) {   // a window holds 8 rows
+                                fle_kk = &kk;
+                                if (fle_kontext_kopie::art() == 1 && fle_wurf_regel::hol(fle_t0).halt) {
+                                    fle_kontext_kopie::ziel  = kk.kopie[0];
+                                    fle_kontext_kopie::regel = fle_t0 ? fle_wurf_regel::weiter_t0 : fle_wurf_regel::weiter;
+                                    llama_fle_mtp_chain_stopp(fle_kontext_kopie::weiter);
+                                }
+                            }
+                        }
+                        fle_wahl.t0      = fle_t0;
+                        fle_wahl.kk      = fle_kk;
+                        fle_wahl.n_max   = dp.n_max;
+                        fle_wahl.n_min   = params.n_min;
+                        fle_wahl.n_kette = fle_n_kette;
+                        fle_wahl.n_rs    = (int32_t) llama_n_rs_seq(params.ctx_tgt);
+                        if (n_seq == 1 && dev_rows && dp.prompt != nullptr && (int64_t) dp.prompt->size() == (int64_t) dp.pos0) {   // FLE_BASALT_FRUEH: only this sequence, and its text is all it holds (no images)
+                            fle_frueh_req fq{};
+                            fq.pos0    = (int32_t) dp.pos0;
+                            fq.id_last = dp.id_last;
+                            fq.n_vor   = (int32_t) std::min<size_t>(16, dp.prompt->size());
+                            std::copy(dp.prompt->end() - fq.n_vor, dp.prompt->end(), fq.vor);
+                            if (dp.sampling != nullptr && fle_t0) {
+                                fq.art   = 2;
+                                fq.top_k = 1;
+                                fq.top_p = 1.0f;
+                            } else if (dp.sampling != nullptr && dp.sampling->top_k >= 1 && dp.sampling->top_k <= 32) {
+                                fq.art   = 1;
+                                fq.top_k = dp.sampling->top_k;
+                                fq.top_p = dp.sampling->top_p;
+                                fq.temp  = dp.sampling->temp;
+                            }
+                            fq.seed = w_seed;
+                            fq.n    = w_n;
+                            fq.h0   = pending_h[seq_id].data();
+                            fq.plan = fle_auswahl::plan;
+                            fq.user = &fle_wahl;
+                            llama_fle_frueh(params.ctx_tgt, &fq);
+                        }
                     }
                 }
             }
@@ -2706,18 +3149,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (fle_greedy && fle_wurf_an && fle_chain_n > 0) {   // FLE_WURF: the whole chain, cut by the head's own confidence
                     int32_t fle_ct[8];
                     const int32_t fle_nc = llama_fle_mtp_chain_get(ctx_dft, fle_ct, 8);
-                    if (fle_nc == fle_n_kette || (fle_nc > 0 && fle_wurf_regel::hol().halt)) {
+                    tafel.gerechnet = fle_nc;
+                    if (fle_nc == fle_n_kette || (fle_nc > 0 && fle_wurf_regel::hol(fle_t0).halt)) {
                         auto & dp = dparams.at(seq_id);
-                        int32_t n_nimm = fle_wurf_regel::hol().laenge(llama_fle_mtp_chain_feat(), fle_nc);
-                        if (!llama_fle_basalt_owns()) {
-                            n_nimm = std::min(n_nimm, 3);
-                        }
-                        if (dp.n_max > 0) {
-                            n_nimm = std::min(n_nimm, dp.n_max);
+                        const llama_token * fle_q = nullptr;
+                        const int32_t n_nimm = fle_wahl.nimm(fle_ct, llama_fle_mtp_chain_feat(), fle_nc, &fle_q);
+                        if (fle_wahl.bestaetigt(fle_ct)) {
+                            fle_kk->bestaetigt = true;
+                            ++fle_kk->n_best;
                         }
                         for (int32_t k = 0; k < n_nimm; ++k) {
-                            common_sampler_accept(smpl, fle_ct[k], true);
-                            dp.result->push_back(fle_ct[k]);
+                            common_sampler_accept(smpl, fle_q[k], true);
+                            dp.result->push_back(fle_q[k]);
                         }
                         fle_chain_n = 0;
                         drafting[seq_id] = false;
@@ -2912,6 +3355,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+            }
+            fle_ple_ansagen(params.ctx_tgt, dp, dp.result);
+            if (fle_runden_tafel::an() && n_seq == 1 && dp.prompt != nullptr) {
+                tafel.ende(dp.prompt->size(), dp.result->size());
             }
         }
     }
@@ -3735,6 +4182,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.devices           = params_spec.devices;
         }
         result.model                 = params_spec.mparams;
+        result.load_mtp              = true;   // this one drafts (the main model leaves its own MTP layer out, common_model_params_to_llama)
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
 
@@ -3808,6 +4256,7 @@ common_speculative_init_result::common_speculative_init_result(
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+    mparams.load_mtp = mparams.load_mtp || spec_mtp; // the draft model is loaded with these
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -4146,6 +4595,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+void common_speculative_vorab(common_speculative * spec, const common_batch * batch) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->vorab(batch);
+    }
 }
 
 void common_speculative_draft(common_speculative * spec) {

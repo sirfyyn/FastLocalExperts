@@ -5,6 +5,20 @@
 
 struct common_speculative;
 
+// FLE: exported by libllama, defined in src/models/qwen4exp.cpp (n-gram table of the target model, PLE)
+extern "C" {
+// true: one of the last decode windows waited for a row on disk (false with FLE_PLE_ANSAGE=0): announcing rows is worth it
+LLAMA_API bool llama_fle_ple_kalt(void);
+// a hint: the target will read the rows of tok[n_prev .. n_prev + n_new); tok[0 .. n_prev) are the tokens before them
+LLAMA_API void llama_fle_ple_announce(const struct llama_context * ctx, const llama_token * tok, int32_t n_prev, int32_t n_new);
+// reads the table into the page cache on a background thread (FLE_PLE_WARM); nullptr stops it, needed before the model is freed
+LLAMA_API void llama_fle_ple_warm(const struct llama_model * model);
+}
+
+// FLE_BASALT_PROMPT_VORAUS: the whole prompt of sequence 0 (index = position) before each of its batches is decoded: the host rows of the next ubatch are then filled while the
+// device computes the current one. n == 0: prompts will be announced; n < 0: forget the prompt and wait for the threads (needed before the model is freed)
+extern "C" LLAMA_API void llama_fle_prompt_next(const struct llama_context * ctx, const llama_token * tokens, int32_t n);
+
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
 
@@ -95,6 +109,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// (optional) FLE: common_speculative_process() will be called with this batch after the target has decoded it: what does not depend on the target's results is prepared on a
+// thread meanwhile. The batch must stay as it is until common_speculative_process(), or until this is called with nullptr
+void common_speculative_vorab(common_speculative * spec, const common_batch * batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
