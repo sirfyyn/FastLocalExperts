@@ -1,4 +1,5 @@
 #include "unicode.h"
+#include "unicode-case.h"
 #include "unicode-data.h"
 
 #include <algorithm>
@@ -1393,6 +1394,161 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
     return bpe_offsets;
 }
 
+template<size_t N>
+static bool unicode_case_contains(const unicode_case_range (&ranges)[N], uint32_t cpt) {
+    const auto * it = std::lower_bound(ranges, ranges + N, cpt,
+        [](const unicode_case_range & r, uint32_t value) { return r.last < value; });
+    return it != ranges + N && it->first <= cpt && (cpt - it->first) % it->step == 0;
+}
+
+// FLE: o200k words with the case of every script, not only of ASCII ("ÜBERSICHT" stays one word)
+// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+static std::vector<size_t> unicode_regex_split_custom_o200k(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    // the letter classes overlap: Lm, Lo and M belong to both
+    enum : uint8_t {
+        UPPER  = 1, // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+        LOWER  = 2, // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+        LETTER = 4, // \p{L}
+        NUMBER = 8, // \p{N}
+        SPACE  = 16, // \s
+    };
+
+    std::vector<uint8_t> kind(cpts.size());
+    for (size_t i = 0; i < cpts.size(); ++i) {
+        const uint32_t cpt = cpts[i];
+        const auto flags = unicode_cpt_flags_from_cpt(cpt);
+        uint8_t k = 0;
+        if (flags.is_letter) {
+            k = LETTER;
+            if (cpt < 128) {
+                k |= cpt < 'a' ? UPPER : LOWER;
+            } else if (unicode_case_contains(unicode_ranges_upper, cpt)) {
+                k |= UPPER;
+            } else if (unicode_case_contains(unicode_ranges_lower, cpt)) {
+                k |= LOWER;
+            } else {
+                k |= UPPER | LOWER;
+            }
+        } else if (flags.is_accent_mark) {
+            k = UPPER | LOWER;
+        } else if (flags.is_number) {
+            k = NUMBER;
+        }
+        if (flags.is_whitespace) {
+            k |= SPACE;
+        }
+        kind[i] = k;
+    }
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        assert(end <= cpts.size());
+
+        size_t pos = start;
+        const auto add_token = [&](size_t next) {
+            bpe_offsets.push_back(next - pos);
+            pos = next;
+        };
+        const auto run = [&](size_t i, uint8_t mask) {
+            while (i < end && (kind[i] & mask)) {
+                i++;
+            }
+            return i;
+        };
+        const auto is_newline = [&](size_t i) { return cpts[i] == '\r' || cpts[i] == '\n'; };
+
+        while (pos < end) {
+            // the optional leading character, a mark can be both the leading character and part of the word
+            const bool   has_lead = !(kind[pos] & (LETTER | NUMBER)) && !is_newline(pos);
+            const size_t word     = pos + has_lead;
+            const size_t upper    = run(word, UPPER);
+            size_t       word_end = run(upper, LOWER);
+
+            if (word_end == upper) {
+                // No lowercase letter behind the uppercase run. The first alternative gives characters back until one also
+                // counts as lowercase, then drops the leading character. Otherwise the second alternative takes the run.
+                size_t last = upper;
+                while (last > word && !(kind[last - 1] & LOWER)) {
+                    last--;
+                }
+                if (last > word) {
+                    word_end = last;
+                } else if (kind[pos] & LOWER) {
+                    word_end = pos + 1;
+                } else if (upper == word) {
+                    word_end = pos;
+                }
+            }
+
+            if (word_end > pos) {
+                if (word_end + 1 < end && cpts[word_end] == '\'') {
+                    const auto lower = [&](size_t i) { return i < end && cpts[i] < 128 ? unicode_tolower(cpts[i]) : 0; };
+                    const uint32_t c1 = lower(word_end + 1);
+                    const uint32_t c2 = lower(word_end + 2);
+                    // (?i:s) also folds U+017F, the long s
+                    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' || cpts[word_end + 1] == 0x17F) {
+                        word_end += 2;
+                    } else if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        word_end += 3;
+                    }
+                }
+                add_token(word_end);
+                continue;
+            }
+
+            // \p{N}{1,3}
+            if (kind[pos] & NUMBER) {
+                size_t next = pos + 1;
+                while (next < end && next < pos + 3 && (kind[next] & NUMBER)) {
+                    next++;
+                }
+                add_token(next);
+                continue;
+            }
+
+            //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            {
+                const size_t first = pos + (cpts[pos] == ' ');
+                size_t       next  = first;
+                while (next < end && !(kind[next] & (SPACE | LETTER | NUMBER))) {
+                    next++;
+                }
+                if (next > first) {
+                    while (next < end && (is_newline(next) || cpts[next] == '/')) {
+                        next++;
+                    }
+                    add_token(next);
+                    continue;
+                }
+            }
+
+            // \s*[\r\n]+|\s+(?!\S)|\s+
+            const size_t space_end = run(pos, SPACE);
+            size_t       newline   = space_end;
+            while (newline > pos && !is_newline(newline - 1)) {
+                newline--;
+            }
+            if (newline > pos) {
+                add_token(newline);
+            } else if (space_end < end && space_end - pos > 1) {
+                add_token(space_end - 1);
+            } else {
+                add_token(std::max(space_end, pos + 1));
+            }
+        }
+
+        start = end;
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1416,6 +1572,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        // o200k words, must match the LLAMA_VOCAB_PRE_TYPE_GPT4O regex in llama-vocab.cpp byte for byte
+        bpe_offsets = unicode_regex_split_custom_o200k(text, offsets);
     } else if (regex_expr == "\\p{AFMoE_digits}") {
         // AFMOE digit pattern - use custom implementation for proper splitting
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);

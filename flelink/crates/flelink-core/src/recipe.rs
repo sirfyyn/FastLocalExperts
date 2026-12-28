@@ -1215,7 +1215,7 @@ impl Recipe {
 /// the release packs as its recipe archive; no copy in this folder.
 /// Tess v2 ships in two lines: sped up (the ids without suffix, suggested by card size) and abliterated
 /// (`-abliterated`, on request only).
-const BUILTIN_TOML: [&str; 10] = [
+const BUILTIN_TOML: [&str; 12] = [
     include_str!("../../../../recipes/kate-27b-dspine.toml"),
     include_str!("../../../../recipes/tess-35b-a3b.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-24gb.toml"),
@@ -1226,6 +1226,8 @@ const BUILTIN_TOML: [&str; 10] = [
     include_str!("../../../../recipes/tess-35b-a3b-16gb-abliterated.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-16gb-quality-abliterated.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-32gb-fast.toml"),
+    include_str!("../../../../recipes/muse-glimmer-1.5-30b.toml"),
+    include_str!("../../../../recipes/muse-glimmer-1.5-30b-nvfp4.toml"),
 ];
 
 /// The recipe folder of the engine (FastLocalExperts/recipes), for the tests that read the files themselves.
@@ -1863,6 +1865,34 @@ mod tests {
                 "{}",
                 r.id
             );
+        }
+    }
+
+    /// 2.2.0: Muse Glimmer 1.5 is listed, never suggested first, text only, and every file is pinned to one commit of a
+    /// repository that is not ours (a new upload there must not break the checksum).
+    #[test]
+    fn muse_glimmer_is_on_request_text_only_and_pinned() {
+        let muse: Vec<_> = builtin()
+            .into_iter()
+            .filter(|r| r.id.starts_with("muse-glimmer-1.5-30b"))
+            .collect();
+        assert_eq!(muse.len(), 2);
+        for r in &muse {
+            assert!(r.on_request, "{}", r.id);
+            assert!(r.mmproj.is_none(), "{}", r.id);
+            assert_eq!(r.engine.min_version.as_deref(), Some("v2.2.0"), "{}", r.id);
+            let hex40 = |s: &str| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit());
+            for f in r.fetches() {
+                assert!(hex40(&f.revision), "{}: {}", r.id, f.file);
+                assert!(
+                    f.sha256.is_some_and(|s| s.len() == 64),
+                    "{}: {}",
+                    r.id,
+                    f.file
+                );
+            }
+            assert!(r.model.size > 0, "{}", r.id);
+            assert!(r.draft.as_ref().is_some_and(|d| d.size > 0), "{}", r.id);
         }
     }
 

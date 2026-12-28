@@ -7684,6 +7684,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     // Muse Spark format tests
     {
         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
 
         const std::string call_markup =
             "<atem:function_calls>\n"
@@ -7693,14 +7694,14 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             "</atem:function_calls>";
 
         // A plain answer behaves as it does for Muse Glimmer
-        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eot|>")
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_assist)
             .run();
 
         // A commentary message is user facing content, not reasoning
         tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
-                 "<|start|>assistant to=user<|message|>Done!<|eot|>")
+                 "<|start|>assistant to=user<|message|>Done!")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_content("Hello, world!\nWhat's up?Done!")
             .run();
@@ -7718,7 +7719,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Reasoning still reaches the reasoning channel with commentary in the picture
         tst.test(" to=self<|message|>Thinking.<|eom|>"
                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
-                 "<|start|>assistant to=user<|message|>Hello!<|eot|>")
+                 "<|start|>assistant to=user<|message|>Hello!")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("Thinking.")
             .expect_content("Working on it.Hello!")
@@ -7732,6 +7733,173 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
 
         // Structured output after a reasoning message: reasoning stays free-form
+        tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
+    // Muse Glimmer 1.5 format tests
+    {
+        auto tst = peg_tester("models/templates/muse-glimmer-1.5.jinja", detailed_debug);
+        tst.specials({ "<|start|>", "<|message|>", "<|eom|>" });
+
+        const std::string call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        const std::string call_markup_with_opt =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"special_function_with_opt\">\n"
+            "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+            "<atem:parameter name=\"arg2\">2</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Commentary announces the work, then the tool call follows in the same generation
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Let me look that up.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .expect_rules({ "tool-0", "tool-calls" })
+            .run();
+
+        // A call although the request offers no tools (or forbids them): the text is kept, the request does not fail
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content(call_markup)
+            .run();
+
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content(call_markup)
+            .run();
+
+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
+                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content(call_markup + call_markup_with_opt)
+            .run();
+
+        // ... and what follows the call is not lost
+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
+                 "<|start|>assistant to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content(call_markup + "Hello, world!\nWhat's up?")
+            .run();
+
+        // An answer in two messages with a thought between them: both parts are returned
+        tst.test(" to=user<|message|>Part one.<|eom|>"
+                 "<|start|>assistant to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|> Part two.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Part one. Part two.")
+            .run();
+
+        // An answer followed by a call although the request offers no tools
+        tst.test(" to=user<|message|>Hello, world!\nWhat's up?<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?" + call_markup)
+            .run();
+
+        // Cut off while thinking: the text stays in the reasoning and does not become the answer
+        tst.test(" to=self<|message|>I'm\nthinking")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .run();
+
+        // A grammar of the caller applies from the first token, so the answer has no message header
+        tst.test("yes")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("yes")
+            .run();
+
+        // Required tool choice after a reasoning message, with no commentary in between
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // Parallel calls, one message per call, the first name is a prefix of the second
+        tst.test(" to=special_function<|message|>" + call_markup + "<|eom|>"
+                 "<|start|>assistant to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
+            .run();
+
+        // nullable string given null - parses as JSON null, not the string "null"
+        tst.test(" to=set_nullable_str<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_nullable_str\">\n"
+                 "<atem:parameter name=\"name\">null</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ nullable_string_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_nullable_str", R"({"name": null})", {} } })
+            .run();
+
+        // unions with string - JSON values of the other types are typed, everything else is a string
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{\"a\": 1}</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">2 dollars</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": {"a": 1}, "amount": "2 dollars"})", {} } })
+            .run();
+
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{not valid json</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
+            .run();
+
+        // Structured output after a reasoning message
         tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
                  "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
@@ -9486,6 +9654,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
+    assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
@@ -9502,6 +9671,40 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/deepseek-ai-DeepSeek-V4.jinja", {});
     assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", {});
     assert_effort_rejected("models/templates/Cohere2MoE.jinja", {});
+    assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
+
+    // FLE: thinking off maps to what each Muse template offers, the 1.5 template itself would fall back to xhigh
+    auto assert_muse_prompt = [](const std::string & path, bool enable_thinking, const std::string & effort,
+                                 const std::string & schema, const std::string & expected, bool contains = true) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_inputs inputs;
+        inputs.messages        = { message_user };
+        inputs.enable_thinking = enable_thinking;
+        inputs.json_schema     = schema;
+        if (!effort.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
+        }
+        const std::string prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+        if ((prompt.find(expected) != std::string::npos) != contains) {
+            throw std::runtime_error(path + (contains ? ": missing '" : ": unexpected '") + expected + "' in: " + prompt);
+        }
+    };
+    const std::string muse_15    = "models/templates/muse-glimmer-1.5.jinja";
+    const std::string muse_10    = "models/templates/muse-glimmer.jinja";
+    const std::string muse_spark = "models/templates/muse-spark.jinja";
+    assert_muse_prompt(muse_15,    true,  "",       "", "Reasoning strength: 512.");
+    assert_muse_prompt(muse_15,    true,  "medium", "", "Reasoning strength: 32.");
+    assert_muse_prompt(muse_15,    false, "",       "", "Reasoning strength: 8.");
+    assert_muse_prompt(muse_15,    false, "high",   "", "Reasoning strength: 8.");
+    assert_muse_prompt(muse_10,    true,  "",       "", "Reasoning strength: high.");
+    assert_muse_prompt(muse_10,    false, "",       "", "Reasoning strength: low.");
+    assert_muse_prompt(muse_spark, true,  "low",    "", "Reasoning strength: 16.");
+    assert_muse_prompt(muse_spark, false, "low",    "", "Reasoning strength", false);
+
+    // FLE: the 1.5 template shows the response schema to the model
+    const std::string schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}})";
+    assert_muse_prompt(muse_15, true, "", schema, "must adhere to the following json schema: {");
+    assert_muse_prompt(muse_15, true, "", "",     "must adhere to the following json schema", false);
 }
 
 static void test_msg_diffs_compute() {

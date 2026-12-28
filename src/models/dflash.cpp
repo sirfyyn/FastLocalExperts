@@ -261,16 +261,22 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
-// tok_embd from the target model (shared via ctx_other) when the draft has none
-ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, const llama_model & model) {
-    if (model.tok_embd) {
-        return model.tok_embd;
-    }
-    GGML_ASSERT(g.cparams.ctx_other != nullptr);
-    const auto * model_other = llama_get_model(g.cparams.ctx_other);
+// rows of tok_embd, from the target model (shared via ctx_other) when the draft has none
+ggml_tensor * llama_model_dflash::get_tok_embd_rows(const llm_graph_context & g, const llama_model & model, ggml_tensor * ids) {
+    const llama_model * src = &model;
+    if (!src->tok_embd) {
+        GGML_ASSERT(g.cparams.ctx_other != nullptr);
+        src = llama_get_model(g.cparams.ctx_other);
 
-    GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash draft requires the target model's token embeddings");
-    return model_other->tok_embd;
+        GGML_ASSERT(src->tok_embd != nullptr && "DFlash draft requires the target model's token embeddings");
+    }
+    ggml_tensor * rows = ggml_get_rows(g.ctx0, src->tok_embd, ids);
+
+    // the table's scale lives in the model that owns it, g.model does not know it
+    if (src->tok_embd_scale != 1.0f) {
+        rows = ggml_scale(g.ctx0, rows, src->tok_embd_scale);
+    }
+    return rows;
 }
 
 // lm_head and its scale from the target model (shared via ctx_other) when the draft has none
@@ -453,7 +459,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
     ggml_tensor * inpL = model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+        : get_tok_embd_rows(*this, model, inp_tokens);
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }

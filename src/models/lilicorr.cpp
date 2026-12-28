@@ -79,8 +79,7 @@ void llama_model_dflash::load_tensors_lilicorr() {
     load_tensors_dflash2_conv();
 }
 
-static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model,
-        ggml_tensor * tok_embd, ggml_tensor * anchors) {
+static void build_lilicorr_scores(llm_graph_context & g, const llama_model & model, ggml_tensor * anchors) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -94,7 +93,7 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
     GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
-    GGML_ASSERT(anchors && tok_embd);
+    GGML_ASSERT(anchors);
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = hparams.dflash_block_size;
@@ -140,7 +139,7 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     }
     feature = ggml_reshape_2d(ctx0, feature, 5, nodes * n_blocks);
 
-    ggml_tensor * embeds = ggml_get_rows(ctx0, tok_embd, ggml_reshape_1d(ctx0, cand_run, nodes * n_blocks));
+    ggml_tensor * embeds = llama_model_dflash::get_tok_embd_rows(g, model, ggml_reshape_1d(ctx0, cand_run, nodes * n_blocks));
     ggml_tensor * token_states = n_embd == hidden ? embeds : ggml_add(ctx0, g.build_lora_mm(model.lilicorr_token_proj, embeds, model.lilicorr_token_proj_s), model.lilicorr_token_proj_b);
 
     ggml_tensor * pass_blk = ggml_reshape_3d(ctx0, res->t_embd, n_embd, block_size, n_blocks);
@@ -275,6 +274,6 @@ llama_model_dflash::graph_lilicorr::graph_lilicorr(const llm_graph_params & para
     build_logits(cur);
 
     if (is_block) {
-        build_lilicorr_scores(*this, model, get_tok_embd(*this, model), inp_anchor);
+        build_lilicorr_scores(*this, model, inp_anchor);
     }
 }

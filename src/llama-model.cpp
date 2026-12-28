@@ -2133,6 +2133,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 output_in_s = create_tensor(tn(LLM_TENSOR_OUTPUT, "input_scale"), {1}, TENSOR_NOT_REQUIRED);
             }
         }
+        // token embedding scale, a table that doubles as the lm head has no slot for it
+        if (tok_embd && !tok_embd_s && !(output && strcmp(output->name, tok_embd->name) == 0) &&
+                (ml.get_weight(tn(LLM_TENSOR_TOKEN_EMBD, "scale").str().c_str()) ||
+                 gguf_find_tensor(ml.metadata, tn(LLM_TENSOR_TOKEN_EMBD, "scale").str().c_str()) >= 0)) {
+            tok_embd_s = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "scale"), {1}, TENSOR_NOT_REQUIRED);
+        }
         post_arch_tensors(ml);
     }
 
@@ -2342,6 +2348,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
+    }
+
+    if (tok_embd_s) {
+        ggml_backend_tensor_get(tok_embd_s, &tok_embd_scale, 0, sizeof(tok_embd_scale));
     }
 
     if (per_layer_tok_embd_s) {
@@ -4410,6 +4420,15 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     }
 }
 
+static void llama_model_scale_tok_embd(const struct llama_model * model, float * out, size_t n) {
+    if (model->tok_embd_scale == 1.0f) {
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        out[i] *= model->tok_embd_scale;
+    }
+}
+
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
@@ -4424,6 +4443,7 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
     }
 
     llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
+    llama_model_scale_tok_embd(model, out, nelements);
 
     return (uint32_t) nelements;
 }
@@ -4448,6 +4468,7 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
         }
         llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
     }
+    llama_model_scale_tok_embd(model, out, (size_t) n_tokens * tensor->ne[0]);
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }

@@ -529,6 +529,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->output_b);
     add_tensor(model->output_norm_enc);
     add_tensor(model->output_s);
+    add_tensor(model->tok_embd_s);
     add_tensor(model->output_in_s);
     add_tensor(model->output_res_score);
     add_tensor(model->output_res_query);

@@ -889,6 +889,10 @@ struct llama_model {
     struct ggml_tensor * output_s    = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
 
+    // NVFP4 per-tensor scale2 of the token embeddings; the graphs use the value, so that scaling the rows does not pin work to the CPU
+    struct ggml_tensor * tok_embd_s  = nullptr;
+    float tok_embd_scale = 1.0f;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;

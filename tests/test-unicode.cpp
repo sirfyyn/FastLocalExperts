@@ -67,6 +67,40 @@ int main() {
         }
     }
 
+    // FLE: o200k words split on the case of every script (GPT4O, Llama 4, Muse Glimmer)
+    const std::vector<std::string> o200k = {
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    };
+    const std::vector<std::vector<std::string>> o200k_tests = {
+        { "ÜBERSICHT" },
+        { "GRÜSSE", " FÜR", " Österreich" },
+        { "Über", " schöne", " Grüße" },
+        { "ÜBERSicht" },
+        { "XMLParser", "Öl", "Fund" },
+        { "ПРИВЕТ", " Мир" },
+        { "ΑΒΓ", " αβγ" },
+        { "日本語", " Text" },
+        { "it's", " WE'LL", " ", "123", "4" },
+        { "a", "  ", " b", "\n\n", "c", "  " },
+        { "//", "Äpfel", "!?\n/", "x" },
+        { "it'ſ", " ", "123", "456", "78", "a" },
+    };
+    for (const auto & pieces : o200k_tests) {
+        std::string text;
+        for (const auto & piece : pieces) {
+            text += piece;
+        }
+        const auto split = unicode_regex_split(text, o200k, false);
+        if (split != pieces) {
+            fprintf(stderr, "unexpected o200k split of '%s':", text.c_str());
+            for (const auto & piece : split) {
+                fprintf(stderr, " [%s]", piece.c_str());
+            }
+            fprintf(stderr, "\n");
+            success = false;
+        }
+    }
+
     const std::vector<std::string> regex_exprs = {
         "[~][A-Za-z]+| ?[\\p{S}]+|\\s+",
     };

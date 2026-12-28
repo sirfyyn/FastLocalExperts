@@ -42,6 +42,12 @@ class MuseGlimmerModel(TextModel):
         if isinstance(eot_id, int) and eot_id >= 0:
             self.gguf_writer.add_eot_token_id(eot_id)
 
+        # Muse Glimmer 1.5 hashes like llama4, but its tokenizer takes whole words from the vocab before merging.
+        # "inkling2" is the same pre-tokenizer with ignore_merges, BOS still comes from the metadata.
+        with open(self.dir_model / "tokenizer.json", "r", encoding="utf-8") as f:
+            if json.load(f)["model"].get("ignore_merges", False):
+                self.gguf_writer.add_tokenizer_pre("inkling2")
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         hparams = self.hparams
@@ -50,6 +56,33 @@ class MuseGlimmerModel(TextModel):
         self.gguf_writer.add_logit_scale(hparams["output_multiplier"])
         self.gguf_writer.add_sliding_window(hparams["sliding_window"])
         self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in hparams["layer_types"]])
+
+    def _qk_norm_tensors(self, bid: int) -> Iterable[tuple[str, Tensor]]:
+        # Synthesize QK-norm weights to absorb qk_scale_factor.
+        # MuseGlimmer implementation: scaleless RMSNorm followed by qk_scale_factor..
+        head_dim = self.hparams["head_dim"]
+        q_scale = float(self.hparams["qk_scale_factor"])
+        yield (
+            self.map_tensor_name(f"model.layers.{bid}.self_attn.q_norm.weight"),
+            torch.full((head_dim,), q_scale, dtype=torch.float32),
+        )
+        yield (
+            self.map_tensor_name(f"model.layers.{bid}.self_attn.k_norm.weight"),
+            torch.ones((head_dim,), dtype=torch.float32),
+        )
+
+    def _repack_nvfp4(self, name: str, weight: Tensor, scale: Tensor, scale2: Tensor, input_scale: Tensor):
+        # NVFP4 weights bypass modify_tensors: mirror its Q/K row order and QK-norm synthesis here.
+        if name.endswith(".self_attn.q_proj.weight"):
+            n_head = int(self.hparams["num_attention_heads"])
+            weight, scale = _unpermute_for_rope(weight, n_head), _unpermute_for_rope(scale, n_head)
+            bid = int(name.split(".layers.")[1].split(".")[0])
+            for new_name, data in self._qk_norm_tensors(bid):
+                self.gguf_writer.add_tensor(new_name, data.numpy())
+        elif name.endswith(".self_attn.k_proj.weight"):
+            n_head = int(self.hparams["num_key_value_heads"])
+            weight, scale = _unpermute_for_rope(weight, n_head), _unpermute_for_rope(scale, n_head)
+        super()._repack_nvfp4(name, weight, scale, scale2, input_scale)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         shift = self.norm_shift(name)
@@ -62,19 +95,8 @@ class MuseGlimmerModel(TextModel):
         elif ".self_attn.k_proj." in name:
             data_torch = _unpermute_for_rope(data_torch, int(self.hparams["num_key_value_heads"]))
 
-        # Synthesize QK-norm weights to absorb qk_scale_factor.
-        # MuseGlimmer implementation: scaleless RMSNorm followed by qk_scale_factor..
         if bid is not None and name.endswith(f"model.layers.{bid}.self_attn.q_proj.weight"):
-            head_dim = self.hparams["head_dim"]
-            q_scale = float(self.hparams["qk_scale_factor"])
-            yield (
-                self.map_tensor_name(f"model.layers.{bid}.self_attn.q_norm.weight"),
-                torch.full((head_dim,), q_scale, dtype=torch.float32),
-            )
-            yield (
-                self.map_tensor_name(f"model.layers.{bid}.self_attn.k_norm.weight"),
-                torch.ones((head_dim,), dtype=torch.float32),
-            )
+            yield from self._qk_norm_tensors(bid)
 
         yield from super().modify_tensors(data_torch, name, bid)
 

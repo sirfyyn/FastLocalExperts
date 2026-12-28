@@ -1,20 +1,41 @@
 #include "parsers.h"
 
-// An assistant turn is rendered as one or more messages, each
-// "<|start|>assistant to=<recipient><|message|>{content}{END}" where END is
-// <|eom|> (more messages follow) or <|eot|> (end of turn):
-//   - chain-of-thought: to=self, terminated by <|eom|>
-//   - final answer:     to=user, terminated by <|eot|>
-// The generation prompt is just "<|start|>assistant"; the model emits its own
-// " to=...<|message|>".
-common_chat_params common_chat_params_init_muse_glimmer(const common_chat_template &          tmpl,
-                                                               const autoparser::generation_params & inputs) {
+// Muse Glimmer and Muse Spark parser.
+// The assistant turn is a list of messages:
+//   <|start|>assistant to=self<|message|>REASONING<|eom|>
+//   <|start|>assistant to=commentary<|message|>CONTENT<|eom|>
+//   <|start|>assistant to=NAME<|message|><atem:function_calls>...</atem:function_calls><|eom|>
+//   <|start|>assistant to=user<|message|>CONTENT<|eom|>
+common_chat_params common_chat_params_init_muse(const common_chat_template &          tmpl,
+                                                const autoparser::generation_params & inputs) {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+
+    json additional_context = json::object();
+    if (!inputs.enable_thinking) {
+        // Only Muse Spark can turn thinking off. Muse Glimmer gets its lowest level, 1.5 would fall back to xhigh.
+        if (tmpl.source().find("disable_reasoning") != std::string::npos) {
+            additional_context["disable_reasoning"] = true;
+        } else {
+            additional_context["reasoning_effort"] = "low";
+        }
+    }
+    if (has_response_format) {
+        // The model reads the schema in its system message, the grammar only constrains the final answer.
+        additional_context["response_format"] = {
+            { "type", "json_schema" },
+            { "json_schema", { { "schema", inputs.json_schema } } },
+        };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
+
+    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
 
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>",
@@ -44,7 +65,6 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
@@ -65,6 +85,10 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
         auto analysis = p.ref("analysis");
 
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
+
+        auto aside = p.rule("aside", analysis | preamble);
+
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
 
@@ -78,8 +102,8 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
+            auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -88,13 +112,34 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                    auto types = prop.schema->value_types();
+
                     auto value_parser = p.eps();
-                    if (prop.schema->may_be_string()) {
+                    if (types.is_only(common_chat_schema::TYPE_STRING)) {
                         value_parser = string_value;
+                    } else if (types.has(common_chat_schema::TYPE_STRING)) {
+                        // The string alternative accepts any text, so only the parser needs the JSON alternatives.
+                        auto json_value = p.choice();
+                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
+                            json_value |= p.json_object();
+                        }
+                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
+                            json_value |= p.json_array();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
+                            json_value |= p.json_number();
+                        }
+                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                            json_value |= p.json_bool();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NULL)) {
+                            json_value |= p.json_null();
+                        }
+                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+                            + arg_close;
                     }
 
                     arg_rules.push_back(p.tool_arg(
@@ -120,18 +165,31 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + tool_calls;
+                // Limit to a single analysis channel before a tool call.
+                return p.optional(start + analysis) + tool_calls;
             }
+
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+            return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        // FLE: without tools in the request nothing keeps the model from calling one it knows from the history. The call is
+        // returned as text (the GPT-OSS and Harmony parsers drop it and answer with nothing); without this the request fails
+        // with "does not match the expected peg-native format". Reasoning and an answer that follow the call are kept too.
+        auto recipient_name = p.chars("[^ \\n\\r\\t<]", 1, -1);
+        auto stray_call     = p.rule("stray-call", p.literal(" to=") + p.negate(p.literal("self") + message) + recipient_name + message + p.content(p.until(eom)));
+        auto late_thought   = p.rule("late-analysis", p.literal(" to=self") + message +
+                (extract_reasoning ? p.reasoning(p.until(eom)) : p.content(p.until(eom))));
+        // More than one message in an answer: all of them are returned, not only the first one.
+        auto last_msg       = (final_msg | stray_call) + p.zero_or_more(eom + start + (late_thought | final_msg | stray_call));
+
+        // Output without a message header, for example under a grammar of the caller, is returned as content.
+        return p.zero_or_more(start + aside) + start + (last_msg | p.content(p.rest()));
     });
 
     if (include_grammar) {
         // Every message starts with a recipient header, so the grammar is not lazy.
-        // The model cannot generate a recipient that is not self, user, or a tool.
+        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder);

@@ -197,18 +197,16 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
     const int64_t n_embd   = g.n_embd;
     const int64_t n_tokens = g.n_tokens;
 
-    ggml_tensor * tok_embd = get_tok_embd(g, model);
-
     const int64_t n_blocks     = g.ubatch.n_seqs_unq;
     const int64_t block_drafts = n_blocks > 0 ? n_tokens / n_blocks : 0;
 
     if (block_drafts == 0 || n_tokens % n_blocks != 0 || block_drafts > (int64_t) g.hparams.dflash_block_size) {
         // not a draft block (e.g. graph reserve)
-        return ggml_get_rows(ctx0, tok_embd, inp_tokens);
+        return get_tok_embd_rows(g, model, inp_tokens);
     }
 
     ggml_tensor * anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
-    anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
+    anchors = get_tok_embd_rows(g, model, ggml_cont_1d(ctx0, anchors, n_blocks));
     if (model.tok_norm) {
         anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
@@ -541,8 +539,6 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * tok_embd = get_tok_embd(*this, model);
-
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -550,7 +546,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_tensor * inpL = get_tok_embd_rows(*this, model, inp->tokens);
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
@@ -688,8 +684,6 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
         return;
     }
 
-    ggml_tensor * tok_embd = get_tok_embd(*this, model);
-
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -697,7 +691,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_tensor * inpL = get_tok_embd_rows(*this, model, inp->tokens);
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
