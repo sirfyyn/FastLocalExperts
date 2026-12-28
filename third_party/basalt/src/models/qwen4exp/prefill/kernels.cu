@@ -4,12 +4,14 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/fp8_rows.cuh"   // FLE
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>   // FLE
 
 #include <cfloat>
 #include <cmath>
@@ -132,12 +134,13 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
     }
 }
 // the FP8 forms: the 2048-wide shape's (its packs' hc_fp8 section)
-void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
-    prefill_a3b::gr_up_mix_f8(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool walk) {
+    prefill_a3b::gr_up_mix_f8(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream, walk);
 }
-void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    prefill_a3b::hc_read_f8(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, cb);
+void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool once, bool walk) {
+    prefill_a3b::hc_read_f8(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, cb, once, walk);
 }
+void gr_write_rows(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream, const HcCombine* cb) { prefill_a3b::gr_write_rows(R, bo, inj, T, stream, cb); }   // FLE
 void r_widen(uint16_t* R, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::r_widen(R, n, stream); break;
@@ -297,7 +300,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
     }
 }
-// FLE (Ikarus): the combine inside the fused down kernel (kernels_body_moe.inc)
+// FLE: the combine inside the fused down kernel (kernels_body_moe.inc)
 void moe_wrow(const int32_t* slot, const float* w, float* wrow, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::moe_wrow(slot, w, wrow, n, stream); break;
@@ -312,6 +315,7 @@ void moe_combine_acc(const float* acc, const uint16_t* shared, const float* sg, 
         default: prefill_flash::moe_combine_acc(acc, shared, sg, bo, T, stream);
     }
 }
+void moe_combine8(const HcCombine& cb, uint16_t* bo, int64_t T, void* stream) { prefill_a3b::moe_combine8(cb, bo, T, stream); }   // FLE
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;

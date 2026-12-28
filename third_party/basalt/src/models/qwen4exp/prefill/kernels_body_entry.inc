@@ -1,4 +1,4 @@
-// Adapted from Basalt src/models/qwen4exp/prefill/kernels_body_entry.inc @ cad2bacd (v0.10.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// Adapted from Basalt src/models/qwen4exp/prefill/kernels_body_entry.inc @ cad2bacd (v0.10.0) and #3680 @ f3b3b3ee (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
 // src/models/qwen4exp/prefill/kernels_body_entry.inc - each shape's entry points of kernels_body.inc: included by it
 // once per shape (Q4_NS, Q4_SHAPE), after every kernel part.
 namespace Q4_NS {
@@ -68,8 +68,8 @@ template <class RT>
 bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const float* rs, const float* w_norm,
                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 4 * sizeof(RT)) || !al(rs, 16) || !al(w_norm, 16) ||
+        !al(mixed, 16) || !al(mixed16, 8) || !al(mixed_h, 8) || !al(mixed16_lo, 8))
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
@@ -104,20 +104,47 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
 }
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
-                  void* stream) {
+                  void* stream, bool walk) {
+    if (walk && T > 0) {   // FLE
+        gr_silu_q_kernel<true><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, (int8_t*) lq, ls, T);
+        check("gr_silu_q");
+        const int64_t tiles = (int64_t) (N / UM_BD) * ((T + UM_BM - 1) / UM_BM);
+        gr_up_mix_f8_run_kernel<<<walk_grid(tiles, 2), 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, (int) tiles);
+        check("gr_up_mix_f8_run");
+        return;
+    }
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
-template <bool F8>
+// FLE: hc_read_run_kernel; only the 2048-wide shape has it
+template <int SRC, int NN>
+void hc_read_run(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint8_t* xq, float* xs, int64_t T, void* stream,
+                 const HcCombine& cb) {
+    if constexpr (NN == 2048) {
+        static std::atomic<bool> set[64];   // more than 48 KiB of shared memory a block: allowed once a device
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || !set[dev].load(std::memory_order_acquire)) {
+            cudaFuncSetAttribute(hc_read_run_kernel<SRC>, cudaFuncAttributeMaxDynamicSharedMemorySize, HW_SMEM<SRC>);
+            check("hc_read_run shared memory");
+            if (dev >= 0 && dev < 64) set[dev].store(true, std::memory_order_release);
+        }
+        hc_read_run_kernel<SRC><<<walk_grid(T, 1), 256 * HC, HW_SMEM<SRC>, (cudaStream_t) stream>>>(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, cb, (int) T);
+        check("hc_read_run");
+    }
+}
+template <bool F8, bool CS = false>
 void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
                uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cb != nullptr)
-        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    if (cb != nullptr && cb->D8 != nullptr) {   // FLE: the experts' rows as E4M3 codes
+        if (cb->k != 8) { basalt::log::error("basalt", "hc_read: %d picks of E4M3 rows", cb->k); std::exit(1); }
+        hc_read_kernel<true, 2, F8, CS><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    } else if (cb != nullptr)
+        hc_read_kernel<true, 1, F8, CS><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)
-        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<true, 0, F8, CS><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     else
-        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<false, 0, F8, false><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     check("hc_read");
 }
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
@@ -125,8 +152,16 @@ void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, c
     hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
-                float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
+                float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool once, bool walk) {
+    if (walk && N == 2048 && (cb == nullptr || cb->k == 8) && T > (int64_t) walk_grid(T, 1)) {   // FLE (up to a token an SM: Basalt's kernel, which loads no weights ahead)
+        if (cb != nullptr && cb->D8 != nullptr) hc_read_run<3, N>(R, nullptr, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, *cb);
+        else if (cb != nullptr) hc_read_run<2, N>(R, nullptr, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, *cb);
+        else if (bo != nullptr) hc_read_run<1, N>(R, bo, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, HcCombine{});
+        else hc_read_run<0, N>(R, nullptr, inj, w_norm, w_inj, eps, rs, xq, xs, T, stream, HcCombine{});
+        return;
+    }
+    if (once) hc_read_t<true, true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
+    else hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
@@ -140,6 +175,15 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
 void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream) {
     gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
     check("gr_write");
+}
+void gr_write_rows(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream, const HcCombine* cb) {   // FLE
+    if (T <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (cb == nullptr) gr_write_rows_kernel<1><<<(unsigned) T, N / 8, 0, s>>>(R, bo, inj, HcCombine{});
+    else if (cb->k != 8) { basalt::log::error("basalt", "gr_write_rows: %d picks", cb->k); std::exit(1); }
+    else if (cb->D8 != nullptr) gr_write_rows_kernel<3><<<(unsigned) T, N / 8, 0, s>>>(R, nullptr, inj, *cb);
+    else gr_write_rows_kernel<2><<<(unsigned) T, N / 8, 0, s>>>(R, nullptr, inj, *cb);
+    check("gr_write_rows");
 }
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
     gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
@@ -265,6 +309,12 @@ void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, cons
         default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
     }
     check("moe_combine16");
+}
+void moe_combine8(const HcCombine& cb, uint16_t* bo, int64_t T, void* stream) {   // FLE
+    if (T <= 0) return;
+    if (cb.k != 8 || cb.D8 == nullptr || cb.s8 == nullptr) { basalt::log::error("basalt", "moe_combine8: %d picks", cb.k); std::exit(1); }
+    moe_combine8_kernel<<<(unsigned) T, N / 8, 0, (cudaStream_t) stream>>>(cb, bo);
+    check("moe_combine8");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {
     if (rows <= 0) return;

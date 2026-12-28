@@ -28,7 +28,7 @@ struct NativeGeom {
     int up_type = -1;                 ///< the up rows' type and row bytes (-1: the gate's)
     size_t up_row = 0;
     int n_embd = 2560, n_ff = 640;    ///< layer hidden and expert intermediate widths
-    /// FLE (Ikarus): the combine inside the v2 down kernel - with `acc`, each down row is added, times wrow[row] (its
+    /// FLE: the combine inside the v2 down kernel - with `acc`, each down row is added, times wrow[row] (its
     /// pick's weight), into acc[src[row]] (FP32 [tokens][n_embd], zeroed by the caller) by atomic adds instead of being
     /// stored into `dm`; the order of the adds is not fixed (the sums differ from moe_combine's in the last bits).
     float* acc = nullptr;

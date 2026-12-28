@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define FLE_BASALT_API_VERSION 10  // 10: prefill stage 1b (fle_basalt_prompt_run), 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer, 8: V2c draft rows (mtp_vocab / mtp_catchup / mtp_step), 9: V2f window candidates and bundled head (fle_basalt_window_step_args::n_cand / kopf)
+#define FLE_BASALT_API_VERSION 12  // 12: fle_basalt_prompt_args::n_save ... embd_id, fle_basalt_mtp_rows_args::embd_type / embd_id, fle_basalt_caps, 11: fle_basalt_prompt_args::n_rows_max / host_pinned, 10: prefill stage 1b (fle_basalt_prompt_run), 2: S2a shadow functions, 3: S2b replace functions, 4: S4 windows (fle_basalt_window_run / _commit, rs_replay cells), 5: S5 q8_0 cells (fle_basalt_cells::rot), 6: S6 FLE_BASALT_E_WAIT, 7: V2 MTP draft layer, 8: V2c draft rows (mtp_vocab / mtp_catchup / mtp_step), 9: V2f window candidates and bundled head (fle_basalt_window_step_args::n_cand / kopf)
 
 enum {
     FLE_BASALT_OK          =  0,
@@ -88,9 +88,11 @@ typedef struct fle_basalt_moecache_ctl {
     uint32_t log_over;         // library: more fills than log_cap (FLE mirrors again)
     uint32_t stage_err;        // library: a miss found no slot (the plan of that layer is empty, the window is wrong)
     uint32_t n_stage_total;    // library: all fills so far
-    uint32_t reserved[5];
+    uint32_t reserved[5];      // [FLE_BASALT_MOECACHE_LENT], [FLE_BASALT_MOECACHE_ASKS], rest 0
     // then: int32 res_src[n_layer * n_expert], int32 own_src[n_slot_words], int32 log[log_cap][2] = { key, slot word }
 } fle_basalt_moecache_ctl;
+#define FLE_BASALT_MOECACHE_LENT 0   // library: that many slots lend their memory to the prompt chain (FLE_BASALT_PROMPT_LEIHE); the slot maps do not show it
+#define FLE_BASALT_MOECACHE_ASKS 1   // FLE: 1 = it calls fle_basalt_banks_return before its own graph reads or writes a bank while [FLE_BASALT_MOECACHE_LENT] is not 0
 
 // Marble V5c, Basalt side (FLE_BASALT_MOE_HYBRID=1 with FLE_BASALT_MOE_CACHE=1, 14.12.2026), LOSSY: a miss of a cached layer that is used by at
 // most `max_rows` rows of the window (0 = any) is not staged over the bus but computed by FLE's CPU pool from the host experts.
@@ -221,8 +223,13 @@ typedef struct fle_basalt_mtp_rows_args {
     uint64_t            wurf_n;         // index of the first drafted token (generated tokens of the request so far)
     float*              chain_feat;     // host [n_chain][FLE_WURF_FEAT] out
     // early stop: asked after every draft but the last (feat of the k drafts so far); 0 = the chain ends here.  NULL: always the whole chain
+    // the k drafts themselves stand in front of feat, in the same host block: ((const int32_t*) feat)[-16 + i] (FLE_KONTEXT_KOPIE reads them)
     int32_t           (*chain_weiter)(const float* feat, int32_t k);
     int32_t*            chain_got;      // host out: drafts of the chain (<= n_chain)
+    // API 12, fle_basalt_mtp_prompt only
+    uint64_t            embd_id;        // != 0: embd points into the rows a fle_basalt_prompt_run call named so: those still on the device are not uploaded again
+    int32_t             embd_type;      // 0 = F32, 1 = BF16 rows
+    int32_t             token_p1;       // step: the row's token id + 1, 0 = not named (FLE_BASALT_FRUEH: is the row launched ahead this one?)
 } fle_basalt_mtp_rows_args;
 int         fle_basalt_mtp_vocab_add(fle_basalt_ctx* ctx, const int32_t* ids, int32_t k);   // FLE_MTP_VOCAB_KONTEXT: tokens of the context join the shortlist (known ones are skipped, the oldest leave when full)
 int         fle_basalt_mtp_vocab(fle_basalt_ctx* ctx, const void* w_dev, const int32_t* ids_dev, int32_t n, int32_t w_type);   // FLE's shortlist head in place (n = 0: full head)
@@ -289,11 +296,35 @@ typedef struct fle_basalt_window_step_args {
                                     //     words [0, n_cand) token ids, words [FLE_BASALT_CAND_MAX, FLE_BASALT_CAND_MAX + n_cand) the logits (float bits, bit-identical to the
                                     //     logits row), word [2 * FLE_BASALT_CAND_MAX] = 1 when the row holds a NaN (its list is not valid: read the whole row)
     int32_t        cand_stride;     // out: int32 words per output row
-    int32_t        reserved2;
+    // FLE_BASALT_FRUEH (FLE_BASALT_CAPS_FRUEH): 0 = the whole window; 1 = launch it and return: the next call with 0 and the same rows waits for this one and fills the outputs
+    // (every other entry of the library drops it first: rolled back as a commit with n_keep = 0).  Needs n_cand, kopf and the two-stage head (logits_dev is not written and may be
+    // NULL), n_rows > 1, n_out0 = 0; FLE_BASALT_E_NOT_IMPL: nothing was launched.  2 = drop a launched window (nothing else is read)
+    int32_t        frueh;
 } fle_basalt_window_step_args;
 #define FLE_BASALT_CAND_MAX 64
 int         fle_basalt_window_run(fle_basalt_ctx* ctx, fle_basalt_window_step_args* args);
 int         fle_basalt_window_commit(fle_basalt_ctx* ctx, int32_t n_keep);
+// FLE_BASALT_VHEAD=1: a window with n_cand > 0 computes only the lists' logits exactly and leaves logits_dev unwritten.  This writes the whole rows (the bits of the plain head) of
+// the last window's output rows to logits_dev [n_rows - n_out0][n_vocab]; callable until the next window_run / replace_step.  1 = nothing to do (logits_dev already got whole rows).
+int         fle_basalt_window_rows(fle_basalt_ctx* ctx, float* logits_dev);
+// FLE_BASALT_FRUEH: called right after a window was launched with frueh = 1.  Behind that window, without the host: the card draws what the host will draw (the k best, the nucleus,
+// the temperature, the noise of fle_wurf.h), the draft layer's catch-up runs for the window's rows, then the layer of the next draft row at the place and with the token the card
+// expects.  fle_basalt_mtp_catchup and fle_basalt_mtp_step take these over when FLE's rows, position and token are the expected ones; otherwise they compute theirs as before.
+// The host's draw alone decides the text.  FLE_BASALT_E_NOT_IMPL: nothing was launched (the draft layer's state, the shortlist or the sampler do not fit).
+typedef struct fle_basalt_vorgriff_args {
+    int32_t             n_rows;         // rows of the launched window, 2..8
+    int32_t             pos;            // its first position
+    const int32_t*      tokens;         // host [n_rows]: its tokens: the sampled one, then the drafts
+    const float*        embd;           // host F32 [n_rows][2048]: their embedding rows in the draft file
+    const float*        h0;             // host F32 [8192]: the target's h row in front of the first token
+    const float*        h_rows;         // device F32 [n_rows][8192]: where the window writes its h rows, one behind the other
+    fle_basalt_cells    cells;          // the draft context, as in fle_basalt_mtp_rows_args
+    int32_t             art;            // 1 = the draw with noise, 2 = the largest logit
+    int32_t             top_k;          // 1 .. min(n_cand of the window, 32)
+    float               top_p, temp;
+    uint64_t            seed, n;        // fle_wurf.h: index of the token that the window's first row decides
+} fle_basalt_vorgriff_args;
+int         fle_basalt_vorgriff(fle_basalt_ctx* ctx, const fle_basalt_vorgriff_args* args);
 // test aid: the indexer state (tail, dead, pooled rows 0..n_pos/4+1, block_pos) of the QSA layers, GDN state + conv per GDN layer, PLE history, as host floats; returns the count or an error
 int64_t     fle_basalt_state_digest(fle_basalt_ctx* ctx, float* out, int64_t cap, int32_t n_pos);
 
@@ -317,8 +348,32 @@ typedef struct fle_basalt_prompt_args {
     double         ms_step;         // out
     int          (*ple_ready)(void* user);   // in, optional: the library calls it once before it first reads ple_embd (the caller may still be filling the rows while the
     void*          ple_user;                 //     first layer runs); 0 = the rows are complete.  NULL: ple_embd is complete at the call
+    int32_t        n_rows_max;      // in: the most rows a call will bring (sizes the chain's buffers at the first call); 0 = unknown (4096)
+    int32_t        host_pinned;     // in: 1 = embd and ple_embd are page-locked host memory (cudaHostAlloc) and stay valid until the call returns; 0 = pageable
+    // API 12.  All 0 / NULL: the call runs as in API 11.  fle_basalt_caps() says which of them the library serves.
+    // Checkpoints inside the rows (FLE_PROMPT_SCHNITTFREI): the recurrence state after the rows [0, save_rows[k]) goes to host memory while the chain runs on.  The recurrences end a
+    // slice at such a row, exactly as if the call had been cut there.  Complete when the call returns.  K / V and indexer cells are addressed by position and need nothing.
+    int32_t        n_save;          // in: states to save
+    int32_t        embd_type;       // in: type of embd and ple_embd: 0 = F32, 1 = BF16 rows [n_rows][2048], rounded like the chain does (to nearest, ties to even)
+    const int32_t* save_rows;       // in, host [n_save]: strictly ascending, 1 .. n_rows
+    const fle_basalt_cells* save_cells;      // in, host [n_save]: where state k goes: s[il] and r[il] of the GDN layers and ple_hist are PAGE-LOCKED HOST rows in the layout of the
+                                             //     write-back (replay: only the 3 / 9 committed columns are written, the pending ones stay as they are); the other fields are not read
+    void         (*save_ready)(void* user, int32_t k);   // in, optional: called once before anything is written to state k (its memory may still be read by another thread until then)
+    void*          save_user;
+    uint64_t       embd_id;         // in: != 0 names the embedding rows of this call: a call with the same id finds them on the device (next_embd, fle_basalt_mtp_prompt).  0 = no name
+    // the embedding rows of the NEXT call, uploaded while this one computes: asked once after the last launch.  Returns page-locked rows (type embd_type), their number and their id,
+    // valid until this call returns, or NULL: none
+    const void*  (*next_embd)(void* user, int32_t* n_rows, uint64_t* id);
+    void*          next_user;
 } fle_basalt_prompt_args;
 int         fle_basalt_prompt_run(fle_basalt_ctx* ctx, fle_basalt_prompt_args* args);
+#define FLE_BASALT_CAPS_SAVE 1      // n_save
+#define FLE_BASALT_CAPS_BF16 2      // embd_type = 1 (fle_basalt_prompt_args and fle_basalt_mtp_rows_args of fle_basalt_mtp_prompt)
+#define FLE_BASALT_CAPS_NEXT 4      // next_embd
+#define FLE_BASALT_CAPS_EMBD_ID 8   // fle_basalt_mtp_rows_args::embd_id
+#define FLE_BASALT_CAPS_FRUEH 16    // fle_basalt_window_step_args::frueh, fle_basalt_vorgriff
+int         fle_basalt_caps(void);  // the FLE_BASALT_CAPS_* the library serves
+int         fle_basalt_banks_return(fle_basalt_ctx* ctx);   // the lent slots of FLE's MoE cache hold their experts again (waits); nothing lent: returns at once
 
 // Stubs of S0 (FLE_BASALT_E_NOT_IMPL):
 int         fle_basalt_window(fle_basalt_ctx* ctx, const fle_basalt_window_args* args);
@@ -346,9 +401,13 @@ typedef int         (*fle_basalt_replace_writeback_t)(fle_basalt_ctx*, const fle
 typedef const char* (*fle_basalt_last_error_t)(void);
 typedef int         (*fle_basalt_window_run_t)(fle_basalt_ctx*, fle_basalt_window_step_args*);
 typedef int         (*fle_basalt_window_commit_t)(fle_basalt_ctx*, int32_t);
+typedef int         (*fle_basalt_window_rows_t)(fle_basalt_ctx*, float*);
 typedef int64_t     (*fle_basalt_state_digest_t)(fle_basalt_ctx*, float*, int64_t, int32_t);
 typedef int         (*fle_basalt_prompt_run_t)(fle_basalt_ctx*, fle_basalt_prompt_args*);
+typedef int         (*fle_basalt_caps_t)(void);
+typedef int         (*fle_basalt_banks_return_t)(fle_basalt_ctx*);
 typedef int         (*fle_basalt_mtp_prompt_t)(fle_basalt_ctx*, const fle_basalt_mtp_rows_args*);
+typedef int         (*fle_basalt_vorgriff_t)(fle_basalt_ctx*, const fle_basalt_vorgriff_args*);
 
 #ifdef __cplusplus
 }

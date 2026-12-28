@@ -1,5 +1,6 @@
 // Adapted from Basalt src/kernels/cuda/fp8_gemm.cu @ cad2bacd (v0.10.0): NInfer's row-scaled E4M3 TMA GEMM (Apache-2.0, see Basalt THIRD_PARTY_LICENSES and
-// licenses/LICENSE-Apache-2.0); taken unchanged into FLE by decision Nr. 1977 (prefill in FLE, FP8 hyper-connections).
+// licenses/LICENSE-Apache-2.0); taken into FLE by decision Nr. 1977 (prefill in FLE, FP8 hyper-connections).
+// FLE changes: Narrow64 and its rule from Basalt pull request #4022 (merged as e1f31a8a2), only for calls with Fp8A8Gemm::fine.
 // ===== BEGIN Apache-2.0 section (NInfer fp8 GEMM via Basalt) =====
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
@@ -9,6 +10,7 @@
 
 #include <cuda.h>
 
+#include <atomic>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -121,6 +123,26 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // CTAs a SM, a token tile's two row tiles launched next to each other (the second can find the activations in L2); the
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+// Narrower 64-row companion (same BlockK=128 and K order) when Narrow's 2 row tiles underfill the SMs on sliced calls (Basalt #4022).
+using Narrow64 = Fp8A8TmaMmaSchedule<64, 64, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+
+int device_sm_count() {   // 0: unknown
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int n = sms[dev].load(std::memory_order_relaxed);
+    if (n == 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        sms[dev].store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
@@ -130,7 +152,9 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     else if (g.tokens <= 256)
         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
     else if constexpr (std::is_same_v<Output, LinearF32Output>) {
-        if (g.rows == 256)
+        if (g.rows == 256 && g.fine && (g.tokens + 63) / 64 * 2 * 2 <= device_sm_count())
+            launch_fp8_a8_tma_mma<Narrow64>(p, out, LinearIdentityEpilogue{}, s);
+        else if (g.rows == 256)
             launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
         else
             launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);

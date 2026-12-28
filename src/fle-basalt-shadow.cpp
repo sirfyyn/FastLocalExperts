@@ -46,6 +46,7 @@
 #define private public
 #define protected public
 #include "llama-context.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -56,6 +57,10 @@
 
 #include "fle-basalt.h"
 #include "fle-basalt-moe-hybrid.h"   // Marble V5c, Basalt side: the CPU pool
+#include "../include/fle_wurf.h"        // fle_frueh_req
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -147,25 +152,62 @@ struct shadow_state {
     ub_rec              cur, prev;
     // Marble MoE (FLE_BASALT_MOE_CACHE=1): Basalt reads the cached experts from FLE's banks and stages its misses itself
     llama_moe_cache *           mc = nullptr;
+    int                         mc_layers = 0;   // layers whose experts are in host memory (FLE's MoE cache)
     fle_basalt_moecache_ctl *   mc_ctl = nullptr;
     ggml_backend_buffer_t       mc_buf = nullptr;
     uint64_t                    mc_gen = 0;      // generation of FLE's cache at the last mirror
     std::deque<std::string>     mc_names;        // names of the extra table entries (stable addresses)
     std::string                 mc_msg;          // start line of the MoE cache path, printed after a successful init
     std::unordered_set<const ggml_tensor *> mc_host; // host experts of the layers Basalt reads from the cache
+    fle_basalt_banks_return_t   mc_return = nullptr; // FLE_BASALT_PROMPT_LEIHE: brings back the slots the prompt chain borrowed
     uint64_t                    mc_fills = 0, mc_mirrors = 0;
     fle_mh::pool *              mh = nullptr;    // Marble V5c (FLE_BASALT_MOE_HYBRID=1, LOSSY): CPU pool for Basalt's thin misses; never freed
     std::vector<float>  embd_rows, ple_rows;     // [rows][2048]
+    // FLE_BASALT_PROMPT_PIN: the rows of the prompt chain's ubatches in page-locked memory ([pin_rows][2048] embedding, then PLE).  Never freed: CUDA may be gone before this object
+    ggml_backend_buffer_t pin_buf = nullptr;
+    size_t              pin_rows = 0;
+    bool                pin_off = false;
+    // FLE_BASALT_PROMPT_VORAUS: the rows behind the current prompt ubatch, filled into a second buffer of the same kind while the chain computes it; the ubatch that finds
+    // its rows there takes the buffer (the two change places)
+    struct voraus_t {
+        ggml_backend_buffer_t buf = nullptr;        // never freed, as pin_buf
+        size_t              rows = 0;
+        bool                off = false;            // no memory for the second buffer
+        bool                an = false;             // the server announces prompts (llama_fle_prompt_next)
+        std::vector<int32_t> wunsch;                // the tokens of the prompt, index = position (sequence 0)
+        int64_t             start = -1;             // >= 0: the job for the rows from this position on is due
+        const llama_model * model = nullptr;
+        int                 rows_max = 0;
+        // the job: written before the thread starts, idx and the rows by the thread
+        std::thread         th;
+        std::atomic<bool>   ok{false};
+        std::vector<int32_t> tok, idx;              // tokens of the rows, their PLE rows
+        int64_t             pos0 = -1;              // -1: nothing prepared
+        int                 n = 0;
+        uint64_t            id = 0;                 // name of these rows (fle_basalt_prompt_args::embd_id)
+        uint64_t            id_up = 0;              // rows with this name went up beside the last chain (FLE_BASALT_PROMPT_NEXT)
+        uint64_t            n_job = 0, n_take = 0, n_miss = 0;
+        double              ms_wait = 0;
+    } vor;
+    // whose embedding rows the first buffer (pin_buf) holds: the tokens, the position of row 0 (FLE_BASALT_MTP_ROWS)
+    std::vector<int32_t> pin_tok;
+    int64_t             pin_pos0 = -1;
+    uint64_t            pin_id = 0;              // their name for the library, never used twice (0: none)
+    uint64_t            row_ids = 0;             // names given so far
     uint64_t            n_win = 0, n_win_rows = 0, n_commit = 0, n_commit_cut = 0, n_handover_pend = 0, n_win_skip = 0;
     bool                prompt = false;          // Prefill S0: the current ubatch is a prompt ubatch Basalt takes (FLE_BASALT_PROMPT=1)
     uint64_t            n_prompt = 0, n_prompt_rows = 0, n_prompt_win = 0;
+    uint64_t            n_prompt_save = 0;       // FLE_PROMPT_SCHNITTFREI: states of checkpoints saved inside prompt ubatches
     bool                prompt_chain_off = false;
+    bool                prompt_chain_ok = false; // the library's prompt chain exists (a prompt ubatch ran through it)
+    bool                prompt_big_seen = false;
     struct ple_job_t {
         std::vector<std::thread> th;
         std::atomic<bool> ok{true};
     } ple_job;                                      // stage 1b: the PLE rows' threads of the current prompt ubatch
     double              ms_prompt_rows = 0;         // host rows of the prompt ubatches (embedding, PLE)
     bool                prompt_all = false;         // stage 1b: the current prompt ubatch has every row an output (logits of all rows from the chain's head)   // stage 1b: the library's prompt chain does not take this model (FLE_BASALT_E_NOT_IMPL)
+    bool                prompt_tail = false;   // the ubatch is the last few rows of a prompt (FLE_BASALT_PROMPT_TAIL)
     double              ms_prompt = 0;
     uint64_t            n_commit_early = 0;      // V2w: commits issued at the seq_rm after the acceptance (FLE_BASALT_COMMIT_NEBEN)
     double              ms_commit = 0;
@@ -177,6 +219,8 @@ struct shadow_state {
     uint32_t            kand_bad = 0;            // bit j: row j held a NaN logit, its list is not valid
     std::vector<int32_t> kand_ids;               // [rows][kand_n]
     std::vector<float>  kand_vals;               // [rows][kand_n]
+    const void *        rows_ctx = nullptr;      // FLE_BASALT_VHEAD: the context whose logits tensor rows_dst still lacks the whole rows of its last window
+    float *             rows_dst = nullptr;
     uint64_t            n_kand_win = 0, n_kand_rows = 0, n_kand_flush = 0, n_kand_pruef_rows = 0, n_kand_pruef_diff = 0, n_kand_nan = 0;
 
     ~shadow_state();
@@ -192,10 +236,12 @@ double now_ms() {
 // Basalt switched off by a failure: give its device memory back (weights, arena, MTP layer). Without this the 472 MiB of weights stayed
 // allocated after a failed hand-over and FLE's next allocations ran out (MARBLE-16GB-FIX, Befund 3). Only once Basalt owns no state:
 // a window Basalt owns is written back first (release_ownership), so the call waits for that and runs from the next pre-hook.
+void mc_before_banks();
 void release_broken() {
     if (!g.broken || g.bctx == nullptr || g.own_pos >= 0) {
         return;
     }
+    mc_before_banks();   // the library goes: slots its prompt chain borrowed come back now
     const fle_basalt_api * api = fle_basalt_get();
     if (api == nullptr || api->shutdown == nullptr) {
         return;
@@ -320,7 +366,7 @@ std::vector<fle_basalt_tensor> mc_setup(llama_context & lctx) {
         }
     }
     const int32_t n_words = mc->basalt_slot_words();
-    const uint32_t log_cap = 8192;
+    const uint32_t log_cap = std::getenv("FLE_BASALT_PROMPT_CHECK") != nullptr ? 1u << 20 : 8192u;   // the check runs hundreds of windows inside one call
     const size_t bytes = sizeof(fle_basalt_moecache_ctl) + 4ull * ((size_t) n_layer * n_expert + (size_t) n_words + 2ull * log_cap);
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(info[il_first].bank[0]->buffer));
     ggml_backend_buffer_type_t hbt = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
@@ -341,9 +387,19 @@ std::vector<fle_basalt_tensor> mc_setup(llama_context & lctx) {
     ctl->gen = 1;
     ctl->gen_seen = 0;
     g.mc = mc;
+    g.mc_layers = n_cached;
     g.mc_ctl = ctl;
     g.mc_buf = buf;
     g.mc_gen = mc->basalt_generation();
+#if defined(__linux__)
+    if (const fle_basalt_api * api = fle_basalt_get(); api != nullptr && api->handle != nullptr) {
+        g.mc_return = (fle_basalt_banks_return_t) dlsym(api->handle, "fle_basalt_banks_return");
+    }
+#endif
+    if (g.mc_return != nullptr) {
+        llama_moe_cache_before_banks = mc_before_banks;
+        ctl->reserved[FLE_BASALT_MOECACHE_ASKS] = 1;
+    }
     auto add = [&](const std::string & name, const void * data, int32_t type, int64_t n0, int64_t n1, int64_t n2, uint64_t nb) {
         g.mc_names.push_back(name);
         fle_basalt_tensor f{};
@@ -437,6 +493,18 @@ std::vector<fle_basalt_tensor> mc_setup(llama_context & lctx) {
     return extra;
 }
 
+// FLE's own graph is about to read the banks of its MoE cache: slots the prompt chain borrowed (FLE_BASALT_PROMPT_LEIHE) get their experts back first
+void mc_before_banks() {
+    if (g.mc_ctl == nullptr || g.bctx == nullptr || g.mc_return == nullptr || g.mc_ctl->reserved[FLE_BASALT_MOECACHE_LENT] == 0) {
+        return;
+    }
+    if (g.mc_return(g.bctx) != FLE_BASALT_OK) {
+        const fle_basalt_api * api = fle_basalt_get();
+        std::fprintf(stderr, "fle-basalt moe-cache: FATAL: the slots lent to the prompt chain did not come back: %s\n", api != nullptr && api->last_error ? api->last_error() : "?");
+        std::abort();
+    }
+}
+
 // before a window: mirror FLE's slot maps when FLE's own graph changed them
 void mc_before_window() {
     if (g.mc == nullptr) {
@@ -475,6 +543,13 @@ void mc_after_window() {
     }
     g.mc_fills += c->log_n;
     c->log_n = 0;
+}
+
+// fp4 variant: blk.N.ffn_{gate,up,down}_exps.scale, the matrix scales of NVFP4 experts; the library copies them wherever they are.  One left out
+// of the table because it lies in host memory would count as 1.0 there and give wrong outputs without a message
+bool is_expert_scale(const std::string & name) {
+    static const std::string end = "_exps.scale";
+    return name.size() > end.size() && name.compare(name.size() - end.size(), end.size(), end) == 0;
 }
 
 bool shadow_init(llama_context & lctx) {
@@ -523,7 +598,7 @@ bool shadow_init(llama_context & lctx) {
         }
         if (ggml_backend_buffer_is_host(t->buffer)) {
             ++n_host;
-            if (kv.first != "token_embd.weight" && g.mc_host.count(t) == 0) {
+            if (kv.first != "token_embd.weight" && !is_expert_scale(kv.first) && g.mc_host.count(t) == 0) {
                 continue;
             }
         }
@@ -597,7 +672,9 @@ bool fle_basalt_hooks_requested() {
 
 void fle_basalt_note_ple_rows(const int32_t * idx, size_t n) {
     g.ple_idx.assign(idx, idx + n);
-    g.cur.ple.assign(idx, idx + n);   // S4: kept with the tokens of the ubatch (the rows FLE leaves pending are recomputed by the next window)
+    if (!g.cur.tok.empty()) {
+        g.cur.ple.assign(idx, idx + n);   // S4: kept with the tokens of the ubatch (the rows FLE leaves pending are recomputed by the next window)
+    }
 }
 
 namespace {
@@ -612,6 +689,11 @@ int build_cells(llama_memory_hybrid_idx * hy, int64_t pos, bool full, fle_basalt
     const bool empty = full && pos == 0;
     if (empty && kv->seq_pos_max(0) >= 0) {
         why = "position 0 but the sequence holds cells";
+        return 1;
+    }
+    // the next rows lie at their positions only if nobody else holds cells of this stream (replace_run checks the same after the memory was applied, when it is too late to turn back)
+    if (full && (kv->v_cells[0].get_used() != (uint32_t) pos || (ki != nullptr && ki->v_cells[0].get_used() != (uint32_t) pos))) {
+        why = "the cache holds cells of another sequence";
         return 1;
     }
     if (full && !empty) {
@@ -763,6 +845,7 @@ void release_ownership(const char * why, int64_t next_pos = -1) {
     if (g.own_pos < 0) {
         return;
     }
+    fle_basalt_state_wait();   // FLE_CKPT_ASYNC: the write-back below overwrites the row the last checkpoint is still being read from
     llama_memory_hybrid_idx * hy = g.own_mem;
     if (g.win_n > 0) {
         const int keep = g.win_cut >= 0 ? g.win_cut : (next_pos >= 0 ? (int) (next_pos - g.own_pos) : g.win_n);
@@ -838,6 +921,8 @@ void record_ubatch(const llama_ubatch & ubatch) {
 }
 
 bool mtp_pre(llama_context & lctx, const llama_ubatch & ubatch);                              // V2c, below
+void marken_vor(llama_memory_hybrid_idx * hy, int64_t p0, fle_basalt_prompt_args & pa);         // FLE_PROMPT_SCHNITTFREI, below: the states wanted inside the rows of this call
+void marken_nach(const fle_basalt_prompt_args & pa);
 bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res);
 
 // Prefill S0 (FLE_BASALT_PROMPT=1, default off): prompt ubatches (more tokens than max_win) go to Basalt too, as committed 8-row windows
@@ -857,6 +942,19 @@ bool prompt_on() {
         return v;
     }();
     return on;
+}
+
+// what is on in the context that only FLE's graph computes, for every row: Basalt's kernels read the model's own weights.  nullptr: nothing
+const char * nur_fles_graph(const llama_context & lctx) {
+    if (lctx.loras != nullptr && !lctx.loras->empty()) {
+        return "a LoRA adapter is on";
+    }
+    for (int il = 0; lctx.cvec != nullptr && il < kNLayer; ++il) {
+        if (lctx.cvec->tensor_for(il) != nullptr) {
+            return "a control vector is on";
+        }
+    }
+    return nullptr;
 }
 
 bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
@@ -888,6 +986,7 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
     bool ours = prompt || (ubatch.n_tokens >= 1 && (int) ubatch.n_tokens <= g.max_win && ubatch.n_seqs == 1 && ubatch.token != nullptr && ubatch.pos != nullptr &&
                            ubatch.pos[0] > 0 && !lctx.cparams.embeddings);
     bool prompt_all = false;
+    bool tail = false;   // FLE_BASALT_PROMPT_TAIL (default 1): the last few rows of a prompt (2 .. max_win, only the last one with an output) as a prompt window instead of FLE's graph
     if (ours && ubatch.output != nullptr) {
         bool all_out = true, lead_none = true;
         for (int i = 0; i < (int) ubatch.n_tokens; ++i) {
@@ -898,7 +997,25 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
             prompt_all = !lead_none && all_out && prompt_s1b() && !g.prompt_chain_off;
             ours = lead_none || prompt_all;
         } else {
-            ours = all_out;
+            static const bool tail_on = [] { const char * v = std::getenv("FLE_BASALT_PROMPT_TAIL"); return v == nullptr || *v != '0'; }();
+            tail = tail_on && !all_out && lead_none && ubatch.n_tokens >= 2 && prompt_on() && prompt_s1b() && !g.prompt_chain_off && g.inited;
+            ours = all_out || tail;
+        }
+    }
+    if (ours) {
+        const char * grund = nur_fles_graph(lctx);
+        if (grund == nullptr && !lctx.sampling.samplers.empty()) {   // --backend-sampling: the output rows' tokens are drawn in the graph, and nobody reads their logits
+            for (int i = 0; grund == nullptr && ubatch.output != nullptr && i < (int) ubatch.n_tokens; ++i) {
+                grund = ubatch.output[i] != 0 ? "the target samples in its graph (--backend-sampling)" : nullptr;
+            }
+        }
+        if (grund != nullptr) {
+            ours = false;
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr, "fle-basalt replace: %s: FLE's own graph computes these rows, slower than Basalt's kernels\n", grund);
+            }
         }
     }
     // S6: only sequence 0 (Basalt's cells are those of sequence 0 at cell = position; with --parallel > 1 another slot's sequence is FLE's)
@@ -944,7 +1061,8 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
         ++g.n_paused;
         ours = false;
     }
-    g.prompt = ours && prompt;
+    g.prompt = ours && (prompt || tail);
+    g.prompt_tail = ours && tail;
     g.prompt_all = g.prompt && prompt_all;
     // without rs_replay (n_rs_seq = 0) FLE has no pending rows and no rollback: a window is committed whole by the next ubatch (teacher-forced evaluation, llama-kld-decode)
     if (!ours || g.broken) {
@@ -1034,7 +1152,7 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
                 ++g.n_win_skip;
                 return false;
             }
-            if (!g.prompt && n_pre > 8) {   // FLE 2.1 W8b: more than 8 rows in all run as two windows (replace_run)
+            if ((!g.prompt || g.prompt_tail) && n_pre > 8) {   // FLE 2.1 W8b: more than 8 rows in all run as two windows (replace_run)
                 skip("more than 8 pending rows");
                 return false;
             }
@@ -1082,6 +1200,7 @@ bool replace_pre(llama_context & lctx, const llama_ubatch & ubatch) {
 
 // one row: the embedding row of the token and the PLE row (the n-gram heads FLE gathered, scaled), both as F32 [2048]
 // stage 1b: the library's wait for the PLE rows (fle_basalt_prompt_args::ple_ready); idempotent
+void voraus_start();
 int ple_ready_join(void * user) {
     auto * j = (decltype(g.ple_job) *) user;
     for (auto & t : j->th) {
@@ -1090,6 +1209,7 @@ int ple_ready_join(void * user) {
         }
     }
     j->th.clear();
+    voraus_start();   // the row threads are free again: the next ubatch's rows (once per ubatch)
     return j->ok ? 0 : 1;
 }
 
@@ -1168,6 +1288,269 @@ bool fill_row(const llama_model & model, int32_t tok, const int32_t * ple_idx, f
     return true;
 }
 
+// FLE_BASALT_ROWS_BF16 (default 0): the prompt chain's embedding and PLE rows as BF16.  The chain rounds both to BF16 before it uses them, so the target computes the same bits;
+// the draft layer, which reads the same embedding rows, gets one more rounding.  Half the page-locked memory, half the buffers on the device, half the bus time.
+bool rows_bf16_on() {
+    static const bool on = [] {
+        const fle_basalt_api * api = env_is("FLE_BASALT_ROWS_BF16", "1") ? fle_basalt_get() : nullptr;
+        const char * c = std::getenv("FLE_BASALT_PROMPT_CHECK");   // (its reference windows read FP32 rows)
+        const bool v = api != nullptr && api->caps != nullptr && (api->caps() & FLE_BASALT_CAPS_BF16) != 0 && (c == nullptr || std::atoi(c) <= 0);
+        if (v) {
+            std::fprintf(stderr, "fle-basalt replace: prompt rows travel as BF16 (FLE_BASALT_ROWS_BF16)\n");
+        }
+        return v;
+    }();
+    return on;
+}
+size_t pin_row_bytes() {   // a row in the page-locked buffers
+    return (size_t) kEmbd * (rows_bf16_on() ? 2 : 4);
+}
+// the chain's rounding (bf() of its kernels): to nearest, ties to even
+void round_bf16(const float * x, void * out) {
+    uint16_t * y = (uint16_t *) out;
+    for (int i = 0; i < kEmbd; ++i) {
+        uint32_t u;
+        std::memcpy(&u, x + i, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        y[i] = (uint16_t) (u >> 16);
+    }
+}
+// fill_row in the type of the prompt rows
+bool fill_row_typ(const llama_model & model, int32_t tok, const int32_t * ple_idx, void * embd_out, void * ple_out, bool bf16) {
+    if (!bf16) {
+        return fill_row(model, tok, ple_idx, (float *) embd_out, (float *) ple_out);
+    }
+    const ggml_tensor * pt = model.per_layer_tok_embd;
+    if (ple_out != nullptr && pt != nullptr && pt->type == GGML_TYPE_BF16 && pt->data != nullptr && ple_idx != nullptr &&
+            (model.per_layer_tok_embd_s == nullptr || model.per_layer_tok_embd_scale == 1.0f)) {   // the table's rows as they are
+        const int nh = (int) model.hparams.ple_n_heads;
+        const size_t hb = (size_t) model.hparams.ple_head_dim * 2;
+        if (hb * nh == (size_t) kEmbd * 2) {
+            for (int h = 0; h < nh; ++h) {
+                std::memcpy((char *) ple_out + (size_t) h * hb, (const char *) pt->data + (size_t) ple_idx[h] * pt->nb[1], hb);
+            }
+            ple_out = nullptr;
+            if (embd_out == nullptr) {
+                return true;
+            }
+        }
+    }
+    float e[kEmbd], p[kEmbd];
+    if (!fill_row(model, tok, ple_idx, embd_out != nullptr ? e : nullptr, ple_out != nullptr ? p : nullptr)) {
+        return false;
+    }
+    if (embd_out != nullptr) {
+        round_bf16(e, embd_out);
+    }
+    if (ple_out != nullptr) {
+        round_bf16(p, ple_out);
+    }
+    return true;
+}
+
+// the most rows a prompt ubatch of this context brings, with the rows FLE left pending (<= 8)
+int prompt_rows_max(const llama_context & lctx) {
+    return (int) (lctx.fle_pub_big > 0 ? lctx.fle_pub_big : lctx.cparams.n_ubatch) + 8;
+}
+
+// page-locked memory for the embedding and PLE rows of `rows` prompt rows; nullptr: none to be had
+ggml_backend_buffer_t prompt_pin_alloc(const llama_model & model, size_t rows) {
+    ggml_backend_dev_t dev = model.dev_output();
+    ggml_backend_buffer_type_t hbt = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    ggml_backend_buffer_t b = hbt != nullptr ? ggml_backend_buft_alloc_buffer(hbt, 2 * rows * pin_row_bytes()) : nullptr;
+    if (b != nullptr && ggml_backend_buffer_get_type(b) != hbt) {   // the CUDA backend hands out plain CPU memory when the page lock fails
+        ggml_backend_buffer_free(b);
+        b = nullptr;
+    }
+    return b;
+}
+
+bool voraus_on() {
+    static const bool on = !env_is("FLE_BASALT_PROMPT_VORAUS", "0") && !env_is("FLE_BASALT_PROMPT_PIN", "0");
+    return on;
+}
+
+// the second buffer, as large as the first one
+bool voraus_buf(const llama_model & model, size_t rows) {
+    auto & v = g.vor;
+    if (v.off || v.rows >= rows) {
+        return !v.off;
+    }
+    if (v.th.joinable()) {
+        v.th.join();
+    }
+    v.pos0 = -1;
+    if (v.buf != nullptr) {
+        ggml_backend_buffer_free(v.buf);
+        v.rows = 0;
+    }
+    v.buf = prompt_pin_alloc(model, rows);
+    if (v.buf == nullptr) {
+        v.off = true;
+        std::fprintf(stderr, "fle-basalt replace: no page-locked memory for a second set of prompt rows: they are filled between the ubatches (FLE_BASALT_PROMPT_VORAUS)\n");
+        return false;
+    }
+    v.rows = rows;
+    return true;
+}
+
+// starts the job for the rows from g.vor.start on (set by replace_run, once per prompt ubatch)
+void voraus_start() {
+    auto & v = g.vor;
+    const int64_t p0 = v.start;
+    v.start = -1;
+    if (p0 < 0 || v.model == nullptr || g.pin_rows == 0) {
+        return;
+    }
+    const int n = (int) std::min<int64_t>((int64_t) v.wunsch.size() - p0, v.rows_max);
+    if (n < 256 || !voraus_buf(*v.model, std::max(g.pin_rows, (size_t) n))) {   // the last rows of a prompt take no time
+        return;
+    }
+    if (v.th.joinable()) {
+        v.th.join();
+    }
+    static const int nt_env = std::getenv("FLE_BASALT_ROWS_THREADS") != nullptr ? std::max(1, std::atoi(std::getenv("FLE_BASALT_ROWS_THREADS"))) : 8;
+    const int nt = std::max(1, std::min((nt_env + 1) / 2, n / 256));   // half the threads: there is time, and the chain's own thread keeps its core
+    v.tok.assign(v.wunsch.begin() + p0, v.wunsch.begin() + p0 + n);
+    v.ok = false;
+    v.pos0 = p0;
+    v.n = n;
+    v.id = ++g.row_ids;
+    ++v.n_job;
+    const size_t zb = pin_row_bytes();
+    const bool bf16 = rows_bf16_on();
+    char * embd = (char *) ggml_backend_buffer_get_base(v.buf);
+    char * ple = embd + v.rows * zb;
+    try {
+        v.th = std::thread([&v, embd, ple, p0, n, nt, zb, bf16] {
+            const llama_model & model = *v.model;
+            const int nh = (int) model.hparams.ple_n_heads;
+            v.idx.resize((size_t) n * nh);
+            const int64_t vor = std::min<int64_t>(p0, LLAMA_MAX_PLE_NGRAM);   // tokens before the first row that reach into its n-grams
+            fle_ple_rows_of(model.hparams, v.wunsch.data() + (p0 - vor), vor, n, v.idx.data());
+            const bool cold = ple_rows_cold(model, v.idx.data(), v.idx.size());
+            std::atomic<bool> gut{true};
+            auto teil = [&](int w) {
+                const int a = (int) ((int64_t) n * w / nt), b = (int) ((int64_t) n * (w + 1) / nt);
+                if (cold) {   // as in replace_run: the disk works on the whole part at once
+                    llama_prefetch_rows(model.per_layer_tok_embd, v.idx.data() + (size_t) a * nh, (size_t) (b - a) * nh);
+                }
+                for (int i = a; i < b && gut.load(std::memory_order_relaxed); ++i) {
+                    if (!fill_row_typ(model, v.tok[(size_t) i], v.idx.data() + (size_t) i * nh, embd + (size_t) i * zb, ple + (size_t) i * zb, bf16)) {
+                        gut = false;
+                    }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int w = 1; w < nt; ++w) {
+                th.emplace_back(teil, w);
+            }
+            teil(0);
+            for (auto & x : th) {
+                x.join();
+            }
+            v.ok = gut.load();
+        });
+    } catch (const std::system_error &) {
+        v.pos0 = -1;   // no thread: the rows are filled when they are needed
+    }
+}
+
+// the rows of this ubatch were prepared: the two buffers change places, embd / ple = its rows.  Everything the rows depend on is compared, the PLE rows with the ones
+// set_input gathered from FLE's own cells
+bool voraus_take(const llama_ubatch & ubatch, int T, int nh, float *& embd, float *& ple) {
+    auto & v = g.vor;
+    if (v.pos0 < 0) {
+        return false;
+    }
+    if (v.pos0 != ubatch.pos[0] || T > v.n || std::memcmp(v.tok.data(), ubatch.token, (size_t) T * sizeof(int32_t)) != 0) {
+        ++v.n_miss;   // the thread is joined before the next job or the end
+        return false;
+    }
+    const double t0 = now_ms();
+    if (v.th.joinable()) {
+        v.th.join();
+    }
+    v.ms_wait += now_ms() - t0;
+    v.pos0 = -1;
+    if (!v.ok || std::memcmp(v.idx.data(), g.ple_idx.data(), (size_t) T * nh * sizeof(int32_t)) != 0) {
+        ++v.n_miss;
+        return false;
+    }
+    std::swap(g.pin_buf, v.buf);
+    std::swap(g.pin_rows, v.rows);
+    g.pin_id = v.id;
+    embd = (float *) ggml_backend_buffer_get_base(g.pin_buf);
+    ple = (float *) ((char *) embd + g.pin_rows * pin_row_bytes());
+    ++v.n_take;
+    return true;
+}
+
+// FLE_BASALT_PROMPT_NEXT: the library has launched the whole chain of an ubatch and asks for the embedding rows of the next one, to send them beside it
+bool next_on() {
+    static const bool on = !env_is("FLE_BASALT_PROMPT_NEXT", "0") && (fle_basalt_get()->caps == nullptr ? 0 : fle_basalt_get()->caps() & FLE_BASALT_CAPS_NEXT) != 0;
+    return on;
+}
+const void * naechste_zeilen(void * /*user*/, int32_t * n, uint64_t * id) {
+    auto & v = g.vor;
+    if (v.pos0 < 0 || v.buf == nullptr) {
+        return nullptr;
+    }
+    if (v.th.joinable()) {   // (the chain has several hundred ms to go)
+        v.th.join();
+    }
+    if (!v.ok) {
+        return nullptr;
+    }
+    *n = v.n;
+    *id = v.id_up = v.id;
+    return ggml_backend_buffer_get_base(v.buf);
+}
+
+// the library's question for the PLE rows of an ubatch whose rows were prepared: they are complete, but their upload would share the bus with the embedding rows the first
+// layer is waiting for.  So the answer comes when those are over (user: the time in ms); the device has the first layer to compute meanwhile
+int ple_ready_nach(void * user) {
+    const double t_frei = *(const double *) user;
+    while (now_ms() < t_frei) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return 0;
+}
+
+// FLE_BASALT_PROMPT_PIN (default on, 0 = std::vector as before): the prompt chain's rows in page-locked memory, so its uploads need no staging copy.
+// Only for fle_basalt_prompt_run, which is done with the rows when it returns.  false: use the vectors
+bool prompt_pin(const llama_context & lctx, int n_rows, float *& embd, float *& ple) {
+    static const bool on = !env_is("FLE_BASALT_PROMPT_PIN", "0");
+    if (!on || g.pin_off) {
+        return false;
+    }
+    if (g.pin_rows < (size_t) n_rows) {
+        if (g.pin_buf != nullptr) {
+            ggml_backend_buffer_free(g.pin_buf);
+            g.pin_buf = nullptr;
+            g.pin_rows = 0;
+        }
+        const size_t rows = (size_t) std::max(n_rows, prompt_rows_max(lctx));
+        const size_t bytes = 2 * rows * pin_row_bytes();
+        ggml_backend_buffer_t b = prompt_pin_alloc(lctx.model, rows);
+        if (b == nullptr) {
+            g.pin_off = true;
+            std::fprintf(stderr, "fle-basalt replace: no page-locked memory for the prompt rows (%.1f MiB): pageable rows\n", bytes / 1048576.0);
+            return false;
+        }
+        g.pin_buf = b;
+        g.pin_rows = rows;
+        std::fprintf(stderr, "fle-basalt replace: prompt rows page-locked, %.1f MiB for %zu rows (FLE_BASALT_PROMPT_PIN)\n", bytes / 1048576.0, rows);
+        if (g.vor.an && voraus_on() && voraus_buf(lctx.model, rows)) {   // now, with the first ubatch (the server's warm-up), and not in the middle of a prompt
+            std::fprintf(stderr, "fle-basalt replace: a second set for the rows of the next ubatch, filled while the chain runs (FLE_BASALT_PROMPT_VORAUS)\n");
+        }
+    }
+    embd = (float *) ggml_backend_buffer_get_base(g.pin_buf);
+    ple = (float *) ((char *) embd + g.pin_rows * pin_row_bytes());
+    g.pin_id = ++g.row_ids;   // the caller fills them now
+    return true;
+}
+
 // FLE's embedding row and PLE row of the token (host), as the S2a shadow computes them (T = 1: the rows noted by set_input)
 bool compute_rows(const llama_model & model, int32_t tok) {
     const int nh = (int) model.hparams.ple_n_heads;
@@ -1182,8 +1565,15 @@ bool compute_rows(const llama_model & model, int32_t tok) {
 
 bool fle_basalt_shadow_pre(llama_context & lctx, const llama_ubatch & ubatch) {
     g.kand_n = 0;   // V2f: lists belong to the ubatch that produced them
+    if (g.rows_ctx == (const void *) &lctx) {
+        g.rows_dst = nullptr;   // and so do rows nobody asked for
+    }
     if (mode() == 2) {
-        return replace_pre(lctx, ubatch);
+        const bool ours = replace_pre(lctx, ubatch);
+        if (!ours) {
+            fle_basalt_state_wait();   // FLE_CKPT_ASYNC: FLE's own graph writes the recurrent row
+        }
+        return ours;
     }
     if (mode() != 1 || g.broken) {
         return false;
@@ -1238,7 +1628,104 @@ bool fle_basalt_shadow_pre(llama_context & lctx, const llama_ubatch & ubatch) {
 }
 
 // S2b / S4: the step (T = 1) or the window (T = 2..4, plus the rows FLE left pending) instead of graph_compute (the graph is built, its inputs are set, the memory is applied)
-bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+// ---------------------------------------------------------------------------------------------------------------- FLE_BASALT_FRUEH
+// The host off the way between two decode windows (bits, default 0):
+//   1  the next window is launched as soon as the draft chain has ended.  Its rows are filled while the chain runs, one per draft.  The server's own batch, graph and inputs follow while
+//      the card computes; replace_run_basalt then finds the window under way.  The library compares every row bit for bit and computes the window again where FLE wants another one.
+//   2  (needs 1) the draft layer's catch-up and the layer of its next first row are launched behind that window, with the acceptance and the next token drawn on the card.  FLE's own
+//      acceptance follows as before and alone decides; the rows are taken over when it names the same position and token.
+// One sequence only (common/speculative.cpp asks for it with --parallel 1).
+extern "C" LLAMA_API bool llama_fle_ple_kalt(void);
+
+namespace {
+struct frueh_state {
+    bool da = false;                        // req belongs to the chain that runs next
+    fle_frueh_req req{};
+    int32_t n_cand = 0, kopf = 0;           // how FLE asked for its last window
+    std::vector<float> embd, ple, embd_dft; // [8][2048] each
+    std::vector<int32_t> idx;               // [8][heads] n-gram rows
+    int32_t text[16 + 8] = {};              // the tokens before the window, then its rows
+    int     n_zeilen = 0;                   // rows of the window that are filled
+    int     n_angesagt = 0;                 // rows announced to the kernel (the n-gram table is not in RAM), row 0 by common/speculative.cpp
+    fle_basalt_vorgriff_t vorgriff = nullptr;
+    bool    gesucht = false;
+    double  ms_zeilen = 0;                  // host time of this window's rows
+    uint64_t n_fehler = 0;
+} fr;
+
+int frueh_bits() {
+    static const int n = [] {
+        const char * e = std::getenv("FLE_BASALT_FRUEH");
+        int b = e != nullptr ? std::atoi(e) : 0;
+        if ((b & 1) == 0) {
+            b = 0;
+        }
+        if (b != 0) {
+            std::fprintf(stderr, "fle-basalt: FLE_BASALT_FRUEH=%d: the next window is launched at the end of the draft chain%s\n", b,
+                         (b & 2) != 0 ? ", the draft layer's next row behind it" : "");
+        }
+        return b;
+    }();
+    return n;
+}
+
+// rows 0 .. n - 1 of the next window (row 0 = the sampled token, then the drafts in fr.text) as replace_run_basalt fills them
+bool frueh_zeilen(int n) {
+    const llama_model & model = *g.model_key;
+    const int nh = (int) model.hparams.ple_n_heads;
+    const double t0 = now_ms();
+    for (; fr.n_zeilen < n; ++fr.n_zeilen) {
+        const int i = fr.n_zeilen;
+        int32_t * idx = fr.idx.data() + (size_t) i * nh;
+        fle_ple_rows_of(model.hparams, fr.text, fr.req.n_vor + i, 1, idx);
+        if (!fill_row(model, fr.text[fr.req.n_vor + i], idx, fr.embd.data() + (size_t) i * kEmbd, fr.ple.data() + (size_t) i * kEmbd)) {
+            return false;
+        }
+    }
+    fr.ms_zeilen += now_ms() - t0;
+    return true;
+}
+
+// rows von .. bis - 1 of the next window announced to the kernel, all heads at once (fr.text holds their tokens); nothing while the table is in RAM
+void frueh_ansagen(int von, int bis) {
+    const llama_model & model = *g.model_key;
+    if (von >= bis || !llama_fle_ple_kalt() || model.per_layer_tok_embd == nullptr || !model.can_prefetch.count(model.per_layer_tok_embd)) {
+        return;
+    }
+    const int nh = (int) model.hparams.ple_n_heads;
+    int32_t * idx = fr.idx.data() + (size_t) von * nh;   // (frueh_zeilen computes them again when it reads)
+    fle_ple_rows_of(model.hparams, fr.text, fr.req.n_vor + von, bis - von, idx);
+    llama_prefetch_rows(model.per_layer_tok_embd, idx, (size_t) (bis - von) * nh);
+}
+}  // namespace
+
+void fle_basalt_frueh(const llama_context * ctx_tgt, const fle_frueh_req * req);   // called from llama-context.cpp
+void fle_basalt_frueh(const llama_context * ctx_tgt, const fle_frueh_req * req) {   // after chain_request: this draft's chain ends with the launch of the next window
+    fr.da = false;
+    if (req == nullptr || frueh_bits() == 0 || mode() != 2 || !g.inited || g.broken || g.ctx_key != ctx_tgt || g.model_key == nullptr || g.mc != nullptr || g.pause > 0 ||
+        g.own_pos != req->pos0 || g.win_n != 0 || g.n_pre != 0 || fr.n_cand <= 0 || fr.kopf != 1 || req->plan == nullptr || req->n_vor < 0 || req->n_vor > 16) {
+        return;
+    }
+    const fle_basalt_api * api = fle_basalt_get();
+    if (api == nullptr || api->caps == nullptr || (api->caps() & FLE_BASALT_CAPS_FRUEH) == 0) {
+        return;
+    }
+    if (fr.embd.empty()) {
+        fr.embd.resize((size_t) 8 * kEmbd);
+        fr.ple.resize((size_t) 8 * kEmbd);
+        fr.embd_dft.resize((size_t) 8 * kEmbd);
+        fr.idx.resize((size_t) 8 * g.model_key->hparams.ple_n_heads);
+    }
+    fr.req = *req;
+    std::copy(req->vor, req->vor + req->n_vor, fr.text);
+    fr.text[req->n_vor] = req->id_last;
+    fr.n_zeilen = 0;
+    fr.n_angesagt = 1;
+    fr.ms_zeilen = 0;
+    fr.da = true;
+}
+
+static bool replace_run_basalt(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
     if (g.inited && &lctx != g.ctx_key) {
         return fle_basalt_mtp_on() && mtp_run(lctx, ubatch, res);   // V2c: the draft context
     }
@@ -1303,12 +1790,34 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         const double t_sync_end = now_ms();
         g.ms_sync += t_sync_end - t0;
         const int n_rows = n_pre + T;
-        if (g.embd_rows.size() < (size_t) n_rows * kEmbd) {
-            g.embd_rows.resize((size_t) n_rows * kEmbd);
-            g.ple_rows.resize((size_t) n_rows * kEmbd);
+        // experts in host memory: the prompt chain streams every expert of every host layer whatever the number of rows, the 8-row windows only those the rows select:
+        // prompt ubatches below FLE_BASALT_PROMPT_MIN rows (default 8 + 3 per host layer, 0 = always the chain) take the windows
+        static const int prompt_min = std::getenv("FLE_BASALT_PROMPT_MIN") != nullptr ? std::max(0, std::atoi(std::getenv("FLE_BASALT_PROMPT_MIN"))) : 8 + 3 * g.mc_layers;   // 128 at 40 host layers: the chain's fixed cost is their bus time
+        const bool prompt_small = g.prompt_tail || (g.prompt && prompt_s1b() && !g.prompt_all && g.mc != nullptr && n_pre < 8 && n_rows < prompt_min);
+        if (prompt_small && !g.prompt_tail) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                std::fprintf(stderr, "fle-basalt replace: prompt ubatches below %d rows run as 8-row windows (experts in host memory; FLE_BASALT_PROMPT_MIN)\n", prompt_min);
+            }
+        }
+        const bool chain = g.prompt && prompt_s1b() && !g.prompt_chain_off && api->prompt_run != nullptr;
+        float * embd_p = nullptr;   // [n_rows][2048]: page-locked for the prompt chain, else the vectors
+        float * ple_p = nullptr;
+        const bool bereit = chain && !prompt_small && n_pre == 0 && voraus_take(ubatch, T, nh, embd_p, ple_p);   // FLE_BASALT_PROMPT_VORAUS: both kinds of rows are there
+        const bool pinned = bereit || (chain && !(rows_bf16_on() && prompt_small) && prompt_pin(lctx, n_rows, embd_p, ple_p));   // (the windows of a small ubatch read FP32 rows)
+        const bool bf16 = pinned && rows_bf16_on();
+        const size_t zb = (size_t) kEmbd * (bf16 ? 2 : 4);   // bytes of a row
+        if (!pinned) {
+            if (g.embd_rows.size() < (size_t) n_rows * kEmbd) {
+                g.embd_rows.resize((size_t) n_rows * kEmbd);
+                g.ple_rows.resize((size_t) n_rows * kEmbd);
+            }
+            embd_p = g.embd_rows.data();
+            ple_p = g.ple_rows.data();
         }
         for (int j = 0; j < n_pre; ++j) {
-            if (!fill_row(lctx.model, g.prev.tok[(size_t) j], g.prev.ple.data() + (size_t) j * nh, g.embd_rows.data() + (size_t) j * kEmbd, g.ple_rows.data() + (size_t) j * kEmbd)) {
+            if (!fill_row_typ(lctx.model, g.prev.tok[(size_t) j], g.prev.ple.data() + (size_t) j * nh, (char *) embd_p + (size_t) j * zb, (char *) ple_p + (size_t) j * zb, bf16)) {
                 std::fprintf(stderr, "fle-basalt replace: FATAL: rows of the pending tokens not available\n");
                 std::abort();
             }
@@ -1320,16 +1829,18 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         // stage 1b: the PLE rows (random reads of the mapped table) on threads that run on while the chain computes layer 0 (the library waits for them through
         // ple_ready before layer 1); here only the embedding rows.  FLE_BASALT_PLE_OVERLAP=0: both here.
         static const bool ple_overlap = !env_is("FLE_BASALT_PLE_OVERLAP", "0");
-        const bool ple_later = g.prompt && prompt_s1b() && !g.prompt_chain_off && api->prompt_run != nullptr && ple_overlap && T >= 256;
+        const bool ple_later = chain && ple_overlap && T >= 256 && !prompt_small && !bereit;
         auto fill_part = [&](int a, int b) {
             for (int i = a; i < b && fill_ok.load(std::memory_order_relaxed); ++i) {
-                if (!fill_row(lctx.model, ubatch.token[i], g.ple_idx.data() + (size_t) i * nh, g.embd_rows.data() + (size_t) (n_pre + i) * kEmbd,
-                              ple_later ? nullptr : g.ple_rows.data() + (size_t) (n_pre + i) * kEmbd)) {
+                if (!fill_row_typ(lctx.model, ubatch.token[i], g.ple_idx.data() + (size_t) i * nh, (char *) embd_p + (size_t) (n_pre + i) * zb,
+                                  ple_later ? nullptr : (char *) ple_p + (size_t) (n_pre + i) * zb, bf16)) {
                     fill_ok = false;
                 }
             }
         };
-        if (nthr <= 1) {
+        if (bereit) {
+            // nothing to fill
+        } else if (nthr <= 1) {
             fill_part(0, T);
         } else {
             std::vector<std::thread> th;
@@ -1351,17 +1862,22 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
             const bool cold = ple_rows_cold(lctx.model, g.ple_idx.data(), (size_t) T * nh);
             for (int w = 0; w < nt; ++w) {
                 const int a = (int) ((int64_t) T * w / nt), b = (int) ((int64_t) T * (w + 1) / nt);
-                g.ple_job.th.emplace_back([&lctx, &ubatch, nh, n_pre, a, b, cold] {
+                g.ple_job.th.emplace_back([&lctx, &ubatch, nh, n_pre, a, b, cold, ple_p, zb, bf16] {
                     if (cold) {   // announce the whole part first: the disk then works on hundreds of rows at once instead of one per thread
                         llama_prefetch_rows(lctx.model.per_layer_tok_embd, g.ple_idx.data() + (size_t) a * nh, (size_t) (b - a) * nh);
                     }
                     for (int i = a; i < b; ++i) {
-                        if (!fill_row(lctx.model, ubatch.token[i], g.ple_idx.data() + (size_t) i * nh, nullptr, g.ple_rows.data() + (size_t) (n_pre + i) * kEmbd)) {
+                        if (!fill_row_typ(lctx.model, ubatch.token[i], g.ple_idx.data() + (size_t) i * nh, nullptr, (char *) ple_p + (size_t) (n_pre + i) * zb, bf16)) {
                             g.ple_job.ok = false;
                         }
                     }
                 });
             }
+        }
+        if (pinned) {
+            g.pin_tok.assign(g.prev.tok.begin(), g.prev.tok.begin() + n_pre);
+            g.pin_tok.insert(g.pin_tok.end(), ubatch.token, ubatch.token + T);
+            g.pin_pos0 = pos - n_pre;
         }
         if (g.prompt) {
             g.ms_prompt_rows += now_ms() - t_sync_end;
@@ -1381,16 +1897,20 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
             }
             const double t_lib0 = now_ms();
             g.ms_rows += t_lib0 - t_sync_end;
-            if (prompt_s1b() && api->prompt_run != nullptr && !g.prompt_chain_off) {
+            if (prompt_s1b() && api->prompt_run != nullptr && !g.prompt_chain_off && !prompt_small) {
                 // stage 1b: all rows (FLE's pending rows first) in one call; the arena advances by all of them
                 std::vector<int32_t> hidx;
                 fle_basalt_prompt_args pa{};
                 pa.pos = (int32_t) g.own_pos;
                 pa.n_rows = n_pre + T;
                 pa.n_out0 = n_pre;
+                pa.n_rows_max = (int32_t) prompt_rows_max(lctx);   // FLE_BASALT_PROMPT_UB or -ub, plus FLE's pending rows
+                pa.host_pinned = pinned ? 1 : 0;
+                pa.embd_type = bf16 ? 1 : 0;
+                pa.embd_id = pinned ? g.pin_id : 0;
                 pa.n_vocab = kVocab;
-                pa.embd = g.embd_rows.data();
-                pa.ple_embd = g.ple_rows.data();
+                pa.embd = embd_p;
+                pa.ple_embd = ple_p;
                 pa.logits_dev = n_out_ub >= 1 ? (float *) tl->data : nullptr;
                 if (!g.ple_job.th.empty()) {
                     pa.ple_ready = ple_ready_join;
@@ -1410,6 +1930,29 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
                     pa.h_dev[1] = (float *) pth->data;
                     pa.h_ld[1] = (int64_t) pth->nb[1];
                 }
+                // FLE_BASALT_PROMPT_VORAUS: the rows behind this ubatch, now or (PLE threads still at work) from ple_ready_join
+                if (voraus_on() && g.vor.an && pinned && pos + T < (int64_t) g.vor.wunsch.size() &&
+                    std::memcmp(g.vor.wunsch.data() + pos, ubatch.token, (size_t) T * sizeof(int32_t)) == 0) {
+                    g.vor.model = &lctx.model;
+                    g.vor.rows_max = prompt_rows_max(lctx) - 8;
+                    g.vor.start = pos + T;
+                    if (g.ple_job.th.empty()) {
+                        voraus_start();
+                    }
+                    // (with a borrowed ring the library fetches ahead only when a next call is announced: a rest too short for the chain is none)
+                    static const bool leihe = std::getenv("FLE_BASALT_PROMPT_LEIHE") != nullptr && (std::atoi(std::getenv("FLE_BASALT_PROMPT_LEIHE")) & 1) != 0;
+                    if (next_on() && !(leihe && g.mc != nullptr && (int64_t) g.vor.wunsch.size() - (pos + T) < prompt_min)) {
+                        pa.next_embd = naechste_zeilen;
+                    }
+                }
+                static const bool ple_nach = !env_is("FLE_BASALT_PROMPT_VORAUS", "2");   // 2: both uploads at once
+                double t_frei = 0;
+                if (bereit && ple_nach && T >= 256) {
+                    t_frei = g.vor.id_up == g.pin_id ? 0 : now_ms() + (double) T * (double) zb / 17.0e6;   // the embedding rows at 20 GB/s (measured 18 to 29) and the call's start
+                    pa.ple_ready = ple_ready_nach;
+                    pa.ple_user = &t_frei;
+                }
+                marken_vor(hy, g.own_pos, pa);
                 mc_before_window();
                 const int pr = api->prompt_run(g.bctx, &pa);
                 mc_after_window();
@@ -1420,12 +1963,33 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
                     std::abort();
                 } else if (pr == FLE_BASALT_E_NOT_IMPL) {
                     g.prompt_chain_off = true;   // the library said why on stderr; the S0 windows below take this and every later prompt ubatch
+                    if (bf16) {                  // ... and they read FP32 rows
+                        g.embd_rows.resize((size_t) n_rows * kEmbd);
+                        g.ple_rows.resize((size_t) n_rows * kEmbd);
+                        embd_p = g.embd_rows.data();
+                        ple_p = g.ple_rows.data();
+                        for (int j = 0; j < n_rows; ++j) {
+                            const int i = j - n_pre;
+                            if (!fill_row(lctx.model, i < 0 ? g.prev.tok[(size_t) j] : ubatch.token[i], i < 0 ? g.prev.ple.data() + (size_t) j * nh : g.ple_idx.data() + (size_t) i * nh,
+                                          embd_p + (size_t) j * kEmbd, ple_p + (size_t) j * kEmbd)) {
+                                std::fprintf(stderr, "fle-basalt replace: FATAL: the prompt rows are not available\n");
+                                std::abort();
+                            }
+                        }
+                    }
                 } else if (pr != FLE_BASALT_OK) {
                     std::fprintf(stderr, "fle-basalt replace: FATAL: prompt chain failed at position %d (%d rows, %d): %s\n", pa.pos, pa.n_rows, pr,
                                  api->last_error ? api->last_error() : "?");
                     std::abort();
                 } else {
+                    marken_nach(pa);
                     g.own_pos += pa.n_rows;
+                    g.prompt_chain_ok = true;
+                    if (!g.prompt_big_seen && lctx.fle_pub_big > 0 && ubatch.n_tokens > lctx.cparams.n_ubatch) {
+                        g.prompt_big_seen = true;
+                        std::fprintf(stderr, "fle-basalt replace: first large prompt ubatch: %d rows, FLE's graph is reserved for %u (FLE_BASALT_PROMPT_UB)\n", T,
+                                     lctx.cparams.n_ubatch);
+                    }
                     g.n_pre = 0;
                     g.ms_lib += now_ms() - t_lib0;
                     ++g.n_prompt;
@@ -1439,19 +2003,22 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
                     return true;
                 }
             }
-            int done = 0;
-            for (bool first = true; done < T; first = false) {
-                const int pre = first ? n_pre : 0;
-                const int take = std::min(8 - pre, T - done);
+            int done = 0, weg = 0;   // rows of the ubatch and pending rows that are through
+            while (done < T) {
+                const int pre = std::min(n_pre - weg, 8);
+                int take = std::min(8 - pre, T - done);   // 0: 8 pending rows are a window of their own
+                if (prompt_small && take > 1 && T - done - take == 1) {
+                    --take;   // no single row at the end: a one-row step is in place, the one run a wait_abort cannot roll back
+                }
                 const int nr = pre + take;
                 const bool last_w = done + take == T;
                 fle_basalt_window_step_args pa{};
                 pa.pos = (int32_t) g.own_pos;
                 pa.n_rows = nr;
-                pa.n_out0 = pre;
+                pa.n_out0 = take > 0 ? pre : pre - 1;   // (the library wants an output row; nobody reads this one)
                 pa.n_vocab = kVocab;
-                pa.embd = g.embd_rows.data() + (size_t) (first ? 0 : n_pre + done) * kEmbd;
-                pa.ple_embd = g.ple_rows.data() + (size_t) (first ? 0 : n_pre + done) * kEmbd;
+                pa.embd = embd_p + (size_t) (weg + done) * kEmbd;
+                pa.ple_embd = ple_p + (size_t) (weg + done) * kEmbd;
                 if (last_w && n_out_ub == 1) {
                     pa.logits_dev = (float *) tl->data;
                     pa.n_logits = 1;
@@ -1489,6 +2056,7 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
                     commit_window(nr, "prompt window");   // own_pos += nr
                 }
                 ++g.n_prompt_win;
+                weg += pre;
                 done += take;
             }
             g.n_pre = 0;
@@ -1510,8 +2078,8 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
             pa.n_rows = n_pre;
             pa.n_out0 = n_pre - 1;
             pa.n_vocab = kVocab;
-            pa.embd = g.embd_rows.data();
-            pa.ple_embd = g.ple_rows.data();
+            pa.embd = embd_p;
+            pa.ple_embd = ple_p;
             pa.logits_dev = (float *) tl->data;
             mc_before_window();
             const int rp = api->window_run(g.bctx, &pa);
@@ -1537,8 +2105,8 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         a.n_rows = run_rows;
         a.n_out0 = run_pre;
         a.n_vocab = kVocab;
-        a.embd = g.embd_rows.data() + (size_t) (n_pre - run_pre) * kEmbd;
-        a.ple_embd = g.ple_rows.data() + (size_t) (n_pre - run_pre) * kEmbd;
+        a.embd = embd_p + (size_t) (n_pre - run_pre) * kEmbd;
+        a.ple_embd = ple_p + (size_t) (n_pre - run_pre) * kEmbd;
         a.logits_dev = (float *) tl->data;
         // h rows (FLE's h_nextn: the hyper-connection residual after the last layer) for the MTP draft: the device buffer (one row per batch row) and/or the graph's own tensor
         const bool dev = lctx.cparams.embeddings_nextn_dev && lctx.h_nextn_dev != nullptr;
@@ -1583,8 +2151,11 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
         }();
         a.n_cand = kand_cfg;
         a.kopf = kopf_cfg;
+        fr.n_cand = kand_cfg;   // FLE_BASALT_FRUEH: the window launched ahead asks for the same
+        fr.kopf = kopf_cfg;
         const double t_lib0 = now_ms();
         g.ms_rows += t_lib0 - t_sync_end;
+        fle_ple_fenster_zeit(t_lib0 - t_sync_end, n_rows);   // FLE_PLE_ANSAGE: did the n-gram rows come from the disk?
         mc_before_window();   // Marble MoE: FLE's slot maps to Basalt if FLE's own graph changed them
         const int r = api->window_run(g.bctx, &a);
         mc_after_window();    // Marble MoE: Basalt's fills to FLE's LRU (also after a wait_abort: FLE then computes from its slot maps)
@@ -1636,6 +2207,8 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
             }
             g.kand_ctx = &lctx;
             g.kand_n = k;
+            g.rows_ctx = &lctx;
+            g.rows_dst = a.logits_dev;
             g.kand_rows = T;
             ++g.n_kand_win;
             g.n_kand_rows += (uint64_t) T;
@@ -1658,6 +2231,99 @@ bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, l
     }
 }
 
+// FLE_BASALT_PROMPT_VORAUS: tokens [0, n) = the whole prompt of sequence 0, index = position.  n = 0: only "prompts will be announced" (the second buffer comes with the first
+// one).  tokens == nullptr with n < 0: forget it and wait for the job (before the model is freed)
+void fle_basalt_prompt_next(const llama_context * lctx, const int32_t * tokens, int32_t n) {
+    auto & v = g.vor;
+    if (n < 0) {
+        if (v.th.joinable()) {
+            v.th.join();
+        }
+        v.start = v.pos0 = -1;
+        v.wunsch.clear();
+        v.model = nullptr;
+        return;
+    }
+    if (mode() != 2 || !prompt_s1b() || g.broken || (g.inited && g.ctx_key != (const void *) lctx) || !voraus_on()) {
+        return;
+    }
+    v.an = true;
+    if (tokens == nullptr || n <= 0) {
+        return;
+    }
+    if (v.wunsch.size() != (size_t) n || std::memcmp(v.wunsch.data(), tokens, (size_t) n * sizeof(int32_t)) != 0) {
+        if (v.th.joinable()) {   // a job of the last prompt reads the old tokens
+            v.th.join();
+        }
+        v.pos0 = -1;
+        v.wunsch.assign(tokens, tokens + n);
+    }
+}
+
+uint32_t fle_basalt_prompt_ub_reserve() {
+    // at least 64: a ubatch must hold more than the n_rs_seq + 1 tail rows that stay together
+    static const uint32_t rows = [] {
+        const char * e = std::getenv("FLE_BASALT_PROMPT_UB_RESERVE");
+        const long v = e != nullptr ? std::atol(e) : 0;
+        return v > 0 ? (uint32_t) std::max(64L, std::min(v, 32768L)) : (uint32_t) 1024;
+    }();
+    return rows;
+}
+
+bool fle_basalt_replace_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
+    const bool done = replace_run_basalt(lctx, ubatch, res);
+    if (!done) {
+        fle_basalt_state_wait();   // FLE_CKPT_ASYNC: FLE's own graph follows
+    }
+    return done;
+}
+
+uint32_t fle_basalt_prompt_ub() {
+    static const uint32_t rows = [] {
+        const char * e = std::getenv("FLE_BASALT_PROMPT_UB");
+        const long v = e != nullptr ? std::atol(e) : 0;
+        if (v <= 0) {
+            return (uint32_t) 0;
+        }
+        const fle_basalt_api * api = mode() == 2 && prompt_s1b() ? fle_basalt_get() : nullptr;
+        if (api == nullptr || api->prompt_run == nullptr) {
+            std::fprintf(stderr, "fle-basalt replace: FLE_BASALT_PROMPT_UB needs FLE_BASALT=1, FLE_BASALT_PROMPT=2 and the library: off\n");
+            return (uint32_t) 0;
+        }
+        const uint32_t ub = (uint32_t) std::min(v, 32768L);
+        std::fprintf(stderr, "fle-basalt replace: prompt ubatches of up to %u rows for the prompt chain, FLE's own graph reserved for %u (FLE_BASALT_PROMPT_UB, _RESERVE)\n", ub,
+                     fle_basalt_prompt_ub_reserve());
+        return ub;
+    }();
+    return g.inited ? 0 : rows;   // Basalt serves one context per process: a later one keeps -ub
+}
+
+// The conditions of replace_pre that can be read from the batch.  The first prompt ubatch of the process always answers 0: it runs at the small size and builds the chain for the
+// large one, so a card without the memory for it shows that before a large ubatch exists.  What only the pre-hook sees (cells, pending rows) ends in a second split (decode).
+int fle_basalt_prompt_takes(const llama_context & lctx, const llama_batch & batch) {
+    if (g.broken || g.prompt_chain_off) {
+        return -1;
+    }
+    if (!g.inited || g.ctx_key != &lctx || !g.prompt_chain_ok || g.pause > 0 || lctx.cparams.embeddings || nur_fles_graph(lctx) != nullptr) {
+        return 0;
+    }
+    if (batch.n_tokens < 1 || batch.token == nullptr || batch.embd != nullptr || batch.pos == nullptr || batch.pos[0] < 0 || batch.n_seq_id == nullptr || batch.seq_id == nullptr ||
+        batch.logits == nullptr) {
+        return 0;
+    }
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {   // sequence 0 only, no output but the last row (the logits of all rows stay at the small size)
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != 0 || (batch.logits[i] != 0 && i != batch.n_tokens - 1)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void fle_basalt_prompt_resplit() {
+    g.cur = std::move(g.prev);   // record_ubatch shifts it back when the first small ubatch arrives
+    g.prev = shadow_state::ub_rec{};
+}
+
 // V2f: the candidate lists of the ubatch that just ran on this context (0 = none: FLE's graph computed it, the lists are off, or the row count differs)
 int32_t fle_basalt_kand_get(const llama_context * lctx, int64_t n_rows, const int32_t ** ids, const float ** vals, uint32_t * bad) {
     if (g.kand_n <= 0 || g.kand_ctx != (const void *) lctx || g.kand_rows != n_rows) {
@@ -1672,6 +2338,23 @@ int32_t fle_basalt_kand_get(const llama_context * lctx, int64_t n_rows, const in
 bool fle_basalt_kand_pruef() {
     static const bool on = env_is("FLE_BASALT_KAND_PRUEF", "1");
     return on;
+}
+
+void fle_basalt_kand_whole_rows(const llama_context * lctx) {
+    if (g.rows_dst == nullptr || g.rows_ctx != (const void *) lctx) {
+        return;
+    }
+    float * dst = g.rows_dst;
+    g.rows_dst = nullptr;
+    const fle_basalt_api * api = fle_basalt_get();
+    if (api == nullptr || api->window_rows == nullptr || g.bctx == nullptr) {
+        return;   // a library without the two-stage head wrote whole rows
+    }
+    const int r = api->window_rows(g.bctx, dst);
+    if (r < 0) {
+        std::fprintf(stderr, "fle-basalt replace: FATAL: the whole logits rows of the last window failed (%d): %s\n", r, api->last_error ? api->last_error() : "?");
+        std::abort();   // the tensor holds no logits of these rows: never go on with them
+    }
 }
 
 void fle_basalt_kand_note_flush() {
@@ -1769,7 +2452,383 @@ void dump_state(llama_memory_hybrid_idx * hy, int kind) {
 
 } // namespace
 
+// ---------------------------------------------------------------------------------------------------------------- FLE_CKPT_ASYNC
+// The state of a checkpoint (llama_state_seq_get_data_ext with PARTIAL_ONLY) into page-locked memory without holding up the device: the same bytes in the same order, but the
+// tensors are read with a ggml backend of its own, that is on a stream of its own.  Everything that writes them later calls fle_basalt_state_wait() first.
+namespace {
+struct state_copy_t {
+    ggml_backend_t backend = nullptr;   // never freed: CUDA may be gone before this object
+    bool           off = false, checked = false;
+    std::mutex     mu;
+    bool           busy = false;        // copies may still be under way (under mu)
+} gk;
+
+class io_write_async : public llama_io_write_i {
+public:
+    struct piece {
+        const ggml_tensor * t;
+        uint8_t *           dst;
+        size_t              offset, size;
+    };
+    std::vector<piece> pieces;
+
+    io_write_async(uint8_t * p, size_t len) : ptr(p), left(len) {}
+
+    void write(const void * src, size_t size) override {
+        std::memcpy(take(size), src, size);
+    }
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        pieces.push_back({ tensor, take(size), offset, size });
+    }
+    size_t n_bytes() override {
+        return n;
+    }
+
+protected:
+    uint8_t * take(size_t size) {
+        if (size > left) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        uint8_t * p = ptr;
+        ptr += size;
+        left -= size;
+        n += size;
+        return p;
+    }
+    uint8_t * ptr;
+    size_t    left, n = 0;
+};
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------- FLE_PROMPT_SCHNITTFREI
+namespace {
+// the places only: nothing is written
+class io_write_plan : public io_write_async {
+public:
+    using io_write_async::io_write_async;
+    void write(const void * /*src*/, size_t size) override {
+        take(size);
+    }
+};
+class io_write_count : public llama_io_write_i {
+public:
+    void write(const void * /*src*/, size_t size) override { n += size; }
+    void write_tensor(ggml_tensor * /*tensor*/, size_t /*offset*/, size_t size) override { n += size; }
+    size_t n_bytes() override { return n; }
+private:
+    size_t n = 0;
+};
+
+struct marken_t {
+    struct marke {
+        int64_t   pos;               // tokens
+        uint8_t * dst;
+        size_t    bytes = 0;         // > 0: saved
+    };
+    const void *        ctx = nullptr;
+    int32_t             seq = 0;
+    size_t              size = 0;
+    std::vector<marke>  v;
+    void             (* warten)(void *, int32_t) = nullptr;
+    void *              user = nullptr;
+    size_t              groesse = 0;     // bytes of a state, once a sequence was there to count them
+    bool                aus = false;
+    // the call under way
+    llama_memory_hybrid_idx *     hy = nullptr;
+    std::vector<int32_t>          rows, k_of;
+    std::vector<fle_basalt_cells> cells;
+    // the first state saved after the last row of a call is compared with the checkpoint the server makes there in the ordinary way (its warm-up)
+    bool                geprueft = false;
+    const uint8_t *     prf_dst = nullptr;
+    int64_t             prf_pos = -1;
+} gx;
+
+// what llama_state_seq_get_data_ext(PARTIAL_ONLY) writes for the sequence with its first n_tok tokens, its recurrent row as a write-back leaves it (nothing pending).  No memory
+// event and no access to the device: only the places of the tensors come out (io.pieces)
+bool state_layout(llama_memory_hybrid_idx * hy, int32_t seq, int64_t n_tok, llama_io_write_i & io) {
+    llama_memory_recurrent * rc = hy->get_mem_recr();
+    int zelle = -1;
+    for (uint32_t i = 0; i < rc->size; ++i) {
+        if (rc->cells[i].has_seq_id(seq)) {
+            if (zelle >= 0) {
+                return false;
+            }
+            zelle = (int) i;
+        }
+    }
+    if (zelle < 0 || n_tok < 1) {
+        return false;
+    }
+    auto & c = rc->cells[(size_t) zelle];
+    const auto pos  = c.pos;
+    const auto pend = c.rs_pend;
+    c.pos     = (llama_pos) (n_tok - 1);
+    c.rs_pend = 0;
+    bool ok = true;
+    try {
+        const uint32_t     magic = 0xaf143cd8;   // as fle_basalt_state_async
+        const llama_seq_id s     = seq;
+        io.write(&magic, sizeof(magic));
+        io.write(&s, sizeof(s));
+        hy->llama_memory_hybrid::state_write(io, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);   // (not the override: that one writes Basalt's state back)
+        if (hy->get_mem_idx() != nullptr) {
+            hy->get_mem_idx()->state_write(io, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+    } catch (const std::exception &) {
+        ok = false;
+    }
+    c.pos     = pos;
+    c.rs_pend = pend;
+    return ok;
+}
+
+void marken_aus(const char * why) {
+    if (!gx.aus) {
+        gx.aus = true;
+        std::fprintf(stderr, "fle-basalt replace: no states inside prompt ubatches (%s): prompts are cut at the checkpoints again (FLE_PROMPT_SCHNITTFREI)\n", why);
+    }
+}
+
+// the library asks before it writes state k of the call: nobody reads that memory any more, and the bytes around the tensors go in now
+void marken_frei(void * /*user*/, int32_t k) {
+    const int i = gx.k_of[(size_t) k];
+    if (gx.warten != nullptr) {
+        gx.warten(gx.user, i);
+    }
+    io_write_async io(gx.v[(size_t) i].dst, gx.size);
+    if (!state_layout(gx.hy, gx.seq, gx.v[(size_t) i].pos, io)) {
+        std::fprintf(stderr, "fle-basalt replace: FATAL: the recurrent row of the sequence is gone while its prompt is read\n");
+        std::abort();
+    }
+}
+
+void marken_vor(llama_memory_hybrid_idx * hy, int64_t p0, fle_basalt_prompt_args & pa) {
+    gx.rows.clear();
+    gx.k_of.clear();
+    gx.cells.clear();
+    gx.hy = hy;
+    llama_memory_recurrent * rc = hy->get_mem_recr();
+    for (size_t i = 0; i < gx.v.size() && !gx.aus; ++i) {
+        const auto & m = gx.v[i];
+        if (m.bytes > 0 || m.pos <= p0 || m.pos > p0 + pa.n_rows) {
+            continue;
+        }
+        io_write_plan io(m.dst, gx.size);
+        fle_basalt_cells c{};
+        c.replay = g.replay ? 1 : 0;
+        int n_gdn = 0;
+        if (state_layout(hy, gx.seq, m.pos, io)) {
+            for (const auto & p : io.pieces) {
+                for (int il = 0; il < kNLayer; ++il) {
+                    if (p.t == rc->s_l[il] && p.size == 524288 * sizeof(float)) {
+                        c.s[il] = p.dst;
+                        ++n_gdn;
+                    } else if (p.t == rc->r_l[il] && p.size == rc->r_l[il]->nb[1]) {
+                        c.r[il] = p.dst;
+                        ++n_gdn;
+                    } else if (p.t == rc->p_l[il] && il == 1 && p.size == rc->p_l[il]->nb[1]) {
+                        c.ple_hist = p.dst;
+                    }
+                }
+            }
+        }
+        if (n_gdn != 60 || c.ple_hist == nullptr) {   // 30 GDN layers, two rows each
+            marken_aus("the bytes of a checkpoint are not the ones expected");
+            gx.rows.clear();
+            return;
+        }
+        gx.rows.push_back((int32_t) (m.pos - p0));
+        gx.k_of.push_back((int32_t) i);
+        gx.cells.push_back(c);
+    }
+    if (!gx.rows.empty()) {
+        pa.n_save     = (int32_t) gx.rows.size();
+        pa.save_rows  = gx.rows.data();
+        pa.save_cells = gx.cells.data();
+        pa.save_ready = marken_frei;
+    }
+}
+
+void marken_nach(const fle_basalt_prompt_args & pa) {
+    for (int k = 0; k < pa.n_save; ++k) {
+        auto & m = gx.v[(size_t) gx.k_of[(size_t) k]];
+        m.bytes = gx.groesse;
+        ++g.n_prompt_save;
+        if (!gx.geprueft && gx.rows[(size_t) k] == pa.n_rows) {
+            gx.prf_dst = m.dst;
+            gx.prf_pos = m.pos;
+        }
+    }
+}
+
+// dst: the checkpoint just made in the ordinary way at the position of prf_dst (both complete).  Everything a restore reads must be the same; the columns of pending rows are
+// whatever FLE's row held and are not read back (nothing is pending)
+void marken_pruefen(llama_memory_hybrid_idx * hy, const io_write_async & io, const uint8_t * dst, size_t n) {
+    gx.geprueft = true;
+    llama_memory_recurrent * rc = hy->get_mem_recr();
+    size_t at = 0, bad = 0, n_cmp = 0;
+    const auto cmp = [&](size_t a, size_t len) {
+        n_cmp += len;
+        bad += std::memcmp(dst + a, gx.prf_dst + a, len) != 0;
+    };
+    for (const auto & p : io.pieces) {
+        const size_t off = (size_t) (p.dst - dst);
+        cmp(at, off - at);
+        size_t len = 0;   // the pending inputs of rs_replay (spk, spv, spgb)
+        for (int il = 0; il < kNLayer; ++il) {
+            len = p.t == rc->s_l[il] ? p.size : p.t == rc->r_l[il] ? 24576 * sizeof(float) : p.t == rc->p_l[il] ? 73728 * sizeof(float) : len;
+        }
+        cmp(off, len);
+        at = off + p.size;
+    }
+    cmp(at, n - at);
+    if (bad != 0) {
+        marken_aus("the first one differs from a checkpoint made the ordinary way");
+    } else {
+        std::fprintf(stderr, "fle-basalt replace: states of checkpoints are saved inside prompt ubatches, the first one is the same as a checkpoint's (%.1f MiB compared, FLE_PROMPT_SCHNITTFREI)\n",
+                     n_cmp / 1048576.0);
+    }
+}
+}  // namespace
+
+int fle_basalt_marken_bereit(llama_context & lctx, int32_t seq_id, int64_t n_past, size_t * bytes, size_t * zeile) {
+    const fle_basalt_api * api = mode() == 2 ? fle_basalt_get() : nullptr;
+    if (gx.aus || api == nullptr || api->caps == nullptr || (api->caps() & FLE_BASALT_CAPS_SAVE) == 0 || !g.inited || g.broken || g.ctx_key != (const void *) &lctx || seq_id != 0 ||
+        !prompt_s1b() || g.prompt_chain_off || !g.prompt_chain_ok || g.pause > 0 || lctx.cparams.embeddings || nur_fles_graph(lctx) != nullptr || !lctx.sampling.samplers.empty()) {
+        return 0;
+    }
+    auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    if (hy == nullptr || (g.own_pos >= 0 && g.own_mem != hy)) {
+        return 0;
+    }
+    if (g.own_pos < 0) {   // the next prompt ubatch starts with a hand-over: would it find the cells as it needs them?
+        fle_basalt_cells cells{};
+        int rs_cell = -1;
+        std::string why;
+        if (build_cells(hy, n_past, true, cells, rs_cell, why) != 0) {
+            return 0;
+        }
+    }
+    io_write_count io;
+    if (state_layout(hy, seq_id, std::max<int64_t>(1, n_past), io)) {
+        gx.groesse = io.n_bytes();
+    }
+    *bytes = gx.groesse;   // (the same for every position; a new prompt at position 0 has no recurrent cell yet)
+    *zeile = lctx.h_nextn_dev != nullptr ? lctx.h_nextn_dev->nb[1] : 0;
+    return gx.groesse > 0 ? 1 : 0;
+}
+
+void fle_basalt_marken(const llama_context * lctx, int32_t seq_id, int32_t n, const int32_t * n_tokens, uint8_t * const * dst, size_t size, void (*warten)(void *, int32_t), void * user) {
+    gx.v.clear();
+    gx.ctx    = lctx;
+    gx.seq    = seq_id;
+    gx.size   = size;
+    gx.warten = warten;
+    gx.user   = user;
+    gx.prf_dst = nullptr;   // the memory is used again
+    for (int32_t i = 0; i < n && size == gx.groesse; ++i) {
+        gx.v.push_back({ n_tokens[i], dst[i] });
+    }
+}
+
+size_t fle_basalt_marke(const llama_context * lctx, int32_t i) {
+    return gx.ctx == (const void *) lctx && i >= 0 && (size_t) i < gx.v.size() ? gx.v[(size_t) i].bytes : 0;
+}
+
+size_t fle_basalt_state_klein(llama_context & lctx, int32_t seq_id, int64_t n_tokens, uint8_t * dst, size_t size) {
+    auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    if (hy == nullptr) {
+        return 0;
+    }
+    io_write_async io(dst, size);
+    return state_layout(hy, seq_id, n_tokens, io) && io.pieces.empty() ? io.n_bytes() : 0;
+}
+
+void fle_basalt_state_wait() {
+    std::lock_guard<std::mutex> lock(gk.mu);
+    if (gk.busy) {
+        ggml_backend_synchronize(gk.backend);
+        gk.busy = false;
+    }
+}
+
+// 0: not done (switched off, not the context of the hooks, no backend): the caller takes llama_state_seq_get_data_ext.  Else the bytes, complete after fle_basalt_state_wait()
+size_t fle_basalt_state_async(llama_context & lctx, uint8_t * dst, size_t size, int32_t seq_id, uint32_t flags) {
+    static const bool on = !env_is("FLE_CKPT_ASYNC", "0");
+    if (!on || gk.off || mode() != 2 || !g.inited || g.broken || g.ctx_key != (const void *) &lctx || lctx.memory == nullptr || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
+        return 0;   // without the hooks nobody would wait for the copies
+    }
+    lctx.synchronize();
+    io_write_async io(dst, size);
+    try {
+        const uint32_t     magic = 0xaf143cd8;   // io_magic of llama-context.cpp; the first copy is compared with llama_context's own (below)
+        const llama_seq_id seq   = seq_id;
+        io.write(&magic, sizeof(magic));
+        io.write(&seq, sizeof(seq));
+        lctx.state_seq_write_data(io, seq, flags);   // Basalt's state is written back in here (fle_basalt_memory_event) and waited for
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "fle-basalt replace: checkpoint copy beside the device: %s\n", e.what());
+        gk.off = true;
+        return 0;
+    }
+    ggml_backend_dev_t dev = nullptr;
+    for (const auto & p : io.pieces) {
+        ggml_backend_buffer_t buf = p.t->view_src != nullptr ? p.t->view_src->buffer : p.t->buffer;
+        if (dev == nullptr && buf != nullptr && !ggml_backend_buffer_is_host(buf)) {
+            dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+        }
+    }
+    if (gk.backend == nullptr && dev != nullptr) {
+        gk.backend = ggml_backend_dev_init(dev, nullptr);
+    }
+    if (dev == nullptr || gk.backend == nullptr) {
+        gk.off = true;
+        return 0;
+    }
+    ggml_backend_dev_t own = ggml_backend_get_device(gk.backend);
+    {
+        std::lock_guard<std::mutex> lock(gk.mu);
+        for (const auto & p : io.pieces) {
+            ggml_backend_buffer_t buf = p.t->view_src != nullptr ? p.t->view_src->buffer : p.t->buffer;
+            if (p.size == 0) {
+                continue;
+            }
+            if (ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_get_type(buf) != ggml_backend_dev_buffer_type(own)) {
+                ggml_backend_tensor_get(p.t, p.dst, p.offset, p.size);
+            } else {
+                ggml_backend_tensor_get_async(gk.backend, p.t, p.dst, p.offset, p.size);
+                gk.busy = true;
+            }
+        }
+    }
+    if (!gk.checked) {   // once, in the server's warm-up: byte for byte what llama_context writes
+        gk.checked = true;
+        fle_basalt_state_wait();
+        std::vector<uint8_t> ref(size);
+        const size_t n = lctx.state_seq_get_data(seq_id, ref.data(), size, flags);
+        if (n != io.n_bytes() || std::memcmp(ref.data(), dst, n) != 0) {
+            gk.off = true;
+            std::fprintf(stderr, "fle-basalt replace: the checkpoint copy beside the device differs from llama_context's (%zu / %zu bytes): off (FLE_CKPT_ASYNC)\n", io.n_bytes(), n);
+            std::memcpy(dst, ref.data(), n);
+            return n;
+        }
+        std::fprintf(stderr, "fle-basalt replace: checkpoint copies run beside the device, %.1f MiB each, the first one checked (FLE_CKPT_ASYNC)\n", n / 1048576.0);
+    }
+    if (!gx.geprueft && gx.prf_dst != nullptr && seq_id == gx.seq && io.n_bytes() == gx.groesse) {
+        auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+        if (hy != nullptr && hy->get_mem_recr()->seq_pos_max(seq_id) + 1 == gx.prf_pos) {
+            fle_basalt_state_wait();
+            marken_pruefen(hy, io, dst, io.n_bytes());
+        }
+        gx.prf_dst = nullptr;
+    }
+    return io.n_bytes();
+}
+
 void fle_basalt_memory_event(const llama_memory_hybrid_idx * mem_c, int kind, int seq_id, int p0, int p1) {
+    if (mode() == 2) {
+        fle_basalt_state_wait();   // FLE_CKPT_ASYNC: most events change or clear the row
+    }
     auto * hy = const_cast<llama_memory_hybrid_idx *>(mem_c);
     if (mode() == 2 && g.own_pos >= 0 && g.own_mem == hy) {
         bool keep_ownership = false;
@@ -2012,6 +3071,8 @@ struct mtp_v2c_state {
     int mode = 0;                                   // 1 catch-up, 2 step
     std::vector<fle_basalt_tensor> tv;
     std::vector<float> embd;
+    std::vector<uint8_t> embd_gleich;               // FLE_BASALT_MTP_ROWS, per token: 0 not looked at, 1 the target's and the draft file's embedding rows are the same bytes, 2 not
+    uint64_t n_rows_target = 0;                     // prompt rows whose embedding rows came from the target's buffer
     // V2c-B: the chain FLE's draft asked for (one draft step), and the one Basalt computed
     const void * chain_ctx = nullptr;
     int32_t chain_req = 0, chain_n = 0;
@@ -2053,8 +3114,9 @@ struct mtp_v2c_state {
                          (unsigned long long) n_chain_req, (unsigned long long) n_chain_ran, (unsigned long long) n_chain_used);
         }
         if (n_prompt > 0) {
-            std::fprintf(stderr, "fle-basalt mtp summary (prefill): %llu draft prompt ubatches on the prompt chain (%llu rows), %.1f ms in all, %.0f rows/s\n",
-                         (unsigned long long) n_prompt, (unsigned long long) n_prompt_rows, ms_prompt, ms_prompt > 0 ? (double) n_prompt_rows / ms_prompt * 1000.0 : 0.0);
+            std::fprintf(stderr, "fle-basalt mtp summary (prefill): %llu draft prompt ubatches on the prompt chain (%llu rows, %llu with the target's embedding rows), %.1f ms in all, %.0f rows/s\n",
+                         (unsigned long long) n_prompt, (unsigned long long) n_prompt_rows, (unsigned long long) n_rows_target, ms_prompt,
+                         ms_prompt > 0 ? (double) n_prompt_rows / ms_prompt * 1000.0 : 0.0);
         }
     }
 };
@@ -2165,6 +3227,147 @@ bool mtp_init_once(llama_context & lctx, const fle_basalt_api * api) {
     return true;
 }
 
+// FLE_BASALT_MTP_ROWS (default 1): the embedding rows of a draft prompt ubatch in the target's page-locked buffer, which holds them since the target's ubatch before it; nullptr:
+// other tokens, or the two files differ in one of their rows
+const float * mtp_embd_target(const llama_model & dft, const llama_ubatch & ubatch, int T) {
+    static const bool on = !env_is("FLE_BASALT_MTP_ROWS", "0");
+    if (!on || T <= 8 || g.pin_buf == nullptr || g.pin_pos0 < 0 || g.model_key == nullptr) {
+        return nullptr;
+    }
+    const int64_t o = ubatch.pos[0] - g.pin_pos0;
+    if (o < 0 || o + T > (int64_t) g.pin_tok.size() || std::memcmp(g.pin_tok.data() + o, ubatch.token, (size_t) T * sizeof(int32_t)) != 0) {
+        return nullptr;
+    }
+    const ggml_tensor * a = g.model_key->tok_embd;
+    const ggml_tensor * b = dft.tok_embd;
+    if (a == nullptr || a->data == nullptr || a->type != b->type || a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || !ggml_backend_buffer_is_host(a->buffer)) {
+        return nullptr;
+    }
+    const size_t bytes = ggml_row_size(a->type, a->ne[0]);
+    gv.embd_gleich.resize((size_t) a->ne[1], 0);
+    for (int t = 0; t < T; ++t) {
+        const size_t id = (size_t) ubatch.token[t];
+        uint8_t & s = gv.embd_gleich[id];
+        if (s == 0) {
+            s = std::memcmp((const char *) a->data + id * a->nb[1], (const char *) b->data + id * b->nb[1], bytes) == 0 ? 1 : 2;
+        }
+        if (s != 1) {
+            return nullptr;
+        }
+    }
+    gv.n_rows_target += (uint64_t) T;
+    return (const float *) ((const char *) ggml_backend_buffer_get_base(g.pin_buf) + (size_t) o * pin_row_bytes());   // (BF16 rows with FLE_BASALT_ROWS_BF16)
+}
+
+// FLE_BASALT_FRUEH: the chain asks after every draft whether to go on; the card already computes the inputs of the next row, which covers filling the window's rows known so far
+int32_t frueh_weiter(const float * feat, int32_t k) {
+    const int32_t r = gv.chain_weiter(feat, k);
+    if (fr.da && k >= 1 && k <= 7) {
+        const int32_t * t = (const int32_t *) feat - 16;   // the drafts (fle_basalt.h)
+        for (int32_t i = 0; i < k; ++i) {
+            fr.text[fr.req.n_vor + 1 + i] = t[i];
+        }
+        if (llama_fle_ple_kalt()) {   // rows that may come from the disk: announced now, read at the end.  frueh_fenster runs before common/speculative.cpp announces the drafts
+            frueh_ansagen(fr.n_angesagt, k + 1);
+            fr.n_angesagt = std::max(fr.n_angesagt, k + 1);
+            return r;
+        }
+        if (!frueh_zeilen(k + 1)) {
+            fr.da = false;
+        } else if (fr.ms_zeilen > 0.1) {   // rows from the disk: announce from the next draft on, not only from the next window on
+            fle_ple_fenster_zeit(fr.ms_zeilen, k + 1);
+        }
+    }
+    return r;
+}
+
+// the chain has ended: the drafts FLE will take, their window, and behind it the draft layer.  dft: the draft context, ra: what its chain was called with
+void frueh_fenster(const llama_context & dft, const fle_basalt_mtp_rows_args & ra) {
+    fr.da = false;
+    int32_t neu[8] = {};
+    const auto & q = fr.req;
+    const int32_t n = q.plan(q.user, gv.chain_tok, gv.chain_feat, gv.chain_n, neu);
+    auto * zc = (llama_context *) const_cast<void *>(g.ctx_key);
+    const ggml_tensor * hd = zc->h_nextn_dev;
+    if (n < 1 || n + 1 > std::min(8, g.max_win) || !zc->cparams.embeddings_nextn_dev || hd == nullptr || hd->data == nullptr || hd->type != GGML_TYPE_F32 || hd->ne[0] != 8192 ||
+        hd->ne[1] < n + 1) {
+        return;
+    }
+    const int T = n + 1;
+    int gleich = 1;   // row 0 is the sampled token
+    while (gleich < std::min(T, fr.n_zeilen) && fr.text[q.n_vor + gleich] == neu[gleich - 1]) {
+        ++gleich;
+    }
+    fr.n_zeilen = std::min(fr.n_zeilen, gleich);
+    int bekannt = 1;   // announced rows the window really takes
+    while (bekannt < std::min(T, fr.n_angesagt) && fr.text[q.n_vor + bekannt] == neu[bekannt - 1]) {
+        ++bekannt;
+    }
+    std::copy(neu, neu + n, fr.text + q.n_vor + 1);
+    frueh_ansagen(std::max(bekannt, fr.n_zeilen), T);   // the last draft of a full chain (the library does not ask after it), and drafts copied from the context
+    if (!frueh_zeilen(T)) {
+        return;
+    }
+    if (fr.ms_zeilen > 0.02 + 0.01 * T) {   // rows from the disk: announce the next ones (replace_run_basalt finds these in RAM and would not notice)
+        fle_ple_fenster_zeit(fr.ms_zeilen, T);
+    }
+    const fle_basalt_api * api = fle_basalt_get();
+    fle_basalt_window_step_args a{};
+    a.pos = (int32_t) g.own_pos;
+    a.n_rows = T;
+    a.n_vocab = kVocab;
+    a.embd = fr.embd.data();
+    a.ple_embd = fr.ple.data();
+    for (int i = 0; i < T; ++i) {
+        a.h_rows[0][i] = (float *) ((char *) hd->data + (size_t) i * hd->nb[1]);   // the batch of one sequence: row i of the window is row i of the batch
+    }
+    a.n_cand = fr.n_cand;
+    a.kopf = fr.kopf;
+    a.frueh = 1;
+    int rc = api->window_run(g.bctx, &a);
+    if (rc != FLE_BASALT_OK) {   // NOT_IMPL: this row count runs plain or is not captured yet; anything else shows at FLE's own call
+        if (rc != FLE_BASALT_E_NOT_IMPL && ++fr.n_fehler <= 3) {
+            std::fprintf(stderr, "fle-basalt: FLE_BASALT_FRUEH: launch failed (%d): %s\n", rc, api->last_error ? api->last_error() : "?");
+        }
+        return;
+    }
+    if ((frueh_bits() & 2) == 0 || q.art == 0 || q.h0 == nullptr) {
+        return;
+    }
+#if defined(__linux__)
+    if (!fr.gesucht) {
+        fr.gesucht = true;
+        fr.vorgriff = (fle_basalt_vorgriff_t) dlsym(api->handle, "fle_basalt_vorgriff");
+    }
+#endif
+    const ggml_tensor * te = dft.model.tok_embd;
+    const auto * tr = te != nullptr ? ggml_get_type_traits(te->type) : nullptr;
+    if (fr.vorgriff == nullptr || tr == nullptr || tr->to_float == nullptr) {
+        return;
+    }
+    for (int i = 0; i < T; ++i) {
+        tr->to_float((const char *) te->data + (size_t) fr.text[q.n_vor + i] * te->nb[1], fr.embd_dft.data() + (size_t) i * kEmbd, kEmbd);
+    }
+    fle_basalt_vorgriff_args v{};
+    v.n_rows = T;
+    v.pos = a.pos;
+    v.tokens = fr.text + q.n_vor;
+    v.embd = fr.embd_dft.data();
+    v.h0 = q.h0;
+    v.h_rows = a.h_rows[0][0];
+    v.cells = ra.cells;
+    v.art = q.art;
+    v.top_k = q.top_k;
+    v.top_p = q.top_p;
+    v.temp = q.temp;
+    v.seed = q.seed;
+    v.n = q.n;
+    rc = fr.vorgriff(g.bctx, &v);
+    if (rc != FLE_BASALT_OK && rc != FLE_BASALT_E_NOT_IMPL && ++fr.n_fehler <= 3) {
+        std::fprintf(stderr, "fle-basalt: FLE_BASALT_FRUEH: draw ahead failed (%d): %s\n", rc, api->last_error ? api->last_error() : "?");
+    }
+}
+
 bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
     if (!gv.pending) {
         return false;
@@ -2202,7 +3405,7 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
             const llama_kv_cells & ck = hy->get_mem_attn()->v_cells[0];
             for (int t = 0; t < T; ++t) {
                 const llama_pos p = ubatch.pos[t];
-                if (ck.is_empty((uint32_t) p) || ck.pos_get((uint32_t) p) != p) {
+                if (ck.is_empty((uint32_t) p) || ck.pos_get((uint32_t) p) != p || !ck.seq_has((uint32_t) p, 0)) {
                     return to_graph("a draft row's cell is not its position");
                 }
             }
@@ -2213,9 +3416,25 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
             gv.off = true;
             return to_graph("the draft token_embd is not on the host; V2c off");
         }
-        gv.embd.resize((size_t) T * kEmbd);
-        for (int t = 0; t < T; ++t) {
-            tr->to_float((const char *) te->data + (size_t) ubatch.token[t] * te->nb[1], gv.embd.data() + (size_t) t * kEmbd, kEmbd);
+        const float * embd_rows = mtp_embd_target(lctx.model, ubatch, T);
+        const bool vom_ziel = embd_rows != nullptr;
+        if (embd_rows == nullptr) {
+            gv.embd.resize((size_t) T * kEmbd);
+            auto teil = [&](int a, int b) {
+                for (int t = a; t < b; ++t) {
+                    tr->to_float((const char *) te->data + (size_t) ubatch.token[t] * te->nb[1], gv.embd.data() + (size_t) t * kEmbd, kEmbd);
+                }
+            };
+            const int nt = std::max(1, std::min(8, T / 256));
+            std::vector<std::thread> th;
+            for (int w = 1; w < nt; ++w) {
+                th.emplace_back(teil, (int) ((int64_t) T * w / nt), (int) ((int64_t) T * (w + 1) / nt));
+            }
+            teil(0, T / nt);
+            for (auto & x : th) {
+                x.join();
+            }
+            embd_rows = gv.embd.data();
         }
         std::vector<int32_t> pos_v((size_t) T);
         std::vector<const float *> hr_v((size_t) T);
@@ -2249,7 +3468,10 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
         a.n_rows = T;
         a.rebuild = gv.dirty ? 1 : 0;
         a.pos = pos;
-        a.embd = gv.embd.data();
+        a.embd = embd_rows;
+        static const bool embd_da = !env_is("FLE_BASALT_MTP_EMBD", "0") && api->caps != nullptr && (api->caps() & FLE_BASALT_CAPS_EMBD_ID) != 0;
+        a.embd_id = vom_ziel && embd_da ? g.pin_id : 0;   // the target's chain has just used these rows: they are still on the device
+        a.embd_type = vom_ziel && rows_bf16_on() ? 1 : 0;
         a.h_rows = hr;
         a.cells.k[0] = lk->k->data;
         a.cells.v[0] = lk->v->data;
@@ -2258,6 +3480,7 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
         a.cells.idx_row_bytes = (int64_t) li->k->nb[1];
         a.cells.rot = (lk->k_rot != nullptr ? 1 : 0) | (lk->v_rot != nullptr ? 2 : 0);
         if (gv.mode == 2) {
+            a.token_p1 = (int32_t) ubatch.token[0] + 1;
             ggml_tensor * tl = res->get_logits();
             ggml_tensor * th = res->get_h_nextn();
             if (tl == nullptr || th == nullptr || tl->type != GGML_TYPE_F32 || th->type != GGML_TYPE_F32 || tl->ne[0] != kVocab || ggml_nelements(tl) != kVocab ||
@@ -2278,6 +3501,7 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
                 a.chain_tokens = gv.chain_tok;
                 a.wurf_inv_td = gv.wurf_inv_td; a.wurf_seed = gv.wurf_seed; a.wurf_n = gv.wurf_n; a.chain_feat = gv.chain_feat;
                 gv.chain_got = gv.chain_req; a.chain_weiter = gv.chain_weiter; a.chain_got = &gv.chain_got;
+                if (fr.da && a.chain_weiter != nullptr) { a.chain_weiter = frueh_weiter; }
                 std::fill(gv.chain_tok, gv.chain_tok + 8, -1);
             }
         }
@@ -2317,6 +3541,7 @@ bool mtp_run(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result
                 gv.chain_n = gv.chain_got;
                 gv.n_chain_rows += (uint64_t) gv.chain_got;
                 ++gv.n_chain_ran;
+                if (fr.da && !mtp_pruef()) { frueh_fenster(lctx, a); }
             }
         }
         if (mtp_pruef()) {   // FLE's graph computes this ubatch as well (its cells and outputs win); a step is compared in the post-hook
@@ -2402,6 +3627,7 @@ bool fle_basalt_mtp_name_h() {
 void fle_basalt_mtp_chain_request(const llama_context * ctx_dft, int32_t n) {
     static const bool on = fle_basalt_mtp_on() && env_is("FLE_BASALT_MTP_KETTE", "1");
     gv.chain_n = 0;
+    fr.da = false;
     gv.chain_req = on && n > 1 && n <= 8 ? n : 0;
     gv.chain_ctx = ctx_dft;
     gv.n_chain_req += gv.chain_req > 0;
@@ -2438,6 +3664,111 @@ int32_t fle_basalt_mtp_chain_get(const llama_context * ctx_dft, int32_t * tokens
     gv.chain_req = 0;
     gv.n_chain_used += n > 0;
     return n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the end of a context
+namespace {
+// everything here that points into the context, its memory or its model.  The state Basalt holds goes with them: nothing is written back
+void kontext_vergessen() {
+    fle_basalt_prompt_next(nullptr, nullptr, -1);   // the row threads read the model
+    fle_basalt_state_wait();
+    g.own_pos = -1;
+    g.own_mem = nullptr;
+    g.win_n = 0;
+    g.win_cut = -1;
+    g.n_pre = 0;
+    g.last_rs_pend = 0;
+    g.pending = g.prompt = g.prompt_tail = g.prompt_all = false;
+    g.cur = shadow_state::ub_rec{};
+    g.prev = shadow_state::ub_rec{};
+    g.sched = nullptr;
+    g.model_key = nullptr;
+    g.pin_tok.clear();
+    g.pin_pos0 = -1;
+    g.pin_id = 0;
+    g.kand_ctx = nullptr;
+    g.kand_n = 0;
+    g.rows_ctx = nullptr;
+    g.rows_dst = nullptr;
+    gx.v.clear();
+    gx.ctx = nullptr;
+    gx.hy = nullptr;
+    gx.prf_dst = nullptr;
+    gx.warten = nullptr;
+    gx.user = nullptr;
+    fr.da = false;
+    fr.n_cand = 0;
+    gv.pending = gv.p_pending = false;
+    gv.dirty = true;
+    gv.step_ctx = gv.chain_ctx = nullptr;
+    gv.chain_req = gv.chain_n = 0;
+    gv.chain_weiter = nullptr;
+    gv.kontext.clear();
+    gv.embd_gleich.clear();
+}
+}  // namespace
+
+void fle_basalt_context_gone(const llama_context * lctx) {
+    if (lctx == nullptr) {
+        return;
+    }
+    if (g.ctx_key != (const void *) lctx) {
+        if (!g.inited && g.model_key == &lctx->model) {
+            g.model_key = nullptr;
+        }
+        return;
+    }
+    static const char weg = 0;
+    kontext_vergessen();
+    g.ctx_key = &weg;   // the address of no context: a later one may lie where this one was
+    gv.off = true;      // the library's draft layer reads the draft model's buffers
+}
+
+void fle_basalt_ende() {
+    if (!g.inited || g.broken) {   // (broken: release_broken gave the memory back)
+        return;
+    }
+    const fle_basalt_api * api = fle_basalt_get();
+    kontext_vergessen();
+    if (g.bctx != nullptr && api != nullptr && api->shutdown != nullptr) {
+        if (api->shadow_stats) {   // the summary at the process's end shows the next instance only
+            char sb[2048] = {0};
+            api->shadow_stats(g.bctx, sb, sizeof(sb));
+            std::fprintf(stderr, "  %s\n", sb);
+        }
+        const char * gpu_env = std::getenv("FLE_BASALT_GPU");
+        const int gpu = gpu_env != nullptr ? std::atoi(gpu_env) : 0;
+        uint64_t f0 = 0, f1 = 0, tot = 0;
+        if (api->mem_info) api->mem_info(gpu, &f0, &tot);
+        api->shutdown(g.bctx);   // waits for the device first
+        if (api->mem_info) api->mem_info(gpu, &f1, &tot);
+        std::fprintf(stderr, "fle-basalt: the model goes, %.1f MiB of Basalt's device memory given back; it starts anew with the next context\n", ((double) f1 - (double) f0) / 1048576.0);
+    }
+    g.bctx = nullptr;
+    g.tensors.clear();
+    g.mc = nullptr;   // FLE's MoE cache belongs to the context
+    g.mc_ctl = nullptr;
+    g.mc_layers = 0;
+    g.mc_gen = 0;
+    g.mc_names.clear();
+    g.mc_host.clear();
+    g.mc_msg.clear();
+    if (g.mc_buf != nullptr) {
+        ggml_backend_buffer_free(g.mc_buf);
+        g.mc_buf = nullptr;
+    }
+    g.mh = nullptr;   // (never freed, idle without windows)
+    if (g.log != nullptr) {
+        std::fclose(g.log);
+        g.log = nullptr;
+    }
+    g.prompt_chain_ok = g.prompt_chain_off = g.prompt_big_seen = false;
+    g.pause = 0;
+    gx.groesse = 0;
+    gv.layer_ok = gv.vocab_ok = gv.off = false;
+    gv.tv.clear();
+    g.ctx_key = nullptr;
+    g.inited = false;
 }
 
 void fle_basalt_shadow_post(llama_context & lctx, const llama_ubatch & ubatch, llm_graph_result * res) {
@@ -2653,6 +3984,9 @@ void shadow_state::summary(const char * why) {
 }
 
 shadow_state::~shadow_state() {
+    if (vor.th.joinable()) {
+        vor.th.join();
+    }
     if (!summary_done) {
         summary_done = true;
         summary("end");
@@ -2677,6 +4011,14 @@ shadow_state::~shadow_state() {
                              (unsigned long long) n_prompt, (unsigned long long) n_prompt_rows, (unsigned long long) n_prompt_win, ms_prompt_rows, ms_prompt,
                              ms_prompt > 0 ? (double) n_prompt_rows / ms_prompt * 1000.0 : 0.0, prompt_chain_off ? " (stage 1b chain off: S0 windows)" : "");
             }
+            if (n_prompt_save > 0) {
+                std::fprintf(stderr, "fle-basalt replace summary (prefill, FLE_PROMPT_SCHNITTFREI): %llu checkpoint states saved inside prompt ubatches\n", (unsigned long long) n_prompt_save);
+            }
+            if (vor.n_job > 0) {
+                std::fprintf(stderr, "fle-basalt replace summary (prefill, FLE_BASALT_PROMPT_VORAUS): rows prepared beside the chain %llu times, taken by %llu ubatches, %llu times other rows; "
+                                     "waited %.2f ms in all\n",
+                             (unsigned long long) vor.n_job, (unsigned long long) vor.n_take, (unsigned long long) vor.n_miss, vor.ms_wait);
+            }
             if (mc != nullptr) {
                 std::fprintf(stderr, "fle-basalt replace summary (moe-cache): %llu experts staged by Basalt into FLE's MoE cache (%.2f per window), %llu mirrors after FLE's own graphs\n",
                              (unsigned long long) mc_fills, n_win ? (double) mc_fills / (double) n_win : 0.0, (unsigned long long) mc_mirrors);
@@ -2698,7 +4040,7 @@ shadow_state::~shadow_state() {
                              (unsigned long long) n_kand_pruef_rows, (unsigned long long) n_kand_pruef_diff);
             }
             if (bctx && fle_basalt_get() && fle_basalt_get()->shadow_stats) {
-                char sb[1024] = {0};
+                char sb[2048] = {0};
                 fle_basalt_get()->shadow_stats(bctx, sb, sizeof(sb));
                 std::fprintf(stderr, "  %s\n", sb);
             }

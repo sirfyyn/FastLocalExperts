@@ -1,4 +1,5 @@
 // Adapted from Basalt include/basalt/models/qwen4exp/kernels/shared_expert.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: shared_expert_multi's xq_ready and apply_gate.
 // include/basalt/models/qwen4exp/kernels/shared_expert.hpp - the shared expert, host-callable.
 //
 //     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU ON GATE
@@ -67,7 +68,9 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
 /// gate is applied.  Not with native_shexp_q6k_ok's one-token path, whose kernel dots the gate itself.
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready = nullptr);
+                         int64_t n_ff, void* stream, void* g_ready = nullptr,
+                         bool xq_ready = false,      ///< nw.q8_1 already holds native_quantize_q8_1's rows of x (Basalt pull request #4057)
+                         bool apply_gate = true);    ///< false (with a null gate_inp_bf16): `out` without the gate, which the caller's combine applies
 
 /// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in
 /// `nw.q8_1` and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's

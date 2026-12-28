@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "fle_basalt.h"
+#include "fle_hc_fp8.h"
 
+#include "basalt/kernels/fle_fp4_rest.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
@@ -66,6 +68,11 @@ struct Experts {
     bool stage = false;
     const uint8_t *hg = nullptr, *hu = nullptr, *hd = nullptr;   ///< device-visible pointers of the host experts (page-locked)
     int own_off = 0, n_slots = 0, grp = 0;
+    // fp4 variant (fle_nvfp4.cu): experts in NVFP4 (ggml type 40), all resident on the card
+    const float* nv_scale = nullptr;          ///< NVFP4: device [256][4]: matrix scales of gate, up, down, 0 (nullptr: not NVFP4)
+    bool nvfp4 = false;
+    bool nv_unit = false;                     ///< NVFP4: every matrix scale is 1 (no .scale tensors)
+    basalt::kernels::rest::Rest rest;         ///< NVFP4: the experts' second weight terms, FLE's .rest2 tensors in place (FLE_BASALT_NVFP4_REST)
 };
 
 /// Marble MoE: the device mirror of FLE's MoE cache and the staging state (one per Weights, all cached layers)
@@ -100,6 +107,8 @@ struct Layer {
     int t_q = kQ8_0, t_z = kQ8_0, t_o = kQ8_0, t_k = kQ8_0, t_v = kQ8_0;   ///< P3: ggml types of wq / wz / wo / wk / wv (t_k, t_v: BF16 = bf16_gemv)
     const uint16_t *w_beta = nullptr, *w_alpha = nullptr;     ///< BF16 [32][2048] each (own copy from Q8_0, or P3: FLE's BF16 tensor in place)
     const float *conv_w = nullptr, *dt = nullptr, *ssm_a = nullptr, *gamma = nullptr;
+    const void *fq = nullptr, *fz = nullptr, *fo = nullptr;   ///< FLE_BASALT_DENSE_FP4: wq / wz / wo as NVFP4 rows for the decode windows (nullptr: off; attention layers: fq = attn_q, fo = attn_output), matrix scales fsq / fsz / fso
+    float fsq = 1.0f, fsz = 1.0f, fso = 1.0f;
     // QSA
     const float *q_norm = nullptr, *k_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
     const uint16_t *iq_proj = nullptr, *ik_proj = nullptr;    ///< BF16, FLE's tensors in place
@@ -156,14 +165,20 @@ public:
     void build(int il0 = 0, int il1 = kLayers, bool head = true, bool ple = true);
     /// V2: builds the MTP draft layer (blk.40.* incl. nextn.*, output.weight, token_embd.weight) from a draft model's table.  Throws on failure.
     void build_mtp();
+    void make_dense_fp4();               ///< FLE_BASALT_DENSE_FP4: NVFP4 rows of the GDN layers' projections for the decode windows (before make_dense_i8; fle_dense_fp4.cu)
+    void make_dense_i8();                ///< FLE_BASALT_DENSE_I8=1|2: int8 rows of the layers' dense projections (end of build(); fle_dense_i8.cu)
 
     std::vector<Layer> layers;
     Head head;
     Layer mtp;                           ///< V2: the draft layer (il 40), built by build_mtp
     MtpNextn nextn;
     basalt::kernels::PleWeights ple1;
+    std::vector<HcF8> hc_f8;             ///< FLE_BASALT_HC_FP8=1: E4M3 rows of each half ([il * 2 + half]; empty: off), read by the decode windows and the prompt chain
     uint64_t mem[kMemCats] = {};
     uint64_t hc8_bytes_total = 0;
+    std::map<const void*, const void*> i8_planes;   ///< FLE_BASALT_DENSE_I8: FLE's dense tensor (or the first row of its part) -> its int8 rows (fle_dense_i8.cu)
+    uint64_t dense_i8_total = 0;
+    const void* i8_plane(const void* w) const { auto it = i8_planes.find(w); return it == i8_planes.end() ? nullptr : it->second; }
     uint64_t ple_conv_inexact = 0;       ///< P3: BF16 ple_conv1d values the F16 copy does not hold exactly (0 = lossless)
     std::map<std::string, std::map<int, int>> role_types;   ///< P3: dense role -> ggml type -> tensor count (report)
     int gpu;
@@ -176,6 +191,10 @@ public:
 private:
     std::map<std::string, TensorRef> t_;
     std::vector<void*> allocs_;
+    std::vector<const void*> fp8_keys_;   ///< what make_hc_fp8 registered
+    std::vector<const void*> hc8_keys_;   ///< the 8-bit hyper-connection copies of this model: the destructor returns them
+    void make_hc_fp8();                   ///< end of build() (fle_hc_fp8.cu)
+    void drop_hc_fp8();
 
     const TensorRef& tensor(const std::string& name, int type, std::initializer_list<int64_t> ne) const;
     const TensorRef& tensor_any(const std::string& name) const;
@@ -192,6 +211,8 @@ private:
     void build_hc_half(int il, bool attn, HcHalf& H);
     void build_moe(int il, Layer& L);
     void build_experts(int il, Experts& E);
+    bool build_experts_nvfp4(int il, Experts& E);    ///< fp4 variant (fle_nvfp4.cu): false if layer il's experts are not NVFP4
+    void build_rest_nvfp4(int il, Experts& E);       ///< ... the second weight terms of its experts, where the file has them
     bool build_experts_cached(int il, Experts& E);   ///< Marble MoE: false if layer il has no "fle.moecache.blk.N.*" entries
     void build_stage();                              ///< Marble MoE: MoeStage from "fle.moecache.ctl" (before the layers)
     const uint8_t* host_dev(const TensorRef& t, const std::string& name) const;   ///< Marble MoE: device pointer of a page-locked host tensor

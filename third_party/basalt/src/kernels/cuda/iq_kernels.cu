@@ -9,6 +9,7 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/fle_nvfp4_scales.cuh"   // FLE (fp4 variant)
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -755,7 +756,7 @@ constexpr size_t kNvfp4Tail = 16;
 // the pack), so its activation entry is padded with zero q8_1 blocks to the same width.  Every other type: n_ff.
 __host__ __device__ inline int64_t down_k(int d_type, int64_t n_ff) { return d_type == 46 ? (n_ff + 127) / 128 * 128 : n_ff; }
 __device__ __forceinline__ const float* nvfp4_tail(const void* blob, const NativeExpertLayout& L) {
-    return (const float*) ((const uint8_t*) blob + L.bytes - kNvfp4Tail);
+    return nvfp4_expert_scales(blob, L);   // FLE: the tail, or the layer's scale table when the experts lie in stacked tensors
 }
 // The output scale of an expert's matrix m (0 gate, 1 up, 2 down): NVFP4's tail, 1 for the other formats.  The
 // decode-once kernels apply it as the per-entry ones do, one multiply of each finished dot, so the bits match.

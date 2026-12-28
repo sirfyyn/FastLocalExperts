@@ -1815,28 +1815,34 @@ size_t g_hc8_bytes = 0;
 
 // The copies are carved out of large allocations: one cudaMalloc per matrix rounds each up to the allocator's
 // granularity, which costs a fraction of a MiB per matrix.  Offsets stay 256-byte aligned, as separate allocations are.
-// Copies are never returned, so a chunk is never freed.
+// FLE: a chunk is freed with its last copy (hc8_release): upstream never returns copies, which a process that loads a model again pays for every time.  Under g_hc8_mu.
+struct Hc8Chunk {
+    char* base = nullptr;
+    size_t size = 0, used = 0;
+    int live = 0, dev = 0;   // copies in it, its card
+};
+std::vector<Hc8Chunk> g_hc8_chunks;
+std::atomic<unsigned> g_hc8_gen{0};
 cudaError_t hc8_alloc(void** out, size_t bytes) {
     constexpr size_t kChunk = (size_t) 32 << 20, kAlign = 256;
-    static char* bases[16] = {};
-    static size_t lefts[16] = {};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 16) return cudaMalloc(out, bytes);
-    char*& base = bases[dev];
-    size_t& left = lefts[dev];
     bytes = (bytes + kAlign - 1) / kAlign * kAlign;
-    if (bytes > left) {
-        if (bytes > kChunk / 2) return cudaMalloc(out, bytes);
-        void* p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, kChunk);
+    Hc8Chunk* c = nullptr;   // the card's last chunk, when it has room
+    for (Hc8Chunk& x : g_hc8_chunks)
+        if (x.dev == dev && x.size == kChunk) c = &x;
+    if (c == nullptr || bytes > c->size - c->used) {
+        Hc8Chunk n;
+        n.size = bytes > kChunk / 2 ? bytes : kChunk;   // (a large one has a chunk of its own)
+        n.dev = dev;
+        const cudaError_t e = cudaMalloc((void**) &n.base, n.size);
         if (e != cudaSuccess) return e;
-        base = (char*) p;
-        left = kChunk;
+        g_hc8_chunks.push_back(n);
+        c = &g_hc8_chunks.back();
     }
-    *out = base;
-    base += bytes;
-    left -= bytes;
+    *out = c->base + c->used;
+    c->used += bytes;
+    ++c->live;
     return cudaSuccess;
 }
 
@@ -1942,6 +1948,27 @@ const void* hc8_register(const uint16_t* w, int rows, int cols, int8_t** q, uint
     return key;
 }
 
+unsigned hc8_generation() { return g_hc8_gen.load(std::memory_order_acquire); }
+
+void hc8_release(const void* w) {
+    std::lock_guard<std::mutex> lk(g_hc8_mu);
+    const auto it = g_hc8.find(w);
+    if (it == g_hc8.end()) return;
+    const char* q = (const char*) it->second.q;
+    g_hc8_bytes -= it->second.bytes;
+    g_hc8.erase(it);
+    g_hc8_gen.fetch_add(1, std::memory_order_acq_rel);
+    for (size_t i = 0; i < g_hc8_chunks.size(); ++i) {
+        Hc8Chunk& c = g_hc8_chunks[i];
+        if (q < c.base || q >= c.base + c.size) continue;
+        if (--c.live == 0) {
+            cudaFree(c.base);
+            g_hc8_chunks.erase(g_hc8_chunks.begin() + (std::ptrdiff_t) i);
+        }
+        return;
+    }
+}
+
 bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* bytes) {
     std::lock_guard<std::mutex> lk(g_hc8_mu);
     const auto it = g_hc8.find(w);
@@ -2033,7 +2060,12 @@ struct CnMaps {
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     static std::mutex mu;
     static std::unordered_map<const void*, CnMaps> cache;
+    static unsigned gen = 0;
     std::lock_guard<std::mutex> lk(mu);
+    if (const unsigned now = hc8_generation(); now != gen) {   // FLE: copies went, a new one may lie at an old one's address
+        cache.clear();
+        gen = now;
+    }
     // the int8-row form: its codes in place of the 8-bit copies' (their scales are read from global memory)
     const void* qdown = h.i8_down != nullptr ? (const void*) h.i8_down : (const void*) h.q_down;
     const void* qup = h.i8_up != nullptr ? (const void*) h.i8_up : (const void*) h.q_up;

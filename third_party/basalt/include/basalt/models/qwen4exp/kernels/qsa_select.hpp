@@ -1,5 +1,6 @@
 // Adapted from Basalt include/basalt/models/qwen4exp/kernels/qsa_select.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
-// FLE changes: removed the declarations of qsa_block_scores_bf16* and qsa_block_topk_part* (NInfer-derived, not built).
+// FLE changes: qsa_block_scores_bf16* and qsa_block_topk_part* (NInfer-derived, Apache-2.0) as in Basalt main 1df58a0a, in their own files (qsa_select_bf16.cu,
+// qsa_topk_part.cu).
 // include/basalt/models/qwen4exp/kernels/qsa_select.hpp - the QSA indexer's block scores and top-k selection,
 // for many queries at once and at long context.
 //
@@ -44,7 +45,25 @@ void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const flo
 bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
-// FLE: qsa_block_scores_bf16 and qsa_block_topk_part (adapted from NInfer, Apache-2.0) are not declared here.
+/// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
+/// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
+/// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
+/// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
+bool qsa_block_scores_bf16_ready(const QsaShapes& s);
+bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+
+/// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
+/// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
+/// keeps its best blocks, a query of several partitions then selects among them, 16 lists of candidates a CTA and as
+/// many levels of that as the context needs: one path at every depth. `scratch` holds the candidates
+/// (qsa_block_topk_part_scratch_bytes for the whole call; a smaller scratch runs the call a slice of queries at a time,
+/// none is needed within one partition). False (nothing launched) for another geometry or a scratch too small for one
+/// query.
+uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
+bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                         int64_t active_blocks);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

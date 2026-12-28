@@ -1,4 +1,4 @@
-// Adapted from Basalt include/basalt/prefill/i8_gemm.hpp @ cad2bacd (v0.10.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// Adapted from Basalt include/basalt/prefill/i8_gemm.hpp @ 3f19e3dc (main, as in v0.11.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
 // include/basalt/prefill/i8_gemm.hpp - products against int8 matrices on the int8 tensor cores (W8A8, mma m16n8k32 s8).
 // Weights and activations are planes of one form: symmetric int8 codes [rows][cols] (16-byte padded), then one FP32
 // scale per row, s = amax / 127 over the row, q = rint(x / s) clamped to +-127. A product sums each output in int32
@@ -44,8 +44,9 @@ constexpr int kMaxSegments = 5;
 /// `ws` (ws_bytes, may be null): device scratch for a split-K product (the splits' int32 sums of every segment, then one
 /// pass a segment that adds and scales them), used where the output tiles alone leave SMs idle; the bits are the same
 /// either way. A call's scratch is its own while the call's stream runs it.
+/// For a slice of an existing plane, pass its first code row as `act` and first row scale as `act_scales`.
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
-                    void* ws = nullptr, size_t ws_bytes = 0);
+                    void* ws = nullptr, size_t ws_bytes = 0, const float* act_scales = nullptr);
 /// gemm_segmented for at most kGemvMaxT tokens, a warp per weight row (gemm_segmented takes it there itself).
 constexpr int kGemvMaxT = 8;
 /// The path gemm_segmented takes for a product (`ws_bytes` 0: no workspace): bt 0 the GEMV, else a bt x br tile with
@@ -55,7 +56,8 @@ struct Route {
     bool persistent = false;
 };
 Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes);
-void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
+void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    const float* act_scales = nullptr);
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream);
 

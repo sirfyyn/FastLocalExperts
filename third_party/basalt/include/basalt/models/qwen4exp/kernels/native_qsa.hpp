@@ -17,6 +17,12 @@ namespace basalt::kernels {
 void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                   int n_cols, int n_rows, float epsilon, void* stream);
 
+// FLE (the draft layer's inputs, FLE_BASALT_MTP_EIN): in one launch the T rows a [T][n_cols] with ga [n_cols] into oa, and the T * n_st rows
+// b [T][n_st][n_cols], stream s of every row with gb [n_st][n_cols] row s, into ob.  Width >= 1024; every row's bits are those of
+// native_qsa_rms_norm_weighted on it.  All spans disjoint.
+void native_qsa_rms_norm_zwei(const float* a, const float* ga, float* oa, const float* b, const float* gb, float* ob,
+                              int n_cols, int T, int n_st, float epsilon, void* stream);
+
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).
 // Exact output==attn is supported; all other spans must be disjoint.

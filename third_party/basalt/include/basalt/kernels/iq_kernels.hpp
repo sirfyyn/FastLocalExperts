@@ -78,6 +78,9 @@ struct NativeExpertLayout {
     /// kernels use `down_off` alone, as before.
     uint64_t g_base = 0, g_stride = 0;
     size_t d_delta = 0;
+    /// FLE (fp4 variant): NVFP4 experts in stacked tensors have no FP32 tail; their matrix scales {gate, up, down, 0} are this device table
+    /// [expert][4] then, read by expert id (fle_nvfp4_scales.cuh).  nullptr: Basalt's blob, the tail at bytes - 16.
+    const float* nv_scale = nullptr;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.

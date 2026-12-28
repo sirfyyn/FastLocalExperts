@@ -6,6 +6,8 @@
 // (each expert's rows padded to whole tiles), so a tile's codes and scales are one contiguous, bank-swizzled run.
 #pragma once
 
+#include "basalt/kernels/fle_fp4_rest.hpp"   // FLE
+
 #include <cstddef>
 #include <cstdint>
 
@@ -51,8 +53,8 @@ size_t token_bytes(int64_t tokens, int64_t cols);
 /// gs[tokens]: the same codes and scales quantize() gives every row that reads that token.
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
                      bool two = false);
-/// quantize_tokens (one term) from FP16 rows (uint16_t bits, `ld` values apart).
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream);
+/// quantize_tokens from FP16 rows (uint16_t bits, `ld` values apart).
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool two = false);
 
 /// n experts' products: expert j's matrix [w_rows, w_cols] of NVFP4 blocks starts at blob[j] + w_off; its rows
 /// [bounds[j], bounds[j+1]) of the planes go to dst rows of the same indices (dst + row * ld_dst).  The result is the
@@ -159,6 +161,37 @@ struct Batch {
 bool tma_fits(int n_embd, int ff);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
+
+/// FLE: a layer's NVFP4 experts as FLE keeps them - three stacked tensors (blk.N.ffn_{gate,up,down}_exps.weight, GGML_TYPE_NVFP4, the blocks Basalt's
+/// packs hold), expert e's rows at base + e * stride - in one launch a product.  FLE builds only this form (run, run_group and run_batch above, which
+/// take blobs with a scale tail, are declared but not built).  Throws std::runtime_error.
+struct Stacked {
+    int n = 0;                              ///< experts (all of the layer, <= 1024)
+    const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;   ///< 16-byte aligned device tensors
+    size_t g_stride = 0, u_stride = 0, d_stride = 0;   ///< bytes from one expert to the next, whole rows
+    const float* scale = nullptr;           ///< device [n][4]: the matrix scales {s_gate, s_up, s_down, 0}
+    const int32_t* bounds = nullptr;        ///< device [n + 1]: the experts' row bounds (fused::group's offsets)
+    const int32_t *tile_off = nullptr, *blk_off = nullptr, *blk_gate = nullptr;   ///< plan_blocks
+    const int32_t* ids = nullptr;           ///< row -> token
+    const void* a4x = nullptr;              ///< quantize_tokens' planes (two_x: of two terms) and token scales
+    const float* gsx = nullptr;
+    int64_t tokens = 0, total_rows = 0;
+    bool two_x = false, two_h = false;      ///< the layer's input / H as two FP4 terms (about 8 bits) instead of one
+    uint16_t* h_bf16 = nullptr;             ///< [total_rows][ff] BF16 H
+    void* a4h = nullptr;                    ///< a4_bytes(total_rows, (two_h ? 2 : 1) * ff, n)
+    float* gsh = nullptr;                   ///< scale_count(total_rows, n)
+    uint16_t* dm16 = nullptr;               ///< [total_rows][n_embd] BF16 down rows, or (nullptr) FP32 rows in dm
+    uint8_t* dm8 = nullptr;                 ///< FLE: in place of both, E4M3 codes [total_rows][n_embd] with one scale byte per 32 values in ds8
+    uint8_t* ds8 = nullptr;                 ///< [total_rows][n_embd / 32] (basalt/prefill/fp8_rows.cuh)
+    float* dm = nullptr;
+    int n_embd = 0, ff = 0;
+    basalt::kernels::rest::Rest rest;       ///< the experts' second weight terms (default: none, today's kernels)
+};
+/// Whether run_stacked takes these tensors (shape, strides, alignment); `why` (optional): a constant text, nullptr when it does.
+bool stacked_fits(const Stacked& b, const char** why = nullptr);
+void run_stacked(const Stacked& b, void* stream);
+/// Whether run_stacked can write this layer's down rows as E4M3 codes (dm8).
+bool stacked_down8(const Stacked& b);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void warm();

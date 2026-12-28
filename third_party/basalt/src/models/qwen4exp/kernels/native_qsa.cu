@@ -65,6 +65,31 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
 }
+// FLE: norm<1024>'s row arithmetic over two groups of rows, block r = row r of the first group, then the rows of the second one (native_qsa_rms_norm_zwei)
+__global__ void norm_zwei(const float* a, const float* __restrict__ ga, float* oa, const float* b, const float* __restrict__ gb, float* ob,
+                          int n_cols, int T, int n_st, float epsilon) {
+    constexpr int BlockSize = 1024;
+    const int tid = threadIdx.x, r = int(blockIdx.x) - T;
+    const float* input = r < 0 ? a + std::size_t(blockIdx.x) * n_cols : b + std::size_t(r) * n_cols;
+    const float* __restrict__ gamma = r < 0 ? ga : gb + std::size_t(r % n_st) * n_cols;
+    float* output = r < 0 ? oa + std::size_t(blockIdx.x) * n_cols : ob + std::size_t(r) * n_cols;
+    float partial = 0.0f;
+    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
+        const float x = input[col];
+        partial += x * x;
+    }
+    __shared__ float sums[32];
+    partial = warp_sum(partial);
+    const int lane = tid % 32;
+    if (lane == 0) sums[tid / 32] = partial;
+    __syncthreads();
+    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
+    partial = warp_sum(partial);
+    const float mean = partial / n_cols;
+    const float scale = rsqrtf(mean + epsilon);
+    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
+        output[col] = scale * input[col] * gamma[col];
+}
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -112,6 +137,16 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
         norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
     else
         norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+    check_launch();
+}
+void native_qsa_rms_norm_zwei(const float* a, const float* ga, float* oa, const float* b, const float* gb, float* ob,
+                              int n_cols, int T, int n_st, float epsilon, void* stream) {
+    const auto na = elements(n_cols, T), nb = elements(n_cols, T * n_st);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f || n_cols < 1024 || n_st <= 0)
+        throw std::invalid_argument("native QSA: the two-group norm needs rows of 1024 values or more and a finite nonnegative epsilon");
+    buffers(a, na * 4, ga, std::size_t(n_cols) * 4, oa, stream);
+    buffers(b, nb * 4, gb, std::size_t(n_cols) * n_st * 4, ob, stream);
+    norm_zwei<<<unsigned(T + T * n_st), 1024, 0, static_cast<cudaStream_t>(stream)>>>(a, ga, oa, b, gb, ob, n_cols, T, n_st, epsilon);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,

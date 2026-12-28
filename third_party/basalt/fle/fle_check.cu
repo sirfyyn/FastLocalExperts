@@ -368,6 +368,8 @@ int expert_parity_impl(fle_basalt_ctx* ctx, const Experts& E, int il, char* msg,
         ck(cudaMemcpy2D(blob, stride_b, E.gate, E.g_stride, E.g_stride, NE, cudaMemcpyDeviceToDevice), "blob gate");
         ck(cudaMemcpy2D(blob + Lb.up_off, stride_b, E.up, E.u_stride, E.u_stride, NE, cudaMemcpyDeviceToDevice), "blob up");
         ck(cudaMemcpy2D(blob + Lb.down_off, stride_b, E.down, E.d_stride, E.d_stride, NE, cudaMemcpyDeviceToDevice), "blob down");
+        if (E.nvfp4)   // Basalt's blob ends in the scales, FLE's stacked tensors have them in a table: both ways must give the same bits
+            ck(cudaMemcpy2D(blob + Lb.bytes - 16, stride_b, E.nv_scale, 16, 16, NE, cudaMemcpyDeviceToDevice), "blob scales");
         gsync("blob");
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");

@@ -1,4 +1,5 @@
 // Adapted from Basalt src/models/qwen4exp/kernels/mid_chain.cu @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: mid_chain_out_exact's int8-row case of Basalt v0.10.0 (FLE_BASALT_MID_AUS).
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
@@ -33,6 +34,7 @@ using namespace basalt::kernels;
 #define mkc MID_NS
 #include "attn_chain_kernel.cuh"
 #include "basalt/log.hpp"
+#include "basalt/kernels/fle_schalter.hpp"
 
 namespace basalt::kernels {
 bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t cols, uint64_t rows, uint64_t stride, uint32_t box_c, uint32_t box_r);
@@ -688,8 +690,12 @@ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(t
 
 #ifndef MID_VARIANT
 // the out phase adds a row as dense_tc_one does (a Q8_0 row too long for the tile's smem part: as the two-warp-group
-// 1024-value chunks)
+// 1024-value chunks). dense_tc runs the int8-row form as dense_sk wherever dense_sk takes the shape, and at n_in 4096
+// dense_sk adds an int8-row row in dense_tc_one's order, so there the int8-row form needs no particular layout (Basalt
+// v0.10.0; FLE_BASALT_MID_AUS=0: the projection as a kernel after the chain, as before)
 bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
+    static const bool i8_out = fle_schalter("FLE_BASALT_MID_AUS", 1) != 0;
+    if (i8_out && type_o == kNativeI8Row && n_in == 4096 && dense_sk_supported(n_in, kMidChainMaxT, n_out, 0, wo, nullptr, nullptr)) return true;
     return dense_tc_layout(type_o, n_in, n_out, wo) == (type_o == 8 && n_in > 512 * O_Q8_SMEM_CH ? DenseTcLayout::split2 : DenseTcLayout::one);
 }
 #endif

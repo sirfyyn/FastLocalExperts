@@ -110,6 +110,10 @@ const void* hc8_register(const uint16_t* w, int rows, int cols, int8_t** q, uint
 bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* bytes = nullptr);
 /// Bytes held by the 8-bit copies.
 size_t hc8_bytes();
+/// FLE: returns the copy with this key (hc8_register's or hc8_adopt's); no kernel may read it any more.  A key without a copy is ignored.
+void hc8_release(const void* w);
+/// FLE: changes with every hc8_release: whatever was derived from the copies' addresses is void then.
+unsigned hc8_generation();
 /// The bf16 matrices are dropped from VRAM: the 8-bit copies are all there is.
 bool hc8_only();
 /// Quantize the bf16 matrix staged at w (the caller frees it afterwards) and register the copy under the copy's own

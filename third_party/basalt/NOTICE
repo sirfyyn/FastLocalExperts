@@ -14,3 +14,60 @@ FLE's decode path. The library exports only the C interface fle_basalt_* (fle_ba
 reads and writes FLE's q8_0 KV cells with FLE's Hadamard rotation, takes FLE's embedding row,
 and runs the MTP draft steps for FLE's speculative decoding. The individual changes are recorded
 in the git history of this directory.
+
+Parts taken from later Basalt states (merge commit on Basalt's main):
+  src/models/qwen4exp/kernels/qsa_topk_part.cu, qsa_select_bf16.cu, include/basalt/models/qwen4exp/kernels/qsa_select.hpp   Basalt main 1df58a0a (with pull requests #3786,
+                                         2515d7504, and #3688, 5d2815401): the prompt path's block top-k and BF16 block scores, Apache-2.0 (NInfer, by Neroued and the ninfer
+                                         contributors; the marked sections), the rest MIT; qsa_select_bf16.cu is the BF16 part of Basalt's qsa_select_scores.cuh and _entry.cuh
+  fle/fle_prompt_attn_pair.cuh           union_attn_fq8_pair_kernel from Basalt's qsa_prompt_union_tile.cuh with pull request #4021 (32760cc28), Apache-2.0 (NInfer, by
+                                         Neroued and the ninfer contributors; the marked section), the rest FLE, MIT; expand_blocks in fle/fle_prompt_attn.cu after the
+                                         same file's expand
+  fle/fle_prompt_rows.cu                 FLE, MIT; its device helpers are src/models/qwen4exp/kernels/qsa_dec_fused_body.inc (Basalt, MIT), compiled there a second time
+  src/prefill/q8_gemm.cu                 pull request #3354 (ca049ab83), MIT
+  src/prefill/q8_gemm.cu, q8_gemm.hpp    pull request #4125 (f570e799e), MIT
+  src/kernels/cuda/gdn_prompt.cu, gdn_prompt.hpp   pull request #3718 and, before it, #2402's 8 x 16 heads and row-amax hook (5d8597d9d), Apache-2.0 (Infernix, ninfer)
+  src/kernels/cuda/gdn_prompt.cu, gdn_prompt.hpp   pull request #3691 (c2c298663), Apache-2.0 (Infernix, ninfer)
+  src/kernels/cuda/gdn_prompt.cu, gdn_prompt.hpp   pull request #3696 (6bc761af3), Apache-2.0 (Infernix, ninfer)
+  src/kernels/cuda/gdn_prompt.cu, gdn_prompt.hpp   pull request #4023 (069d0379b), Apache-2.0 (Infernix, ninfer)
+  src/models/qwen4exp/prefill/kernels_body.inc, kernels_body_entry.inc, kernels_body_hc.inc   pull request #3680 (f3b3b3eec), MIT; um_col Apache-2.0 (ninfer)
+  src/models/qwen4exp/prefill/gemm.cu    pull request #3683 (ca3ed6cc4), MIT
+  src/models/qwen4exp/prefill/gemm.cu (thin2_kernel, thin2_launch)   pull request #2653 (4133aacd; open on 25 December 2026, by its author bitwise the same), MIT
+  src/kernels/cuda/fp8_gemm.cu (Narrow64), src/models/qwen4exp/prefill/kernels_body_hc.inc (streaming reads of hc_read_kernel), fle/fle_prompt.cu (hc_slices after layer.cpp)
+                                         pull request #4022 (e1f31a8a2); fp8_gemm.cu and hc_read_kernel Apache-2.0 (NInfer), the rest MIT
+                                         hc_read_run_kernel and gr_up_mix_f8_run_kernel are FLE's after the Apache-2.0 kernels beside them; the first takes its
+                                         integer maximum from pull request #3740 (open on 25 December 2026), MIT
+  src/kernels/cuda/moe_tile.cu, include/basalt/kernels/moe_ffn.hpp, expert_rows.hpp, src/kernels/cuda/fp4_cvt.cuh   main at 3f19e3dc1 (with pull request #4066), MIT
+  src/kernels/cuda/expert_tile.cuh   main at 3f19e3dc1, MIT with an Apache-2.0 design (ingine-batch, Copyright 2026 satellitedown)
+  src/kernels/cuda/expert_tma.cuh    main at 3f19e3dc1, MIT with an Apache-2.0 schedule (ninfer, by Neroued and the ninfer contributors)
+  src/models/qwen4exp/kernels/q80_vhead.cu, include/basalt/models/qwen4exp/kernels/q80_vhead.hpp, include/basalt/kernels/q80p.cuh, q80p_dot.cuh   Basalt main 3f19e3dc (v0.11.0
+                                         plus pull request #4119, bc2033f2a), MIT; reduced to one card and 2048-wide rows, the exact rows in FLE's native_mmvq order
+                                         q80p_coarse.cuh and the q80c_* and q80w_* kernels in q80_vhead.cu (4- and 3-bit screen, spread exact rows, their lists; the draft layer's head) are FLE's, after these files
+  src/prefill/i8_gemm.cu, include/basalt/prefill/i8_gemm.hpp, include/basalt/kernels/i8p.cuh, q80p.cuh   Basalt main 3f19e3dc (as in v0.11.0), i8_gemm.cu Apache-2.0 (NInfer), the rest MIT
+  src/models/qwen4exp/kernels/dense_sk.cu   Basalt v0.11.0 (pull requests #3751, c6e07e364, and #4020, 02057c8ba), the kernels' shape Apache-2.0 (NInfer), the rest MIT
+  src/models/qwen4exp/kernels/hc_fp8_mix.cu, hc_fp8_mix_{io,encoded,up,stream}.cuh, hc_fp8_mix_internal.hpp   Basalt main 3f19e3dc (with pull request #4066, 714ed48fb),
+                                         Apache-2.0 (NInfer); in place of FLE's stand-in hc_fp8_mix_stub.cu
+  src/kernels/cuda/native_mmvq.cu, include/basalt/kernels/native_mmvq.hpp, src/models/qwen4exp/kernels/shared_expert.cu   native_i8row_mmvq_tiles_multi and
+                                         shared_tiles from Basalt v0.10.0 (cad2bacda), five stages from pull request #4057 (open), MIT
+  src/models/qwen4exp/kernels/native_moe.cu, fle/fle_shadow.cu   the overlapping combine and the combine inside the next read from Basalt v0.10.0 (cad2bacda), MIT
+  src/models/qwen4exp/kernels/mid_chain.cu   mid_chain_out_exact's int8-row case from Basalt v0.10.0 (cad2bacda), MIT
+  src/models/qwen4exp/kernels/native_router.cu   route_row_v10 is route_row of Basalt v0.10.0 (cad2bacda), MIT
+  fle/fle_shadow.cu                      the programmatic launches of the QSA middle and the PLE projections beside layer 0 follow Basalt v0.10.0 (cad2bacda,
+                                         verify/record_qsa.cpp, verify/record_inputs.cpp), MIT
+  src/models/qwen4exp/kernels/native_router.cu, native_moe.cu, shared_expert.cu and their headers   native_router_pair_plan_2048, the shared gate in the combine and the
+                                         fused q8_1 rows from pull request #4057 (open on 25 December 2026, by its author bitwise lossless), MIT
+  src/models/qwen4exp/kernels/mid_chain_v11.*, attn_chain_kernel_v11.cuh   Basalt main 3f19e3dc (mid_chain.cu as in v0.11.0, attn_chain_kernel.cuh as in v0.10.0), MIT
+  src/models/qwen4exp/kernels/mid_chain_pr4057.*, attn_chain_kernel_pr4057.cuh   the same with pull request #4057 (open on 25 December 2026), MIT
+  src/models/qwen4exp/kernels/dense_sk.cu   dense_sk_mma_k4_kernel (windows of up to eight rows) from pull request #4057 (open on 25 December 2026); in the file's Apache-2.0 section
+                                         (the kernels' shape after NInfer), the pull request's code MIT
+  src/kernels/cuda/expert_tma.cuh, expert_tile.cuh, moe_tile.cu   the walk without headers (Direct) from pull request #4057 (open on 25 December 2026); expert_tma.cuh's
+                                         schedule Apache-2.0 (ninfer) as before, the rest MIT
+
+NVFP4 prompt experts, from Basalt v0.10.0 (cad2bacd; Basalt's main of 25 December 2026 differs in the parts taken only by its tensor-parallel form), adapted to FLE's stacked expert tensors:
+  src/prefill/moe_fp4.cu, moe_fp4_common.cuh, moe_fp4_quant.cuh, moe_fp4_tma.cuh, include/basalt/prefill/moe_fp4.hpp
+  src/prefill/moe_fp4_tma_kq.cuh (FLE after moe_fp4_tma.cuh, in the same Apache-2.0 section): the same schedule over Q4_K / Q5_K rows
+  Apache-2.0: the block-scaled MMA wrapper and tile structure from Infernix (Ian Ranson and contributors), the TMA expert
+  kernels (namespace tma) from ninfer (Neroued and contributors), see THIRD_PARTY_LICENSES; the rest MIT (Basalt)
+
+Rules taken from Basalt's converter for FLE's own tool (Basalt 0.10.0, cad2bacda), MIT, Copyright (c) 2026 Jesús Gulfo:
+  tools/nvfp4-quant/nvfp4_quant.py       tools/convert/nvfp4_gptq_cuda.py, checkpoint_qwen35.py (fp4q_rows, fp4q_gptq), checkpoint_experts.py
+                                         (nvfp4_rows, expert_stats): rewritten in torch for stacked GGUF tensors

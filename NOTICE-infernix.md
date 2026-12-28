@@ -13,3 +13,6 @@ No Infernix source code was copied: both paths were written for FLE after readin
 line-by-line comparison against Infernix a3edb45 finds no shared line apart from the standard PTX `mma.sync`
 instruction. Infernix's licence file names no copyright holder; the project is by wallawalla47. Infernix itself began as a fork of
 NInfer (https://github.com/Neroued/ninfer) by Neroued. Both paths are off by default.
+
+This file covers only these two paths. Other parts of FLE contain code adapted from Infernix by Basalt: `third_party/basalt/src/kernels/cuda/gdn_prompt.cu` (since FLE 2.1.0) and
+`third_party/basalt/src/prefill/moe_fp4*` (since FLE 2.2.0). They are named in NOTICE-basalt.md.

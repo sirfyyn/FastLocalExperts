@@ -1,4 +1,5 @@
 // Adapted from Basalt src/kernels/cuda/native_mmvq.cu @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: native_i8row_mmvq_tiles_multi and the per-segment planes of Basalt v0.10.0, five stages of pull request #4057 (FLE_BASALT_SHEXP_KACHELN).
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
 // and ggml/src/ggml-common.h.
@@ -32,6 +33,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/fle_schalter.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2471,6 +2473,15 @@ struct Q8Planes {
     const half* scales;       // per 32 values of a row, or
     const float* row_scales;  // one per row (the int8-row form: every block's d_w is 1, the sum times the row's scale)
 };
+// a launch's matrices: segment i's rows are rows of w[i] (Basalt v0.10.0)
+struct Q8PlanesSegs {
+    Q8Planes w[3];
+};
+__device__ __forceinline__ Q8Planes seg_planes(const Q8PlanesSegs& m, const SegArgs& a, int b) {
+    return b < a.end[0] ? m.w[0] : b < a.end[1] ? m.w[1] : m.w[2];
+}
+// one matrix for every segment: the kernel reads it straight from its parameters
+__device__ __forceinline__ Q8Planes seg_planes(const Q8Planes& w, const SegArgs&, int) { return w; }
 
 
 // Q8_0 planes times Q8_1 columns in one fixed order at every column count: y[col][row] is (c0 + c1) + (c2 + c3), chain c
@@ -2488,6 +2499,10 @@ __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
 }
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+// the same through L1 (v0.10.0's form, taken by the per-segment launches: gate and up read the same activations)
+__device__ __forceinline__ void qc_copy16_l1(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
 __device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
@@ -2514,12 +2529,17 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+// the same with NSX stages in flight (0: kQcStages')
+template<int CT, int CG, int NSX> constexpr int kQcStagesX = NSX > 0 ? NSX : kQcStages<CT, CG>;
+template<int CT, int CG, int RW, int NSX> constexpr int kQcSmemBytesX = kQcStagesX<CT, CG, NSX> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
+
+template<int CT, int CG, int RW, int MT, class W = Q8Planes, int NSX = 0>   // W: Q8Planes or Q8PlanesSegs
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
+    constexpr int NS = kQcStagesX<CT, CG, NSX>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
+    const Q8Planes w = seg_planes(ws, a, int(blockIdx.y));
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32, steps = nb / 4;
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
@@ -2545,13 +2565,20 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8P
         if (acts) {
 #pragma unroll
             for (int k = 0; k < AP; ++k)
-                if (aoff[k] >= 0) qc_copy16(sm + adst[k], xb + aoff[k] + 144 * st);
+                if (aoff[k] >= 0) {
+                    if constexpr (std::is_same_v<W, Q8PlanesSegs>) qc_copy16_l1(sm + adst[k], xb + aoff[k] + 144 * st);
+                    else qc_copy16(sm + adst[k], xb + aoff[k] + 144 * st);
+                }
         } else {
 #pragma unroll
             for (int k = 0; k < WPC; ++k) {
                 const int i = tid + k * NT;
-                if (8 * ROWS % NT == 0 || i < 8 * ROWS)
-                    qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
+                if (8 * ROWS % NT == 0 || i < 8 * ROWS) {
+                    if constexpr (std::is_same_v<W, Q8PlanesSegs>)
+                        qc_copy16_l1(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
+                    else
+                        qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
+                }
             }
             if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
@@ -2796,19 +2823,19 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
-template<int CT, int CG, int RW, int MT>
-void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+template<int CT, int CG, int RW, int MT, class W = Q8Planes, int NSX = 0>
+void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
+        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W, NSX>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytesX<CT, CG, RW, NSX>) != cudaSuccess)
             throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
         raised[dev].store(true, std::memory_order_release);
     }
     constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
-               kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W, NSX>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
+               kQcSmemBytesX<CT, CG, RW, NSX>, s, w, a, n_in, ncols, softcap);
 }
 
 // The card's SMs, once per device
@@ -2907,11 +2934,62 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
     launch_check();
 }
 
+// FLE_BASALT_SHEXP_KACHELN: 0 = a launch per matrix from 4 columns on and the four-row blocks up to 3 (before), 1 = the 32 x 8 tensor-core
+// tiles over all matrices of a call in one launch (Basalt v0.10.0), 2 = with five stages in flight (pull request #4057).
+static int i8row_tiles_mode() {
+    static const int mode = fle_schalter("FLE_BASALT_SHEXP_KACHELN", 2);
+    return mode;
+}
+bool native_i8row_tiles_on(int n_in, int ncols) {
+    return i8row_tiles_mode() != 0 && ncols >= 2 && ncols <= 8 && n_in % 256 == 0;
+}
+
+void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const I8RowMat m{weights, y, n_out};
+    native_i8row_mmvq_tiles_multi(&m, 1, x_q8_1, n_in, ncols, stream);
+}
+
+void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_tiles_multi takes 1 to 3 matrices");
+    if (ncols > 8) throw std::invalid_argument("native_i8row_mmvq_tiles_multi takes 1 to 8 columns");
+    validate_planes_shape(n_in, ncols, 32);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+    if (((uintptr_t) x_q8_1 & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
+    Q8PlanesSegs w{};
+    SegArgs a{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int k = i < n ? i : n - 1;
+        validate_pointer(mats[k].w);
+        validate_pointer(mats[k].y);
+        if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
+        if (i < n) end += (mats[k].n_out + 31) / 32;
+        const auto* codes = static_cast<const int8_t*>(mats[k].w);
+        w.w[i] = Q8Planes{codes, nullptr, reinterpret_cast<const float*>(codes + std::size_t(mats[k].n_out) * n_in)};
+        a.end[i] = end;
+        a.row0[i] = 0;
+        a.n_out[i] = mats[k].n_out;
+        a.x[i] = static_cast<const Q81Block*>(x_q8_1);
+        a.y[i] = mats[k].y;
+    }
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (i8row_tiles_mode() == 1) launch_q8p_chain_as<1, 1, 2, 1, Q8PlanesSegs, 0>(w, a, end, n_in, ncols, s, 0.0f);
+    else launch_q8p_chain_as<1, 1, 2, 1, Q8PlanesSegs, 5>(w, a, end, n_in, ncols, s, 0.0f);
+    launch_check();
+}
+
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3) throw std::invalid_argument("native_i8row_mmvq_multi takes 1 to 3 matrices");
     validate_planes_shape(n_in, ncols, 32);
     validate_pointer(x_q8_1);
     validate_stream(stream);
+    if (ncols > 3 && native_i8row_tiles_on(n_in, ncols)) {   // the tensor-core tiles, all matrices in one launch: the same chain
+        native_i8row_mmvq_tiles_multi(mats, n, x_q8_1, n_in, ncols, stream);
+        return;
+    }
     if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
@@ -2984,6 +3062,10 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
         const I8RowMat m{weights, y, n_out};
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
+        return;
+    }
+    if (ncols > 3 && native_i8row_tiles_on(n_in, ncols) && ((uintptr_t) weights & 15) == 0) {
+        native_i8row_mmvq_tiles(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
     const int row0 = 0;

@@ -85,11 +85,20 @@ FLE_BASALT_EXPORT int fle_basalt_selftest(int gpu, char* msg, size_t msg_len) {
         if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { rc = FLE_BASALT_E_CUDA; break; }
         if (cudaMemcpy(dx, x.data(), sizeof(float) * kN, cudaMemcpyHostToDevice) != cudaSuccess) { rc = FLE_BASALT_E_CUDA; break; }
         cudaMemset(dq, 0xEE, q.size());
-        basalt::kernels::native_quantize_q8_1(dx, dq, kN, 1, (void*) st);
+        try {   // (the C interface: nothing may be thrown through it)
+            basalt::kernels::native_quantize_q8_1(dx, dq, kN, 1, (void*) st);
+        } catch (const std::exception& e) {   // e.g. a card of another generation than the kernels were built for
+            int cc[2] = {0, 0};
+            cudaDeviceGetAttribute(&cc[0], cudaDevAttrComputeCapabilityMajor, gpu);
+            cudaDeviceGetAttribute(&cc[1], cudaDevAttrComputeCapabilityMinor, gpu);
+            set_msg(msg, msg_len, "selftest: device %d (compute capability %d.%d): %s", gpu, cc[0], cc[1], e.what());
+            rc = FLE_BASALT_E_SELFTEST;
+            break;
+        }
         if (cudaStreamSynchronize(st) != cudaSuccess) { rc = FLE_BASALT_E_CUDA; break; }
         if (cudaMemcpy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = FLE_BASALT_E_CUDA; break; }
     } while (false);
-    if (rc != FLE_BASALT_OK) {
+    if (rc == FLE_BASALT_E_CUDA) {
         const cudaError_t e = cudaGetLastError();
         set_msg(msg, msg_len, "selftest: CUDA error: %s", cudaGetErrorString(e));
     }

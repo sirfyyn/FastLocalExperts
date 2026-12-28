@@ -1,4 +1,4 @@
-// Adapted from Basalt src/models/qwen4exp/prefill/kernels_body.inc @ cad2bacd (v0.10.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// Adapted from Basalt src/models/qwen4exp/prefill/kernels_body.inc @ cad2bacd (v0.10.0) and #3680 @ f3b3b3ee (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
 // src/models/qwen4exp/prefill/kernels_body.inc - the prompt-chunk kernels of kernels.cu, included once per shape: Q4_NS is the
 // namespace the copy lives in and Q4_SHAPE the shape its constants come from (models/qwen4exp/shape.hpp).
 namespace Q4_NS {
@@ -28,10 +28,10 @@ __device__ __forceinline__ uint16_t bf_lo(float f, uint16_t hi) { return bf(f - 
 __device__ __forceinline__ float bfv(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 __device__ __forceinline__ float rv(float x) { return x; }
 __device__ __forceinline__ float rv(uint16_t x) { return bfv(x); }
-__device__ __forceinline__ float2 rv2(const float* p) { return *reinterpret_cast<const float2*>(p); }
-__device__ __forceinline__ float2 rv2(const uint16_t* p) {
-    const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
-    return make_float2(bfv((uint16_t) (u & 0xffffu)), bfv((uint16_t) (u >> 16)));
+__device__ __forceinline__ float4 rv4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 rv4(const uint16_t* p) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    return make_float4(bfv((uint16_t) u.x), bfv((uint16_t) (u.x >> 16)), bfv((uint16_t) u.y), bfv((uint16_t) (u.y >> 16)));
 }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
@@ -58,6 +58,21 @@ void check(const char* what) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "prefill %s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
+// FLE: the grid of a kernel whose blocks walk over n items, `per` blocks an SM
+unsigned walk_grid(int64_t n, int per) {
+    static std::atomic<int> sms[64];
+    int dev = 0, sm = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) dev = -1;
+    if (dev >= 0 && dev < 64) sm = sms[dev].load(std::memory_order_relaxed);
+    if (sm <= 0) {
+        if (dev < 0 || cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm <= 0) {
+            (void) cudaGetLastError();
+            return (unsigned) n;   // a block an item
+        }
+        if (dev < 64) sms[dev].store(sm, std::memory_order_relaxed);
+    }
+    return (unsigned) std::min<int64_t>(n, (int64_t) sm * per);
+}
 
 }  // namespace
 }  // namespace Q4_NS

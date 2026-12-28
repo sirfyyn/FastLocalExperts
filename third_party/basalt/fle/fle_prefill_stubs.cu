@@ -6,12 +6,10 @@
 //    over ggml_common.h's block types here, the values of llama.cpp's type_traits (MIT, Copyright (c) 2023-2026 The ggml
 //    authors).  The symbols are hidden (CUDA_VISIBILITY_PRESET hidden, version script): nothing outside libfle-basalt.so
 //    sees them, and they never bind to libggml-base's functions of the same name.
-//  * i8::* (Basalt's src/prefill/i8_gemm.cu, the int8 W8A8 prompt GEMM, adapted from NInfer, Apache-2.0): not taken.  Reached
-//    only through Gemm::i8_multi / i8 hc rows (int8 copies of dense weights), which Tess's GGUF weights never select.
 //  * mxfp8::* (src/prefill/moe_mxfp8.cu, MXFP8 experts on block-scaled FP8 tensor cores): not taken; MMQ reaches it only
 //    for GGML_TYPE_MXFP8 experts, which a Tess GGUF has none of.
 //  * gdn_prompt_warm (src/kernels/cuda/gdn_prompt.cu, Apache-2.0), qsa_prompt_union_warm (qsa_prompt_union.cu, Apache-2.0),
-//    fp4::warm (src/prefill/moe_fp4.cu, Apache-2.0): kernels.cu's warm_kernels() calls them; with nothing to warm they do
+//    called by kernels.cu's warm_kernels() (as fp4::warm, which src/prefill/moe_fp4.cu has now); with nothing to warm they do
 //    nothing.
 // A stub that must not run stops the process with a message instead of computing something wrong (as fle_stubs.cu).
 #define GGML_COMMON_DECL_CUDA
@@ -19,7 +17,6 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -82,18 +79,7 @@ namespace basalt::kernels {
 void qsa_prompt_union_warm() {}   // qsa_prompt_union.cu (Apache-2.0) not taken: nothing to warm
 }  // namespace basalt::kernels
 
-namespace basalt::prefill::fp4 {
-void warm() {}                    // moe_fp4.cu (Apache-2.0) not taken: nothing to warm
-}  // namespace basalt::prefill::fp4
-
-namespace basalt::prefill::i8 {
-size_t plane_bytes(int64_t, int64_t) { not_built("i8 prompt GEMM (i8_gemm.cu)"); }
-float* plane_scales(void*, int64_t, int64_t) { not_built("i8 prompt GEMM (i8_gemm.cu)"); }
-void quantize(const void*, In, int64_t, int64_t, int64_t, void*, void*) { not_built("i8 prompt GEMM (i8_gemm.cu)"); }
-void gemm_segmented(const Segment*, int, int64_t, const void*, int64_t, Epilogue, void*, void*, size_t) {
-    not_built("i8 prompt GEMM (i8_gemm.cu)");
-}
-}  // namespace basalt::prefill::i8
+// fp4::warm: src/prefill/moe_fp4.cu (NVFP4 prompt experts)
 
 namespace basalt::prefill::mxfp8 {
 void plan_blocks(const int32_t*, int, int32_t*, void*) { not_built("MXFP8 prompt experts (moe_mxfp8.cu)"); }

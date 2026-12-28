@@ -1,4 +1,6 @@
 // Adapted from Basalt src/models/qwen4exp/kernels/native_moe.cu @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: the shared gate inside the combine (pull request #4057).
+// FLE changes: combine waits and lets the next kernel in as in Basalt v0.10.0; its inputs without __restrict__.
 // Arithmetic adapted from the MIT-licensed pinned ggml CUDA
 // moe-weighted-reduction.cu at 3cf03257f219afbe7334045ff7c6a06ac68c627d.
 // MIT License
@@ -34,9 +36,19 @@
 
 namespace basalt::kernels {
 namespace {
-__global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
-                        const float* __restrict__ shared, float* __restrict__ output,
-                        int64_t n_embd, int k) {
+// The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
+__device__ __forceinline__ float sh_mul(float a, float b) {
+    float d;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+// parts, weights and shared are earlier kernels' outputs: no __restrict__, so none of their loads moves above pdl_wait
+__global__ void combine(const float* parts, const float* weights,
+                        const float* shared, float* __restrict__ output,
+                        int64_t n_embd, int k, const float* sh_gate) {
+    // a programmatic dependent of the experts' last kernel, and the next read's first kernel starts during this one (Basalt v0.10.0)
+    pdl_launch_dependents();
+    pdl_wait();
     // blockIdx.y = the token of a multi-token launch (0 for the single one)
     const int64_t tk = blockIdx.y;
     parts += tk * k * n_embd; weights += tk * k; if (shared) shared += tk * n_embd; output += tk * n_embd;
@@ -46,7 +58,14 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     for (int expert = 1; expert < k; ++expert) {
         sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
     }
-    if (shared) sum += shared[col];
+    if (shared) {
+        if (sh_gate) {   // Basalt pull request #4057: sigmoid_scale_rows_kernel's arithmetic (this file is built with fast math, which gives the same intrinsics)
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-sh_gate[tk]));
+            sum += sh_mul(shared[col], gt);
+        } else {
+            sum += shared[col];
+        }
+    }
     output[col] = sum;
 }
 bool valid_span(const void* p, size_t bytes) {
@@ -71,16 +90,16 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+        parts, weights, shared, output, n_embd, int(k), (const float*) nullptr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream) {
+                              int64_t n_embd, int64_t k, int n_tok, void* stream, const float* sh_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), sh_gate);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -88,12 +107,6 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 // DEC_MOE: combine's sum with each entry's row read from its tier (dec_moe.hpp), after the tiers this layer
 // uses have landed.  A VRAM row is +0.0 + row as the old path's hit add made it; the sum is combine's.
 namespace {
-// The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
-__device__ __forceinline__ float sh_mul(float a, float b) {
-    float d;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
-    return d;
-}
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                   const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,

@@ -47,6 +47,18 @@ __global__ void idx_cells_write_q8_kernel(const float* __restrict__ raw, const f
     else if (pos % 4 == 3) q8_0_store(pooled_base[(pos / 4) * (long long) ID + (e - ID)], e & 31, row + (e >> 5) * BLK);
 }
 
+// idx_cell_write_q8_kernel for all rows of a decode window in one launch, a block a row (FLE_BASALT_QSA_FENSTER, bit 1): the position from the device word as there
+__global__ void idx_cells_write_q8_dev_kernel(const float* __restrict__ raw, const float* __restrict__ pooled_base, unsigned char* __restrict__ dst_base, long long row_bytes,
+                                              const int32_t* __restrict__ d_pos) {
+    const int t = (int) blockIdx.x;
+    if (t < d_pos[1]) return;
+    const int e = threadIdx.x;
+    const long long pos = (long long) d_pos[0] + t;
+    unsigned char* row = dst_base + pos * row_bytes;
+    if (e < ID) q8_0_store(raw[(long long) t * ID + e], e & 31, row + (e >> 5) * BLK);
+    else if (pos % 4 == 3) q8_0_store(pooled_base[(pos / 4) * (long long) ID + (e - ID)], e & 31, row + (e >> 5) * BLK);
+}
+
 // the raw halves of cells 0..n-1 as f32 [n][128] (d * q, exact in f32)
 __global__ void idx_raw_q8_to_f32_kernel(const unsigned char* __restrict__ src, long long row_bytes, float* __restrict__ dst, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -61,6 +73,10 @@ __global__ void idx_raw_q8_to_f32_kernel(const unsigned char* __restrict__ src, 
 
 void idx_cell_write_q8(const float* raw, const float* pooled_base, void* dst_base, long long row_bytes, const int32_t* d_pos, int t, cudaStream_t s) {
     idx_cell_write_q8_kernel<<<1, 2 * ID, 0, s>>>(raw, pooled_base, (unsigned char*) dst_base, row_bytes, d_pos, t);
+}
+
+void idx_cells_write_q8_dev(const float* raw, const float* pooled_base, void* dst_base, long long row_bytes, const int32_t* d_pos, int T, cudaStream_t s) {
+    if (T > 0) idx_cells_write_q8_dev_kernel<<<(unsigned) T, 2 * ID, 0, s>>>(raw, pooled_base, (unsigned char*) dst_base, row_bytes, d_pos);
 }
 
 void idx_cells_write_q8(const float* raw, const float* pooled_base, void* dst_base, long long row_bytes, long long pos0, int t0, int T, cudaStream_t s) {

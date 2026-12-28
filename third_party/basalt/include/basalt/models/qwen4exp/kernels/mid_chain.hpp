@@ -39,6 +39,10 @@ struct MidChainArgs {
     bool in_place = false;
     /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
     bool rec_flags = false;
+    /// FLE: the matrix scales of projections given as NVFP4 rows (type kFleFp4Row, fle_fp4_rows.hpp; mid_chain_neu only)
+    float scale_q = 1.0f, scale_z = 1.0f, scale_o = 1.0f;
+    /// FLE, timing only (mid_chain_neu with FLE_BASALT_MID_KERN=2): the weight tiles read are number & takt, so a few of them stand for the whole matrix; -1 = the real ones
+    int takt = -1;
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 

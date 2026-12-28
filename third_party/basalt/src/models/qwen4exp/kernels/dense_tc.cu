@@ -14,6 +14,7 @@
 // weights are constant).  The q8_1 columns are read through L1.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/fle_fp4_rows.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -775,7 +776,7 @@ struct PairMat {
 };
 __host__ __device__ constexpr int sb_bytes(int type) {
     return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 :
-           type == kNativeI8Row ? 256 : 136;
+           type == kNativeI8Row ? 256 : type == kFleFp4Row ? kFp4RowSb : 136;
 }
 // with Q3_K, Q2_0 and Q8_0 (dense_tc_pair_kernel's LQ build)
 __host__ __device__ constexpr int sb_bytes_lq(int type) {

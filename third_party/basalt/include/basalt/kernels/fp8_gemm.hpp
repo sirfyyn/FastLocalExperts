@@ -23,6 +23,7 @@ struct Fp8A8Gemm {
     const std::uint8_t* w = nullptr;     ///< [rows][k] E4M3
     const std::uint16_t* w_scales = nullptr;   ///< [rows] BF16
     int rows = 0, k = 0, tokens = 0;
+    bool fine = false;                   ///< FLE: 256 rows into FP32: 64 x 64 tiles when the 64 x 128 ones are too few for the card's SMs (the same bits)
 };
 
 /// Quantize `tokens` rows of k values to E4M3 codes with one FP32 scale per row (amax / 448; NInfer's

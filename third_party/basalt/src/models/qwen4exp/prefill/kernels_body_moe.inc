@@ -140,7 +140,7 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
-// FLE (Ikarus, 21.12.2026): the combine inside the fused down kernel - the down rows are added, times their pick's
+// FLE: the combine inside the fused down kernel - the down rows are added, times their pick's
 // weight, into an FP32 row per token (acc); here the weight of each slot row and the finish (the shared expert)
 __global__ void moe_wrow_kernel(const int32_t* __restrict__ slot, const float* __restrict__ w, float* __restrict__ wrow, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -166,6 +166,28 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     for (int k = 0; k < KT; ++k)
         s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
+}
+
+// FLE: moe_combine16_kernel's sum over E4M3 slot rows (fp8_rows.cuh), eight picks; a block a token, eight adjacent values a thread
+__global__ void __launch_bounds__(N / 8) moe_combine8_kernel(HcCombine cb, uint16_t* __restrict__ bo) {
+    const int64_t t = blockIdx.x;
+    const int i = threadIdx.x * 8;
+    float s[8] = {};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int64_t row = cb.slot[t * 8 + k];
+        const uint2 c = *reinterpret_cast<const uint2*>(cb.D8 + row * N + i);
+        const float wk = cb.w[t * 8 + k] * fp8r::scale(cb.s8[(row * N + i) / fp8r::kGroup]);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s[e] = fmaf(wk, fp8r::small((e < 4 ? c.x : c.y) >> ((e & 3) * 8)), s[e]);
+    }
+    const float g = sigm(cb.sg[t]);
+    const uint4 h = *reinterpret_cast<const uint4*>(cb.shared + t * N + i);
+    const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
+    uint32_t o[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(s[e] + bfv((uint16_t) (hw[e >> 1] >> ((e & 1) * 16))) * g) << ((e & 1) * 16);
+    *reinterpret_cast<uint4*>(bo + t * N + i) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
 }  // namespace

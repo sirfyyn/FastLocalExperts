@@ -4,6 +4,7 @@
 // hc_fused.cu:1706-1731 @ 07bf510c, MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT); the arithmetic is the one of
 // the host references the M1 loader tests compared against, so the bytes are the same as those of the file-based loader.
 #include "fle_weights.h"
+#include "fle_dense_i8.h"   // FLE_BASALT_DENSE_I8
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -51,6 +52,7 @@ const char* type_name(int t) {
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
         case 30: return "BF16";
+        case 40: return "NVFP4";
         case 42: return "Q2_0";
         default: {
             static thread_local char b[24];
@@ -221,7 +223,9 @@ Weights::Weights(int gpu_, const fle_basalt_model_ptrs& mp) : gpu(gpu_) {
 
 Weights::~Weights() {
     cudaSetDevice(gpu);
+    drop_hc_fp8();
     for (void* p : allocs_) cudaFree(p);
+    for (const void* k : hc8_keys_) K::hc8_release(k);
 }
 
 void* Weights::dalloc(size_t bytes, MemCat c, const char* what) {
@@ -282,6 +286,7 @@ HcMat Weights::make_hc8(const void* f16_dev, int rows, int cols, int g, const ch
     uint16_t* s = nullptr;
     const void* key = K::hc8_register(nullptr, rows, cols, &q, &s);
     if (key == nullptr || q == nullptr) throw std::runtime_error(std::string("hc8_register failed: ") + what);
+    hc8_keys_.push_back(key);
     const int gpr = cols / g, srow = (gpr + 7) & ~7;
     cuda_check(cudaMemset(s, 0, (size_t) rows * srow * 2), what);
     const int64_t groups = (int64_t) rows * cols / g;
@@ -309,6 +314,7 @@ HcMat Weights::make_hc8_bf16(const void* bf16_dev, int rows, int cols, int g, co
     uint16_t* s = nullptr;
     const void* key = K::hc8_register(nullptr, rows, cols, &q, &s);
     if (key == nullptr || q == nullptr) throw std::runtime_error(std::string("hc8_register failed: ") + what);
+    hc8_keys_.push_back(key);
     const int gpr = cols / g, srow = (gpr + 7) & ~7;
     cuda_check(cudaMemset(s, 0, (size_t) rows * srow * 2), what);
     const int64_t groups = (int64_t) rows * cols / g;
@@ -333,7 +339,7 @@ HcMat Weights::make_hc8_bf16(const void* bf16_dev, int rows, int cols, int g, co
 
 const TensorRef& Weights::dense(const std::string& name, const char* role, std::initializer_list<int64_t> ne, bool bf16_ok) {
     const TensorRef& t = tensor(name, -1, ne);
-    if (bf16_ok && t.type == kBF16) {
+    if ((bf16_ok || dense_i8_takes_bf16(name)) && t.type == kBF16) {   // (FLE_BASALT_DENSE_I8=1: BF16 is the better source of the int8 rows, which replace it at the end of build())
         need_aligned(t.data, 16, name);
         note_type(role, t.type);
         return t;
@@ -361,6 +367,7 @@ HcMat Weights::make_hc8_q8_0(const void* q8_dev, int rows, int cols, int g, cons
     uint16_t* s = nullptr;
     const void* key = K::hc8_register(nullptr, rows, cols, &q, &s);
     if (key == nullptr || q == nullptr) throw std::runtime_error(std::string("hc8_register failed: ") + what);
+    hc8_keys_.push_back(key);
     const int gpr = cols / g, srow = (gpr + 7) & ~7;
     cuda_check(cudaMemset(s, 0, (size_t) rows * srow * 2), what);
     const int64_t nblk = (int64_t) rows * (cols / 32);
@@ -577,6 +584,7 @@ bool Weights::build_experts_cached(int il, Experts& E) {
 }
 
 void Weights::build_experts(int il, Experts& E) {
+    if (build_experts_nvfp4(il, E)) return;   // fp4 variant: experts in NVFP4 (fle_nvfp4.cu)
     if (build_experts_cached(il, E)) return;
     const TensorRef& tg = tensor(blk(il, "ffn_gate_exps.weight"), -1, {kEmbd, kFf, kExperts});
     const TensorRef& tu = tensor(blk(il, "ffn_up_exps.weight"), -1, {kEmbd, kFf, kExperts});
@@ -651,7 +659,7 @@ void Weights::build_layer_into(int il, Layer& L) {
         const TensorRef& to = dense(blk(il, "ssm_out.weight"), "gdn ssm_out", {4096, kEmbd});
         // P3: the mid chain (one kernel for qkv + z, recurrence, out) takes Q8_0, Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS, and all three Q8_0 or none of them
         // (mid_chain.cu types_ok); qkv and z share one tensor, so q is Q8_0 exactly when o must be
-        auto mid_type = [](int t) { return t == kQ8_0 || t == kQ4K || t == kQ5K || t == kQ6K || t == kIQ3S || t == kIQ4XS; };
+        auto mid_type = [](int t) { return t == kQ8_0 || t == kQ4K || t == kQ5K || t == kQ6K || t == kIQ3S || t == kIQ4XS || t == kBF16; };   // (BF16: only as the source of int8 rows)
         if (!mid_type(tq.type) || !mid_type(to.type) || ((tq.type == kQ8_0) != (to.type == kQ8_0)))
             throw std::runtime_error(std::string("no Basalt mid chain for GDN layer ") + std::to_string(il) + ": attn_qkv_gate " + type_name(tq.type) + ", ssm_out " +
                                      type_name(to.type) + " (Q8_0/Q4_K/Q5_K/Q6_K/IQ3_S/IQ4_XS, all Q8_0 or none)");
@@ -814,7 +822,10 @@ void Weights::build(int il0, int il1, bool with_head, bool with_ple) {
     if (!stage.on && t_.count("fle.moecache.ctl")) build_stage();
     for (int il = il0; il < il1; ++il) build_layer(il);
     if (with_head) build_head();
+    if (with_head) make_hc_fp8();   // FLE_BASALT_HC_FP8
     if (with_ple && t_.count(blk(1, "ple_key.weight"))) build_ple(1);
+    make_dense_fp4();   // FLE_BASALT_DENSE_FP4 (reads FLE's own tensors: before the int8 rows take their places)
+    make_dense_i8();   // FLE_BASALT_DENSE_I8
     hc8_bytes_total = K::hc8_bytes() - hc8_before;
     mem[kMemHc8] = hc8_bytes_total;
 }

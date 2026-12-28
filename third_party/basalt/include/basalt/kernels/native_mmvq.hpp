@@ -1,4 +1,5 @@
 // Adapted from Basalt include/basalt/kernels/native_mmvq.hpp @ 07bf510c (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
+// FLE changes: native_i8row_mmvq_tiles, native_i8row_mmvq_tiles_multi, native_i8row_tiles_on.
 #pragma once
 
 #include <cstddef>
@@ -90,6 +91,11 @@ struct I8RowMat {
     int n_out;
 };
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// The same matrices on the 32-row x 8-column tensor-core tiles in one launch, 1 to 8 columns (n_in a multiple of 256): the same bits.
+void native_i8row_mmvq_tiles_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+void native_i8row_mmvq_tiles(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// FLE: whether FLE_BASALT_SHEXP_KACHELN gives this shape to them (2 to 8 columns).
+bool native_i8row_tiles_on(int n_in, int ncols);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
 

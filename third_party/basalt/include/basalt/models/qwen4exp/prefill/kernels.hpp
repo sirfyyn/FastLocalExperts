@@ -40,10 +40,10 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
                  const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 /// The 2048-wide shape's form on the pack's hc_fp8 rows: silu(lo / hc) as E4M3 codes lq [T][LR] (scale ls[t] = amax /
 /// 448, from the FP32 values), the up product against the E4M3 rows wq [D][LR] (BF16 row scales ws) on the FP8 tensor
-/// cores, and the mix as gr_up_mix_q's.
+/// cores, and the mix as gr_up_mix_q's.  FLE: `walk`: the kernel whose blocks walk over the tiles (the same bits).
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
-                  void* stream);
+                  void* stream, bool walk = false);
 /// The hc read of one half for a token, all streams at once, over the BF16 rows R [T][HC][N]: with bo, first the
 /// previous half's write R += bo 2 sigmoid(inj / hc) (rounded to BF16, stored); then the row scales rs [T][HC], the
 /// normed rows z = R rs w_norm, this half's injection logits inj [T][HC] = w_inj (BF16 [HC][D]) . z, and z's BF16
@@ -58,13 +58,21 @@ struct HcCombine {
     const uint16_t* shared = nullptr;   ///< BF16 rows
     const float* sg = nullptr;
     int k = 0;
+    const uint8_t* D8 = nullptr;        ///< FLE: in place of Dm, the experts' rows as E4M3 codes [rows][N] ...
+    const uint8_t* s8 = nullptr;        ///< ... with one scale byte per 32 values [rows][N / 32] (basalt/prefill/fp8_rows.cuh); k 8 only
+    bool any() const { return Dm != nullptr || D8 != nullptr; }
 };
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
              uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
 /// The 2048-wide shape's hc read for its FP8 hc down product: hc_read without xn16, the normed rows' image as E4M3 codes
-/// xq [T][D] with one scale xs[t] = amax / 448 (basalt/kernels/fp8_gemm.hpp's activation rows).
+/// xq [T][D] with one scale xs[t] = amax / 448 (basalt/kernels/fp8_gemm.hpp's activation rows).  FLE: `once`: bo, Dm and shared are
+/// read as streaming data (Basalt #4022), so that they leave the L2 before the rows a slice reads again.  `walk`: the kernel whose blocks walk over the
+/// tokens and keep the weights (it reads those rows as streaming data too).  The same bits.
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-                uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
+                uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr, bool once = false, bool walk = false);
+/// FLE: hc_read's write alone, eight values a thread; with cb (eight picks, BF16 or E4M3 rows) bo is summed inside instead of read.  gr_write's bits (behind
+/// moe_combine16 or moe_combine8).
+void gr_write_rows(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream, const HcCombine* cb = nullptr);
 /// The BF16 rows of n values in the first half of their FP32 allocation to FP32 in place (r_widen), and back (r_narrow).
 void r_widen(uint16_t* R, int64_t n, void* stream);
 void r_narrow(uint16_t* R, int64_t n, void* stream);
@@ -119,14 +127,16 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 void moe_combine(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream);
 /// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
-/// FLE (Ikarus): wrow[slot[i]] = w[i] for the n picks (the weight of each slot row, for the combine inside the down kernel)
+/// FLE: wrow[slot[i]] = w[i] for the n picks (the weight of each slot row, for the combine inside the down kernel)
 void moe_wrow(const int32_t* slot, const float* w, float* wrow, int64_t n, void* stream);
-/// FLE (Ikarus): bo[t, d] = acc[t, d] + shared[t, d] * sigmoid(sg[t]) - moe_combine's finish when the down kernel added
+/// FLE: bo[t, d] = acc[t, d] + shared[t, d] * sigmoid(sg[t]) - moe_combine's finish when the down kernel added
 /// the weighted down rows into acc [T][N] itself
 void moe_combine_acc(const float* acc, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, void* stream);
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream);
+/// FLE: moe_combine16's sum over E4M3 rows (cb.D8, cb.s8): bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum over the 8 picks (hc_read's sum with cb.D8, the same bits)
+void moe_combine8(const HcCombine& cb, uint16_t* bo, int64_t T, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).

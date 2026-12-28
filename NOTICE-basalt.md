@@ -57,7 +57,7 @@ helper kernels, plus the headers they include. FLE's own files in the same tree 
 | `include/basalt/model/batch_rows.hpp` | 15 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/dec_moe.hpp` | 273 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/dense_tc.hpp` | 82 | none (header added) |
-| `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | 25 | comment reworded; the functions are stubs in FLE (hc_fp8_mix_stub.cu). |
+| `include/basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp` | 35 | comment reworded; `kHcFp8StreamColumns` as upstream main; `hc_fp8_mix_inject` and `hc_fp8_mix_forget` are FLE's. |
 | `include/basalt/models/qwen4exp/kernels/hc_fused.hpp` | 146 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/kv_k8v5.hpp` | 52 | none (header added) |
 | `include/basalt/models/qwen4exp/kernels/kv_q4.hpp` | 61 | none (header added) |
@@ -146,7 +146,6 @@ helper kernels, plus the headers they include. FLE's own files in the same tree 
 
 - `fle/fle_basalt.cu` (179 lines)
 - `fle/fle_stubs.cu` (40 lines)
-- `src/models/qwen4exp/kernels/hc_fp8_mix_stub.cu` (12 lines)
 
 `src/core/device_plan.cu` is the part of Basalt's `src/core/device.cu` (`plan_sms`, `plan_sms_device`) the kernels call; the rest of
 that file is not taken over. `hc_fused.cu` is Basalt's file with FLE's own change from the Basalt port step M2b (up matrices
@@ -186,21 +185,21 @@ two sections marked `BEGIN Apache-2.0 section` ... `END Apache-2.0 section`: `gr
 (`THIRD_PARTY_LICENSES` lines 522-526): they follow NInfer's fused prefill mix (`src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh`,
 `shapes/fused_h2048.cu`): the BF16 four-stream residual, one block per token that combines, norms, takes the four injection dots and
 encodes the down product's 8-bit rows, and the up product with the stream mix in its epilogue. Licensed under the Apache License,
-Version 2.0 ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE changed nothing in them but the markers and the notice
-lines; their launchers (`hc_read`, `hc_read_f8`, `gr_up_mix_q`, `gr_up_mix_f8` in `kernels_body_entry.inc`) are Basalt's, unchanged.
+Version 2.0 ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE 2.2 changed them: `hc_read_kernel` reads the rows that are
+needed once as streaming data (Basalt pull request #4022, merged as `e1f31a8a2`); further changes are marked `FLE` in the sections. The
+launchers (`hc_read`, `hc_read_f8`, `gr_up_mix_q`, `gr_up_mix_f8` in `kernels_body_entry.inc`) are Basalt's with the arguments for that.
 
 ### Apache-licensed Basalt parts that were left out
 
 | Basalt part | Origin | What FLE did |
 |---|---|---|
-| `src/models/qwen4exp/kernels/hc_fp8_mix.cu` | NInfer (FP8 gated-residual mix), Apache-2.0 | not taken; `hc_fp8_mix_stub.cu` answers `hc_fp8_mix_has() == false`, so the 2048-wide read uses Basalt's own 8-bit-copy kernel |
 | `src/kernels/cuda/nvfp4_grouped_mma.cuh` | ingine-batch (https://github.com/satellitedown/ingine-batch), Apache-2.0 | not taken; the include and the NVFP4 / MXFP8 persistent-grid expert kernels and their dispatch branches were removed from `iq_kernels.cu` |
-| `src/models/qwen4exp/kernels/qsa_select.cu` lines 300-417 (`block_scores_bf16_kernel`) and its host functions | NInfer indexer scorer (`indexer/score.cuh`), Apache-2.0 | removed, with the declarations in `qsa_select.hpp` |
+| `src/models/qwen4exp/kernels/qsa_select.cu` lines 300-417 (`block_scores_bf16_kernel`) and its host functions | NInfer indexer scorer (`indexer/score.cuh`), Apache-2.0 | removed there; since FLE 2.2 taken as a file of its own, `qsa_select_bf16.cu`, see "Prompt selection and attention" |
 | `include/basalt/core/draft_cum.hpp` | NInfer speculative controller, Apache-2.0 | not taken; the MTP draft-chain kernels of `verify_kernels.cu` that used it were removed (FLE drafts in ggml) |
-| `dense_sk.cu`, `dense_w8a8.cu`, `qsa_topk_part.cu`, `head_topk.cu`, `q8_mma.cu` | NInfer / Infernix, Apache-2.0 | not taken; `fle/fle_stubs.cu` answers `dense_sk_supported() == false` |
+| `dense_w8a8.cu`, `head_topk.cu`, `q8_mma.cu` | NInfer, Apache-2.0 | not taken |
 
-Everything else of Basalt's Apache-licensed material (the rest of the prefill: QSA prompt attention and top-k, int8 W8A8
-GEMM; FP4 / FP8 GEMMs, the draft models, the dense stack) is not part of FLE; stage 1a's stubs for it are listed below.
+Of Basalt's other Apache-licensed material, the draft models and the dense stack are not part of FLE. The prompt attention, the block top-k, the int8 GEMM and the FP4 and FP8 GEMMs were taken later;
+the sections below name them.
 
 ## Build and checks
 
@@ -212,7 +211,7 @@ GEMM; FP4 / FP8 GEMMs, the draft models, the dense stack) is not part of FLE; st
 ## Stage 1a (prefill in FLE): prompt-path building blocks from Basalt v0.10.0
 
 Source: **Basalt** v0.10.0, commit `cad2bacda0aa37ff0b4276546ebbce1ceda7e03a`, Copyright (c) 2026 Jesús Gulfo, **MIT License**
-(the same licence text as above). Built into `libfle-basalt.so` and linked, **not called yet**: no FLE code path reaches them,
+(the same licence text as above). Built into `libfle-basalt.so` and linked; **not called yet when this section was written (stage 1a), the prompt path has used them since FLE 2.1**: no FLE code path reaches them,
 decode behaviour is unchanged. Each file carries the header
 
     Adapted from Basalt <path> @ cad2bacd (v0.10.0) (MIT, Copyright (c) 2026 Jesús Gulfo; originated in Strata, MIT)
@@ -235,9 +234,9 @@ cuBLAS and cuBLASLt (NVIDIA CUDA Toolkit) are now linked into `libfle-basalt.so`
 | `include/basalt/models/qwen4exp/kernels/router_top10.hpp` | 23 | none (header added) |
 | `include/basalt/models/qwen4exp/prefill/gemm.hpp` | 161 | none (header added) |
 | `include/basalt/models/qwen4exp/prefill/kernels.hpp` | 170 | none (header added) |
-| `include/basalt/prefill/i8_gemm.hpp` | 62 | declarations only; i8_gemm.cu (Apache-2.0) is not taken, its entry points stop with a message (fle_prefill_stubs.cu). |
+| `include/basalt/prefill/i8_gemm.hpp` | 64 | none (header added; as in v0.11.0) |
 | `include/basalt/prefill/i8_rows.cuh` | 69 | none (header added) |
-| `include/basalt/prefill/moe_fp4.hpp` | 165 | declarations only; moe_fp4*.cu (Apache-2.0) are not taken, fp4::warm is a no-op (fle_prefill_stubs.cu). |
+| `include/basalt/prefill/moe_fp4.hpp` | 165 | FLE adds `Stacked`, `stacked_fits`, `run_stacked` and `two` for the FP16 token rows; the blob forms (`run`, `run_group`, `run_batch`) are declared only. |
 | `include/basalt/prefill/moe_mmq.hpp` | 157 | none (header added) |
 | `include/basalt/prefill/moe_mxfp8.hpp` | 83 | declarations only; moe_mxfp8.cu is not taken, its entry points stop with a message (fle_prefill_stubs.cu). |
 | `include/basalt/prefill/q8_gemm.hpp` | 71 | none (header added) |
@@ -302,9 +301,8 @@ FLE's own files of this stage:
 
 | Basalt part | Licence / reason | Stub in FLE |
 |---|---|---|
-| `src/prefill/i8_gemm.cu` (int8 W8A8 prompt GEMM) | NInfer, Apache-2.0; only for int8 weight copies, which GGUF weights never select | `i8::plane_bytes`, `plane_scales`, `quantize`, `gemm_segmented` stop with a message |
 | `src/models/qwen4exp/kernels/qsa_prompt_union*`, `qsa_topk_part.cu` | NInfer, Apache-2.0 | `qsa_prompt_union_warm` does nothing |
-| `src/prefill/moe_fp4*` (NVFP4 prompt experts) | Infernix / NInfer, Apache-2.0 | `fp4::warm` does nothing |
+| `src/prefill/moe_fp4*` (NVFP4 prompt experts) | Infernix / NInfer, Apache-2.0; taken later, see "NVFP4 prompt experts" | none any more |
 | `src/prefill/moe_mxfp8.cu` (MXFP8 prompt experts) | not needed (no MXFP8 experts in a Tess GGUF) | `mxfp8::plan_blocks`, `quantize_rows`, `swiglu_clamped_quantize`, `run` stop with a message |
 | `src/kernels/cpu/ggml/ggml_quants.c` (CPU quantizers) | not needed | the three type functions MMQ uses, in `fle_prefill_stubs.cu` |
 | `core/progress.hpp`, `platform/process.hpp`, `platform/dynlib.hpp`, `platform/system.hpp` | engine runtime, not needed | include dropped / `gpu_mem_info.hpp` stand-in |
@@ -352,7 +350,7 @@ FLE's own files of this stage:
   (`FLE_Q8_TILE=0`: always the old kernel).
 
 
-## Fused int8 prompt experts (Ikarus, Nr. 2418 / 2419)
+## Fused int8 prompt experts (FLE)
 
 - `include/basalt/models/qwen4exp/prefill/moe_fused.hpp`, `moe_fused_iq.hpp`, `src/models/qwen4exp/prefill/moe_fused.cu`, `moe_fused_iq.cu`,
   `moe_fused_iq_common.cuh`, `moe_fused_iq_dev.cuh`, `moe_fused_iq_native.cuh`, `moe_fused_iq_v2.cuh`: Basalt v0.10.0's fused int8 prompt experts
@@ -379,3 +377,162 @@ FLE's own files of this stage:
 - `fle/fle_shadow.cu` (FLE, MIT): draws of the draft chain with the target's noise (`FLE_WURF`, `include/fle_wurf.h`), the early end of the chain
   (`FLE_WURF_HALT`) and context tokens in the shortlist (`FLE_MTP_VOCAB_KONTEXT`). Coupled sampling for speculative decoding is known from the
   literature (arXiv 2408.07978); the code is FLE's own.
+
+## NVFP4 experts in the decode window (fp4 variant, 25.12.2026)
+
+- `src/kernels/cuda/moe_tile.cu`, `expert_tile.cuh`, `expert_tma.cuh`, `fp4_cvt.cuh`, `include/basalt/kernels/moe_ffn.hpp`, `expert_rows.hpp`: Basalt's
+  tensor-core tiles for a decode window's routed experts (Basalt main `3f19e3dc1`, with pull request #4066; MIT, Copyright (c) 2026 Jesús Gulfo).
+  `expert_tile.cuh` adapts the tile design of **ingine-batch** (https://github.com/satellitedown/ingine-batch, `batch/moe.cu`, Copyright 2026
+  satellitedown), `expert_tma.cuh` the schedule of **NInfer**'s NVFP4 TMA expert kernel (https://github.com/Neroued/ninfer,
+  `src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh`), both Apache License 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)); the sections are marked in the files.
+- FLE's changes: the experts stay in FLE's three stacked tensors; their FP32 matrix scales come from a table per layer
+  (`include/basalt/kernels/fle_nvfp4_scales.cuh`, FLE, MIT) instead of a tail behind each expert, in the tiles and in `iq_kernels.cu`. `moe_tile.cu` keeps
+  the NVFP4 shapes for windows only (no MXFP8, no tensor-parallel width, no peer tier) and throws instead of ending the process.
+- `src/kernels/cuda/expert_tma_rest.cuh` (FLE after `expert_tma.cuh`, the same Apache-2.0 section): the pipelined tiles for experts with a second weight
+  term, two more bits a weight (`include/basalt/kernels/fle_fp4_rest.hpp`, FLE, MIT). Layers without one keep Basalt's kernels.
+- `fle/fle_nvfp4.cu`, `fle_nvfp4.h` (FLE, MIT): the weights, the call from `fle/fle_shadow.cu` and a check against a host computation
+  (`FLE_BASALT_NVFP4_TILES`, `_FORM`, `_PDL`, `_CHECK`).
+
+## Two-stage output head of the decode windows (25.12.2026)
+
+- `src/models/qwen4exp/kernels/q80_vhead.cu`, `include/basalt/models/qwen4exp/kernels/q80_vhead.hpp`, `include/basalt/kernels/q80p.cuh`, `q80p_dot.cuh`: Basalt main
+  `3f19e3dc1` (v0.11.0 plus pull request #4119; MIT, Copyright (c) 2026 Jesús Gulfo). FLE's changes: one card and 2048-wide rows only, no exact pass over every row from
+  six columns on, the exact rows summed in the order of FLE's `native_q80_mma_kernel` (`row_dot_native`), `q80p_vhead_thresholds`.
+- `fle/fle_vhead.h` (FLE, MIT): the planes, the list length and the kept input rows; `fle_basalt_window_rows` gives whole rows on demand (`FLE_BASALT_VHEAD`).
+
+## Dense projections as int8 rows (25.12.2026)
+
+- `src/prefill/i8_gemm.cu`, `include/basalt/prefill/i8_gemm.hpp`, `include/basalt/kernels/i8p.cuh`, `q80p.cuh`: Basalt main `3f19e3dc1` (as in v0.11.0), unchanged. `i8_gemm.cu`
+  adapts **NInfer**'s row-scaled A8 TMA GEMM (https://github.com/Neroued/ninfer), Apache License 2.0 ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)).
+- `src/models/qwen4exp/kernels/dense_sk.cu`: Basalt v0.11.0 (pull requests #3751, #4020); the kernels' shape follows NInfer's sliced-K projections (Apache License 2.0). One FLE
+  change, the switch `FLE_BASALT_DENSE_SK`.
+- `fle/fle_dense_i8.cu`, `fle_dense_i8.h` (FLE, MIT): the int8 rows, made at load from FLE's own tensors (`FLE_BASALT_DENSE_I8`).
+- `fle/fle_dense_fp4.cu`, `fle_dense_fp4.h`, `include/basalt/kernels/fle_fp4_rows.hpp`, `src/models/qwen4exp/kernels/fle_fp4_rows.cuh`, `fle_fp4_dense.cu`, `fle_fp4_dense.hpp` (FLE, MIT):
+  dense projections as NVFP4 rows for the decode windows (`FLE_BASALT_DENSE_FP4`). The arithmetic is one more case of `dense_tc.cu`'s `half_sb_terms`; `mid_chain_pr4057.cuh` takes it as a
+  projection type and has FLE's prefetch kernel `k_vorab` and the timing-only tile mask at its end.
+
+## FP8 hyper-connection reads of the decode windows (25.12.2026)
+
+- `src/models/qwen4exp/kernels/hc_fp8_mix.cu`, `hc_fp8_mix_io.cuh`, `hc_fp8_mix_encoded.cuh`, `hc_fp8_mix_up.cuh`, `hc_fp8_mix_stream.cuh`, `hc_fp8_mix_internal.hpp`: Basalt main
+  `3f19e3dc1` (with pull request #4066), ported by Basalt from **NInfer**'s FP8 gated-residual mix (https://github.com/Neroued/ninfer, commit 85ccbb83), Apache License 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). FLE's changes: BF16 inject rows found by key, windows of at most 16 rows.
+- `fle/fle_hc_fp8.cu`, `fle_hc_fp8.h` (FLE, MIT): the E4M3 rows, made at load from FLE's F16 / BF16 tensors (`FLE_BASALT_HC_FP8`).
+
+## NVFP4 prompt experts (the 4-bit recipe)
+
+- `src/prefill/moe_fp4.cu`, `moe_fp4_common.cuh`, `moe_fp4_quant.cuh`, `moe_fp4_tma.cuh`: Basalt v0.10.0's (`cad2bacd`) prompt experts on the
+  block-scaled FP4 tensor cores, between `// ===== BEGIN Apache-2.0 section (Infernix grouped NVFP4 GEMM, ninfer NVFP4 expert TMA kernels, via
+  Basalt) =====` and `// ===== END Apache-2.0 section =====`. Basalt's THIRD_PARTY_LICENSES: the MMA wrapper and the tile structure adapt Infernix
+  (`src/ops/offloaded_sparse_moe/cuda/wide_expert.cuh`, `src/ops/common/mma.cuh`), the TMA kernels adapt ninfer
+  (`src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh`, `h2048_tma.cu`). Licensed under the Apache License, Version 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)). Built as the object library `fle-basalt-promptfp4` for sm_120a.
+  FLE's changes: the weights are FLE's three stacked expert tensors (one tensor map per tensor, all experts in one launch) instead of blobs with a
+  scale tail, the matrix scales come from a table, the activations may be two FP4 terms in the TMA kernels, errors are exceptions; the grouped
+  cp.async GEMMs (`moe_fp4_gemm.cuh`, the kernel of `moe_fp4_batch.cuh`) and the TP form are not taken.
+- `src/prefill/moe_fp4_tma_rest.cuh` (FLE after `moe_fp4_tma.cuh`, the same Apache-2.0 section): its kernels with a second FP4 product for the experts
+  that carry a second weight term.
+- `src/prefill/moe_fp4_tma_kq.cuh` (FLE after `moe_fp4_tma.cuh`, the same Apache-2.0 section): its schedule over Q4_K / Q5_K rows, split into two
+  FP4 terms in registers. `include/basalt/prefill/moe_fp4_kq.hpp`, `fle/fle_prompt_kq.cuh` and `tests/test-fle-basalt-fp4-kq.inc` are FLE's own (MIT).
+- `fle/fle_prompt_fp4.cuh` (FLE, MIT): the NVFP4 branch of the prompt chain's MoE half, in the step order of Basalt's
+  `src/models/qwen4exp/prefill/expert_fp4.cpp` (MIT).
+
+## Prompt selection and attention (FLE 2.2)
+
+- `src/models/qwen4exp/kernels/qsa_topk_part.cu` (Basalt main `1df58a0a`, pull request #3786) and `qsa_select_bf16.cu` (the BF16 part of Basalt's `qsa_select_scores.cuh` and
+  `qsa_select_entry.cuh`, pull request #3688): block top-k and BF16 block scores of the prompt path, adapted by Basalt from **NInfer** (https://github.com/Neroued/ninfer,
+  `src/ops/softmax_attention/qsa/indexer/{select,score}.cuh`, `indexer/rtx5090/radix.cuh`, `src/ops/softmax_attention/kernels/topk_512.cuh`), Apache License 2.0
+  ([licenses/LICENSE-Apache-2.0](licenses/LICENSE-Apache-2.0)); the rest MIT. FLE's changes are in the headers. The tables above still list `qsa_topk_part.cu` as not taken: that was the state of stage 1a.
+- `fle/fle_prompt_attn_pair.cuh`: `union_attn_fq8_pair_kernel` from Basalt's `qsa_prompt_union_tile.cuh` with pull request #4021, adapted from NInfer, Apache License 2.0 (marked section); the rest
+  FLE, MIT.
+- `src/models/qwen4exp/kernels/mid_chain_v11.cu`, `mid_chain_v11.cuh`, `attn_chain_kernel_v11.cuh`, `mid_chain_pr4057.cu`, `mid_chain_pr4057.cuh`, `attn_chain_kernel_pr4057.cuh`: Basalt main
+  `3f19e3dc` (as in v0.11.0), the last three with pull request #4057; MIT.
+
+The file tables above describe the state at the time a file was first taken over; later changes are named in the sections, in third_party/basalt/NOTICE and in the git history.
+
+## Pull requests that Basalt had not merged on 26 December 2026
+
+Code from these is in FLE. Basalt's repository is MIT; the authors are: #4057 (0xcrstn), #3740 (woodsonl), #2653 (caocaocaohuahua).
+
+## Notice of ingine-batch
+
+    ingine-batch
+    Copyright 2026 satellitedown
+
+    This repository contains ingine (a C++/CUDA inference engine for
+    Inkling-2-Mini, in native/) with batched serving of many concurrent requests,
+    and benchmark tools (bench/). All of it is licensed under the Apache License,
+    Version 2.0 (see LICENSE), except the vendored dependencies listed below,
+    which keep their own licenses.
+
+    It is a fork of the ingine in
+    https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
+    (Apache License 2.0, commit 556acc7), without that repository's abliteration
+    tools, abliteration file and installer.
+
+    The model weights are not part of this repository. This license does not
+    replace the licenses of downloaded software or model artifacts.
+
+    ingine's C++ engine
+    -------------------
+    Its device, memory, weight-loading, CUDA-graph and tracing infrastructure, the
+    OpenAI-compatible HTTP server and the tokenizer and chat-template pipeline are
+    adapted from fngine (Apache License 2.0):
+    https://github.com/satellitedown/fngine
+    fngine is derived in part from Cinference (commit 383e5db,
+    https://github.com/satellitedown/cinference), which is derived from NInfer by
+    Neroued and its contributors (https://github.com/Neroued/ninfer), all under
+    the Apache License, Version 2.0. Adapted files carry a header of the form
+    "Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for
+    ingine.", and files fngine took from Cinference keep their "Modified for
+    fngine from cinference:<path> @ 383e5db. See NOTICE." header. The model
+    kernels, the prefill, the DSpark drafter, the speculative decoding loop and the
+    batched decoding, drafting and scheduling are written for Inkling-2-Mini; the
+    decode kernels are ports of ingine's earlier PyTorch extension kernels.
+
+    Vendored dependencies in native/third_party retain their original copyright
+    and license notices:
+    - cpp-httplib: native/third_party/cpp-httplib/LICENSE
+      Copyright (c) 2017 yhirose; MIT License.
+    - libwebp (decoder sources of v1.6.0): native/third_party/libwebp/COPYING
+      Copyright (c) 2010, Google Inc.; BSD 3-Clause License, with the additional
+      patent grant in native/third_party/libwebp/PATENTS.
+    - llama-jinja (llama.cpp's common/jinja, via fngine):
+      native/third_party/llama-jinja/LICENSE
+      Copyright (c) 2023-2026 The ggml authors; MIT License. Unicode data under
+      native/third_party/llama-jinja/UNICODE-LICENSE.
+    - nlohmann/json: native/third_party/nlohmann/LICENSE.MIT
+      Copyright (c) 2013-2025 Niels Lohmann; MIT License.
+    - spdlog: native/third_party/spdlog/LICENSE
+      Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT
+      License. Its bundled fmt code also retains its own copyright and MIT license
+      notices.
+    - stb_image: native/third_party/stb/LICENSE (MIT or public domain)
+    - utf8proc: native/third_party/utf8proc/LICENSE.md
+      Includes the original Public Software Group and subsequent contributor
+      notices, along with the Unicode data notices reproduced in that file.
+
+    Model
+    -----
+    Inkling-2-Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+    Thinking Machines, Apache License 2.0. ingine-batch serves its files,
+    including the DSpark drafter (mtp.safetensors), unaltered.
+
+    References
+    ----------
+    - Hugging Face transformers (Apache-2.0), pull request
+      https://github.com/huggingface/transformers/pull/51050 (Inkling2Loop): the
+      reference model in tools/inkling_ref.py is built on it, and ingine's model
+      was checked against it.
+    - vLLM (Apache-2.0): ingine's DSpark speculative decoding follows vLLM's
+      implementation of the drafter.
+    - Strata (https://github.com/Niko1221/Strata): bench/concurrent.py measures
+      the "concurrent aggregate tokens/sec" of its benchmark protocol; no Strata
+      code is included.
+    - NVIDIA: the CUDA components ingine is built with (compiler, runtime,
+      cuBLAS) retain NVIDIA's license terms.
+
+    This is an unofficial community project, not an endorsement by or affiliation
+    with Thinking Machines, Hugging Face, NVIDIA, the vLLM project or Strata.
+
+FLE uses only the design of its expert tiles (`batch/moe.cu`), through Basalt's `expert_tile.cuh`.
