@@ -286,6 +286,9 @@ def main():
             extras.append((f, f.name))
     for f in sorted((repo / "licenses").glob("*")):
         extras.append((f, "licenses/" + f.name))
+    for part in ("NOTICE", "THIRD_PARTY_LICENSES"):   # NOTICE-basalt.md and the file headers refer to them
+        if (repo / "third_party" / "basalt" / part).is_file():
+            extras.append((repo / "third_party" / "basalt" / part, "licenses/basalt-" + part))
     recipe_files = []
     if args.recipes_dir:
         recipe_files = fle_recipes.recipe_files(repo / args.recipes_dir)

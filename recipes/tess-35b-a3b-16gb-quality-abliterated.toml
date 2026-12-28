@@ -1,9 +1,9 @@
 id = "tess-35b-a3b-16gb-quality-abliterated"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (16 GB quality, experts in RAM, abliterated)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.2 - GGUF (16 GB quality, experts in RAM, abliterated)"
 name = "Tess v2 35B-A3B (Qwen 4), 16 GB quality, abliterated"
 license = "Apache-2.0"
 on_request = true
-note = "Tess v2 for 16 GB cards when the machine has 48 GB of system RAM or more: the 24 GB file, closer to the original (KL divergence 0.0363 against its BF16, the 16 GB file 0.0961), with the routed experts in system memory and a cache for the hot ones on the card, on FLE 2.1. Runs with 65,536 tokens of context, also with a desktop on the card; a slower PCIe link lowers the speed. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 16 GB cards when the machine has 48 GB of system RAM or more: the 24 GB file, closer to the original (KL divergence 0.0363 against its BF16, the 16 GB file 0.0961), with the routed experts in system memory and a cache for the hot ones on the card, on FLE 2.2. 280 tok/s decode and 6,581 tok/s prompt reading with 65,536 tokens of context on an RTX PRO 4500 limited to 16 GB, with another 1 GB taken for a desktop; a slower PCIe link lowers both. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.2 or newer. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated"
@@ -43,7 +43,7 @@ size = 404594
 prefer = ["fle"]
 strict = true
 line = "dense"
-min_version = "v2.1.0"
+min_version = "v2.2.0"
 
 [run]
 context = 65536
@@ -75,7 +75,11 @@ FLE_BASALT_PDL = "1"
 FLE_PREFILL_LEAN = "1"
 FLE_MOE_PF = "2"
 FLE_BASALT_MOE_CACHE = "1"
-FLE_MOE_CACHE_AUTO = "5000"
+FLE_MOE_CACHE_AUTO = "5150"
+FLE_BASALT_PROMPT = "2"
+FLE_BASALT_PROMPT_LEIHE = "3"
+FLE_BASALT_PROMPT_UB = "2048"
+FLE_BASALT_PROMPT_UB_RESERVE = "512"
 FLE_MOE_ROWS = "512"
 FLE_QSA_ROWS = "512"
 FLE_BASALT_KETTE_TOK0 = "1"
@@ -90,8 +94,9 @@ FLE_MTP_VOCAB_KONTEXT = "4096"
 os = "windows"
 drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
 args = ["-ctk", "f16", "-ctv", "f16", "--spec-draft-n-max", "3"]
+env = { FLE_MOE_CACHE_AUTO = "5000" }
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE",
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE", "FLE_BASALT_PROMPT", "FLE_BASALT_PROMPT_LEIHE", "FLE_BASALT_PROMPT_UB", "FLE_BASALT_PROMPT_UB_RESERVE",
   "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
 
 [requires]
@@ -100,3 +105,8 @@ ram_is_minimum = true
 vram_gib = 16
 vram_is_minimum = true
 
+[[measured]]
+tok_s = 280
+gpu_gib = 15
+gpu_gib_max = 20
+on = "RTX PRO 4500 limited to 16 GB with another 1 GB taken for a desktop, Linux, FLE 2.2.0, 64k context, vision on the CPU, PCIe 5.0 x16, 24 agent tasks, answers of up to 600 tokens, thinking off, 3 runs, 26 Dec 2026"

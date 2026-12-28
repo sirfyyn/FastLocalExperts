@@ -429,13 +429,19 @@ bool is_path_like(const std::string & s) {
            (s.size() > 5 && s.compare(s.size() - 5, 5, ".toml") == 0);
 }
 
-// finds the file of a recipe in the models folder: <dir>/<file>, <dir>/<basename>, <dir>/<repo>/<file>
+// finds the file of a recipe in the models folder: <dir>/<file>, <dir>/<basename>, <dir>/<repo>/<file>, and in FLE Link's folder <dir>/<owner>__<name>/<file>
 std::string find_model_file(const std::vector<std::string> & roots, const std::string & repo, const std::string & file) {
     for (const auto & r : roots) {
         std::vector<std::string> cand = { join(r, file), join(r, base_of(file)) };
         if (!repo.empty()) {
             cand.push_back(join(join(r, repo), file));
             cand.push_back(join(join(r, repo), base_of(file)));
+            std::string flat = repo;
+            for (size_t i = flat.find('/'); i != std::string::npos; i = flat.find('/', i + 2)) {
+                flat.replace(i, 1, "__");
+            }
+            cand.push_back(join(join(r, flat), file));
+            cand.push_back(join(join(r, flat), base_of(file)));
         }
         for (const auto & c : cand) {
             if (file_exists(c)) {
@@ -622,11 +628,19 @@ bool fle_recipe_load(const fle_recipe_ctx & ctx, fle_recipe_result & res, std::s
         mmproj_path = resolve("mmproj", get_str(*m, "repo"), get_str(*m, "file"));
     }
     std::vector<std::pair<std::string, std::string>> extras;
+    std::vector<std::string> ohne; // placeholders of files the recipe can do without: the settings that name them are left out
     if (const tv * e = path_get(doc, "extra")) {
         if (e->k == tv::ARR) {
             for (const auto & x : e->a) {
                 const std::string key = get_str(x, "key");
-                extras.emplace_back(key, resolve("extra " + key, get_str(x, "repo"), get_str(x, "file")));
+                // "window" (FLE_BASALT_DENSE_FP4, the decode windows' own projections) is a lever and no part of the model: without the file the recipe starts all the same
+                const std::string file = get_str(x, "file"), repo = get_str(x, "repo");
+                if (key == "window" && find_model_file(roots, repo.empty() ? model_repo : repo, file).empty()) {
+                    ohne.push_back("{extra:" + key + "}");
+                    res.notes.push_back("note: " + file + " is not here (" + (repo.empty() ? model_repo : repo) + "): the recipe runs without it, answers come a little slower");
+                    continue;
+                }
+                extras.emplace_back(key, resolve("extra " + key, repo, file));
             }
         }
     }
@@ -776,6 +790,9 @@ bool fle_recipe_load(const fle_recipe_ctx & ctx, fle_recipe_result & res, std::s
     for (const auto & a : args) {
         res.args.push_back(sub(a));
     }
+    env.erase(std::remove_if(env.begin(), env.end(), [&](const std::pair<std::string, std::string> & e) {
+        return std::any_of(ohne.begin(), ohne.end(), [&](const std::string & o) { return e.second.find(o) != std::string::npos; });
+    }), env.end());
     for (auto & e : env) {
         e.second = sub(e.second);
     }

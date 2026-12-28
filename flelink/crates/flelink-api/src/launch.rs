@@ -700,6 +700,31 @@ pub struct AutoInput<'a> {
     pub data_dir: &'a Path,
 }
 
+/// The expert cache option of the FLE engines up to v1.2.x.
+const OLD_CACHE_FLAG: &str = "--moe-expert-cache-inserts";
+
+/// Does this engine know `OLD_CACHE_FLAG`? Read from its own help, once per version of the file. An engine that prints no
+/// help (or a fragment of one) says nothing, so the start stays as it was.
+fn knows_old_cache_flag(path: &str) -> bool {
+    type Key = (String, Option<std::time::SystemTime>);
+    static SEEN: std::sync::Mutex<std::collections::BTreeMap<Key, bool>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let p = Path::new(path);
+    let Ok(md) = std::fs::metadata(p) else {
+        return true;
+    };
+    let key = (path.to_string(), md.modified().ok());
+    if let Some(k) = SEEN.lock().unwrap().get(&key) {
+        return *k;
+    }
+    let dir = p.parent().unwrap_or(Path::new("."));
+    let ld = (!cfg!(windows)).then_some(dir);
+    let (_, help) = flelink_core::launch::run_capture(p, &["--help"], 60, Some(dir), ld);
+    let known = !help.contains("--port") || help.contains(OLD_CACHE_FLAG);
+    SEEN.lock().unwrap().insert(key, known);
+    known
+}
+
 /// The command FLE Studio picks for this model on this machine.
 pub fn auto_plan(i: &AutoInput) -> R<Plan> {
     let (launch, chat) = (&i.settings["launch"], &i.settings["chat"]);
@@ -856,6 +881,12 @@ pub fn auto_plan(i: &AutoInput) -> R<Plan> {
             &threads.to_string(),
         ] {
             args.push(a.to_string());
+        }
+        // FLE 2.x refuses the option ("invalid argument") and the model does not start
+        if !knows_old_cache_flag(engine["path"].as_str().unwrap_or("")) {
+            if let Some(p) = args.iter().position(|a| a == OLD_CACHE_FLAG) {
+                args.drain(p..p + 2);
+            }
         }
         let expert = num(&info, "expert_bytes");
         let mut pinned = launch["pinned_load"]

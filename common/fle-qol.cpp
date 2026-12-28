@@ -286,7 +286,7 @@ int fle_recipe_expand_argv(int argc, char ** argv, std::vector<std::string> & ou
         for (const auto & m : res.missing) {
             fprintf(stderr, "  %s\n", m.c_str());
         }
-        fprintf(stderr, "put them in the models folder (--recipe-models DIR or $FLE_MODELS_DIR; looked in the folder, in <repo>/ below it,\n"
+        fprintf(stderr, "put them in the models folder (--recipe-models DIR or $FLE_MODELS_DIR; looked in the folder, in <repo>/ and <owner>__<name>/ below it,\n"
                         "and next to the recipe), or download them first (see the model page in the recipe); --recipe-print shows the command line\n");
         return -1;
     }

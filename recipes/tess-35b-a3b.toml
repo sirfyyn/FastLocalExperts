@@ -1,8 +1,8 @@
 id = "tess-35b-a3b"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (32 GB, sped up)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.2 - GGUF (32 GB, sped up)"
 name = "Tess v2 35B-A3B (Qwen 4)"
 license = "Apache-2.0"
-note = "Tess v2 for 32 GB cards: Swift-Qwen4-35B-A3B trained for agents, as our own quant with a draft head, on FLE 2.1 (prompt reading and decode with Basalt). 360 tok/s decode and 10,177 tok/s prompt reading on agent tasks on an RTX PRO 4500, 1.9x the decode of llama.cpp with unsloth's UD-Q4_K_XL; KL divergence 0.0129 against its BF16 (unsloth's quant: 0.0440 against Qwen4). It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 32 GB cards: Swift-Qwen4-35B-A3B trained for agents, as our own quant with a draft head, on FLE 2.2 (prompt reading and decode with Basalt). 388 tok/s decode and 11,650 tok/s prompt reading on agent tasks on an RTX PRO 4500 (330 tok/s in short answers with thinking on); KL divergence 0.0129 against its BF16 (unsloth's quant: 0.0440 against Qwen4). It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp"
@@ -99,6 +99,6 @@ vram_gib = 30
 vram_is_minimum = true
 
 [[measured]]
-tok_s = 360
+tok_s = 388
 gpu_gib = 30
-on = "RTX PRO 4500 Blackwell 32 GB, Linux, FLE 2.1.0, 64k context, vision on the card, 24 agent tasks, 3 runs, 23 Dec 2026; llama.cpp with unsloth UD-Q4_K_XL 191 (18-19 Dec)"
+on = "RTX PRO 4500 Blackwell 32 GB, Linux, FLE 2.2.0, 64k context, vision on the card, 24 agent tasks, answers of up to 600 tokens, thinking off, 3 runs, 26 Dec 2026; 330 with thinking on and answers of up to 300 tokens"

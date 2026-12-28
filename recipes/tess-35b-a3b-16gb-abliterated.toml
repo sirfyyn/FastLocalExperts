@@ -1,9 +1,9 @@
 id = "tess-35b-a3b-16gb-abliterated"
-title = "Tess v2 - Qwen4 35B A3B - FLE 2.1 - GGUF (16 GB, abliterated)"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.2 - GGUF (16 GB, abliterated)"
 name = "Tess v2 35B-A3B (Qwen 4), 16 GB, abliterated"
 license = "Apache-2.0"
 on_request = true
-note = "Tess v2 for 16 GB cards, a small part of the routed experts in system memory and a cache for the others that fills the card up to a fixed reserve, so it also fits with a desktop on the card: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.1 (decode with Basalt); the vision projector runs on the CPU. Runs with 65,536 tokens of context; KL divergence 0.0961 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality-abliterated is closer to the original but reads prompts more slowly. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.1 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
+note = "Tess v2 for 16 GB cards, a small part of the routed experts in system memory and a cache for the others that fills the card up to a fixed reserve, so it also fits with a desktop on the card: Swift-Qwen4-35B-A3B with the refusal direction removed from the weights, trained for agents, with expert weights from ukisai's GSQ-RCO quant where they are unchanged, on FLE 2.2 (prompt reading and decode with Basalt); the vision projector runs on the CPU. 363 tok/s decode and 8,454 tok/s prompt reading with 65,536 tokens of context on an RTX PRO 4500 limited to 16 GB, with another 1 GB taken for a desktop; a smaller card is slower; KL divergence 0.0961 against its BF16 (UD-Q2_K_XL: 0.1106 against Qwen4). With enough system RAM, tess-35b-a3b-16gb-quality-abliterated is closer to the original but reads prompts more slowly. It no longer refuses requests the original refused for safety reasons: you are responsible for what you do with it. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs FLE 2.2 or newer; Basalt runs on Linux with a Blackwell GPU, elsewhere FLE computes alone. Licence: Apache-2.0, see the model page."
 
 [model]
 repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp-Abliterated"
@@ -37,7 +37,7 @@ size = 404594
 prefer = ["fle"]
 strict = true
 line = "dense"
-min_version = "v2.1.0"
+min_version = "v2.2.0"
 
 [run]
 context = 65536
@@ -71,7 +71,11 @@ FLE_PREFILL_LEAN = "1"
 FLE_MOE_PF = "2"
 FLE_MOE_PINNED = "1"
 FLE_BASALT_MOE_CACHE = "1"
-FLE_MOE_CACHE_AUTO = "3400"
+FLE_MOE_CACHE_AUTO = "3500"
+FLE_BASALT_PROMPT = "2"
+FLE_BASALT_PROMPT_LEIHE = "3"
+FLE_BASALT_PROMPT_UB = "2048"
+FLE_BASALT_PROMPT_UB_RESERVE = "512"
 FLE_MOE_ROWS = "512"
 FLE_QSA_ROWS = "512"
 FLE_BASALT_KETTE_TOK0 = "1"
@@ -86,8 +90,9 @@ FLE_MTP_VOCAB_KONTEXT = "4096"
 os = "windows"
 drop_args = ["--no-spec-draft-backend-sampling", "-ctkd", "-ctvd"]
 args = ["-ctk", "f16", "-ctv", "f16", "--spec-draft-n-max", "3"]
+env = { FLE_MOE_CACHE_AUTO = "3400" }
 drop_env = ["FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
-  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE",
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_MOE_CACHE", "FLE_BASALT_PROMPT", "FLE_BASALT_PROMPT_LEIHE", "FLE_BASALT_PROMPT_UB", "FLE_BASALT_PROMPT_UB_RESERVE",
   "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
 
 [requires]
@@ -95,3 +100,8 @@ ram_gib = 32
 vram_gib = 16
 vram_is_minimum = true
 
+[[measured]]
+tok_s = 363
+gpu_gib = 15
+gpu_gib_max = 20
+on = "RTX PRO 4500 limited to 16 GB with another 1 GB taken for a desktop, Linux, FLE 2.2.0, 64k context, vision on the CPU, PCIe 5.0 x16, 24 agent tasks, answers of up to 600 tokens, thinking off, 3 runs, 26 Dec 2026"

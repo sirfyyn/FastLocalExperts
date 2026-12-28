@@ -1173,7 +1173,10 @@ impl App {
                 ("Enter, click", "start, open or go there"),
                 ("/", "search Hugging Face"),
                 ("m", "what this computer has"),
-                ("u, l", "when FLE 2.0 is out: how to install it, or not now"),
+                (
+                    "u, l",
+                    "when a new FLE is out: how to install it, or not now",
+                ),
             ],
             Screen::Machine => vec![("Esc", "back")],
             Screen::Models => vec![

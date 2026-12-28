@@ -684,7 +684,9 @@ impl Engines {
         } else {
             "cpu"
         };
-        let flavor = if help.contains("--moe-expert-cache-inserts") {
+        // FLE 2.x no longer has the expert cache option of v1.2.x; --recipe-dir came with it and no upstream engine has it
+        let flavor = if help.contains("--moe-expert-cache-inserts") || help.contains("--recipe-dir")
+        {
             "fle"
         } else {
             "upstream"

@@ -88,7 +88,7 @@ function cardText(v) {
   if (v.result) return [v.result.status === "failed" ? "Update did not work" : "FLE Link was updated", v.result.tag || ""];
   const show = visible(v);
   if (show.app) return [`FLE Link ${v.app.version} is available`, `You have ${v.current}`];
-  if (show.fle2) return ["FLE 2.0 is out", `Version ${v.fle2.version}; you have FLE Link ${v.current}`];
+  if (show.fle2) return [`FLE Link ${v.fle2.version} is available`, `You have ${v.current}`];
   const e = v.engines.find((x) => !x.dismissed);
   return [`${e.label} update`, `${e.installed} → ${e.latest}`];
 }
@@ -242,10 +242,9 @@ function details() {
   }
   if (show.fle2) {
     const f = v.fle2;
-    // FLE Link 0.1.x installs nothing of 2.0 by itself: it names the command and the release page, and keeps working
-    parts.push(h("div", null, h("h3", null, "FLE 2.0 is out"),
-      h("p", null, `Version ${f.version}. FLE 2.0 is one package: the engine, FLE Link and the monitor. Your models, chats and settings stay where they are. `
-        + `You have FLE Link ${v.current}, and it keeps working if you stay.`)),
+    // a package of 2.x replaces nothing by itself: this names the command and the release page, and the installed version keeps working
+    parts.push(h("div", null, h("h3", null, `FLE Link ${f.version} is available`),
+      h("p", null, `You have ${v.current}`)),
       renderNotes(f.notes),
       h("a", { class: "small", href: f.url, target: "_blank", rel: "noopener" }, "Release page on GitHub ", icon("external", "sm")),
       h("p", { class: "small muted" }, "To install it, run this command in a terminal. FLE Link does not install anything by itself:"),
@@ -347,8 +346,7 @@ export function updatesSection({ section, toggle, save }) {
     if (!v) { clear(info, h("span", { class: "small faint" }, "Loading …")); return; }
     const where = { binary: "the installer", app: "the desktop app", cargo: "cargo", source: "a source build" }[v.install.kind] || v.install.kind;
     const status = !v.enabled ? "Checking is off." : v.checked ? `Last checked: ${when(v.checked)}.` : "Not checked yet.";
-    const fle2 = v.enabled && v.fle2 ? ` FLE 2.0 is out (${v.fle2.version}).` : "";
-    const found = v.enabled && v.app ? `FLE Link ${v.app.version} is available.` : v.enabled && v.checked && !v.error ? "FLE Link is up to date." : "";
+    const found = v.enabled && v.app ? `FLE Link ${v.app.version} is available.` : v.enabled && v.fle2 ? `FLE Link ${v.fle2.version} is available.` : v.enabled && v.checked && !v.error ? "FLE Link is up to date." : "";
     clear(info,
       h("label", { class: "row" }, toggle(v.enabled, (on) => flip({ check: on }, false)),
         h("span", null, "Check for updates (about once a day)")),
@@ -363,7 +361,7 @@ export function updatesSection({ section, toggle, save }) {
         h("span", null, "Include pre-releases")),
       h("div", { class: "row wrap" },
         h("button", { class: "btn", id: "update-check-now", disabled: !v.enabled, onclick: check }, icon("refresh", "sm"), "Check now"),
-        h("span", { class: "small muted" }, [status, found].filter(Boolean).join(" ") + fle2)),
+        h("span", { class: "small muted" }, [status, found].filter(Boolean).join(" "))),
       v.error && v.enabled ? h("span", { class: "small faint" }, `Could not check: ${v.error}`) : null,
       h("span", { class: "small faint" }, `Installed with ${where}${v.install.service ? " (as a service)" : ""}. `
         + "The check asks api.github.com for the latest release and sends nothing about you or this machine."));

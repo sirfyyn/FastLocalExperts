@@ -1,0 +1,134 @@
+# The parts: the model file (tools/nvfp4-quant/nvfp4_quant.py build, from Tess v2 in BF16 and the released 32 GB file, rule gptq); the window file (tools/nvfp4-quant/window_file.py: the dense
+# projections of the decode windows in NVFP4); the draft head trained on this file, with its own stop rules inside (tools/nvfp4-quant/head_rule.py).
+id = "tess-35b-a3b-32gb-fast"
+title = "Tess v2 - Qwen4 35B A3B - FLE 2.2 - GGUF (32 GB, fast, coarser experts)"
+name = "Tess v2 35B-A3B (Qwen 4), fast"
+license = "Apache-2.0"
+note = "The fast, coarser Tess v2 for 32 GB cards: the same model as tess-35b-a3b, but its routed experts are rounded to 4-bit NVFP4, prompts compute them with 4-bit inputs and the answers read the dense projections in 4 bits too. 591 tok/s decode and 20,117 tok/s prompt reading on agent tasks on an RTX PRO 4500 (507 tok/s in short answers with thinking on), with the n-gram table in RAM: that takes about 55 GB of free memory, with less it reads the table from the disk and is a little slower. Quicker, and further from the original weights: KL divergence 0.047 while reading and 0.037 while writing against its BF16, the accurate 32 GB file has 0.0225 in the same test. Take tess-35b-a3b when quality matters more than speed. It does its reasoning in the thinking block: leave thinking on. The separate n-gram (PLE) table is read from your disk, so put the models folder on a fast NVMe. Needs Linux and a Blackwell card with 32 GB; elsewhere FLE computes the file alone and the accurate recipe is the better choice. Licence: Apache-2.0, see the model page."
+
+[model]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp"
+files = ["Tess-v2-Qwen4-35B-A3B-32GB-fast.gguf"]
+size = 22157578240
+
+[model.sha256]
+"Tess-v2-Qwen4-35B-A3B-32GB-fast.gguf" = "a1a441e0bd52c54608ba9d9d8f7c675190f0a3dc69c1d8cc37503c608689cd47"
+
+# trained on this file; its stop rules for temperature 1 and 0 are metadata of the file (fle.wurf.regel, fle.wurf.regel_t0), so head and rule cannot be mixed up
+[draft]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-fast-MTPv4-Q8_0.gguf"
+sha256 = "724ae25273d22470b156c5fa60ed425ab901df47a749a714fba9f573eae895b3"
+size = 2006807872
+
+[mmproj]
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+sha256 = "fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
+size = 902822112
+
+[[extra]]
+key = "ple"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "Tess-Qwen4-35B-A3B-PLE-BF16.gguf"
+sha256 = "d63e4a872574f6d4154392f41d77d3ec28d350681bf92b1860396824df48166f"
+size = 40960920384
+
+[[extra]]
+key = "vocab"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-FLE-GGUF"
+file = "tess-mtp-vocab.txt"
+sha256 = "523116cf2fa9405961a6a641741a361b87cf1e1b91b7a739e907bee261667061"
+size = 404594
+
+# the decode windows' dense projections (a GGUF container; not named .gguf because it is no model: programs that list a folder's or a page's .gguf files would offer it as one)
+[[extra]]
+key = "window"
+repo = "sirfyyn/Tess-Qwen4-35B-A3B-GGUF-SpedUp"
+file = "Tess-v2-Qwen4-35B-A3B-32GB-fast-window.fp4"
+sha256 = "d2a54fcee2a584ca3462b0dae0b9af1a2754563e8322149a6c8e2fab3aebc41c"
+size = 660618912
+
+[engine]
+prefer = ["fle"]
+strict = true
+line = "dense"
+min_version = "v2.2.0"
+
+[run]
+context = 65536
+args = [
+  "--jinja", "-ngl", "auto", "-t", "{physical_cores_up_to_8}", "-fa", "on", "--parallel", "1",
+  "-ctk", "q8_0", "-ctv", "q8_0", "-ctkd", "q8_0", "-ctvd", "q8_0",
+  "-b", "4096", "-ub", "4096", "-fit", "on", "--fit-target", "1024",
+  "--ple", "{extra:ple}", "-mm", "{mmproj}",
+  "--spec-type", "draft-mtp", "-md", "{draft}", "-ngld", "99", "--spec-draft-n-max", "7", "--no-spec-draft-backend-sampling",
+  "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0", "--presence-penalty", "0", "--repeat-penalty", "1.0",
+]
+unset_env = ["FLE_MOE_CACHE_BUDGET_FIT", "FLE_MOE_PROFILE_SAVE_SEC", "FLE_MOE_ADMIT_FREQ", "FLE_MOE_EVICT_OLDEST",
+  "FLE_MOE_OBS_MAXTOK", "FLE_MC_OVERLAP", "FLE_HC_FUSED", "FLE_CKPT_TAIL", "FLE_SLOT_EARLY_SAVE",
+  "FLE_CACHE_GUARD_SLOT", "FLE_UBATCH_LEND", "FLE_UBATCH_PREFETCH", "FLE_UBATCH_PREFETCH_SLOTS",
+  "FLE_MOE_CACHE_BIAS", "FLE_MOE_CACHE_BUDGET_MIB", "FLE_MOE_PROFILE"]
+
+[run.env]
+# what this recipe adds to the accurate one
+FLE_BASALT_NVFP4_TILES = "1"      # decode: the experts on the tensor-core tiles (0: the int8 kernels)
+FLE_BASALT_PROMPT_FP4 = "1"       # prompts: the experts on the 4-bit tensor cores (2: llama.cpp's int8 products, 0: FLE's graph)
+FLE_BASALT_DENSE_FP4 = "{extra:window}"   # LOSSY, decode: the GDN projections and attn_q in NVFP4: 6.5 % more speed, the KL divergence of the answers goes from 0.0225 (accurate file) to 0.0371 with everything here. A missing file costs only the speed-up, one line says so
+FLE_BASALT_DENSE_FP4_FREI = "4000"        # MiB that must stay free behind them (int8 rows 1343, arena 296, output head 288, the rest of the start about 250, prompt chain); with a big desktop on the card they are left out
+FLE_BASALT_DENSE_I8 = "1"         # LOSSY: the other dense projections as int8 rows
+FLE_BASALT_HC_FP8 = "1"           # LOSSY: the hyper-connections as E4M3 rows
+FLE_BASALT_VHEAD = "1"            # decode: output head with a 4-bit screen, exact rows decide
+FLE_BASALT_MTP_KOPF = "4"         # draft: the same for the shortlist head
+FLE_BASALT_FRUEH = "3"            # the next window starts before the host has its batch: 2.8 % more speed, same texts
+FLE_BASALT_PROMPT_UB = "16384"    # prompts in chunks of 16,384 rows; the chain takes smaller ones by itself when the card is short of memory
+FLE_BASALT_PROMPT_SEL = "2"       # LOSSY: block scores in BF16
+FLE_BASALT_PROMPT_QKV16 = "1"     # LOSSY: BF16 rows of q, k and v
+FLE_BASALT_PROMPT_IDX8 = "1"      # LOSSY: the indexer's projections as int8 rows
+FLE_PROMPT_SCHNITTFREI = "2"      # checkpoints inside a chunk instead of cutting it
+GGML_CUDA_MMQ_PREC = "q8"         # FLE's own graph (images, windows Basalt hands back): 8-bit instead of 4-bit expert inputs
+# from here on as in tess-35b-a3b
+FLE_MTP_VOCAB = "{extra:vocab}"
+FLE_MTP_VOCAB_N = "32768"
+FLE_SAMPLE_TOPK = "1"
+FLE_BASALT = "1"
+FLE_BASALT_MTP = "1"
+FLE_BASALT_MTP_KETTE = "1"
+FLE_BASALT_KAND = "1"
+FLE_BASALT_KOPF = "1"
+FLE_GDN_PROLOGUE = "1"
+FLE_BASALT_COMMIT_NEBEN = "1"
+FLE_BASALT_PDL = "1"
+FLE_MOE_PF = "2"
+FLE_HC_PF = "1"
+FLE_QSA_ROWS = "512"
+FLE_PREFILL_LEAN = "1"
+FLE_BASALT_PROMPT = "2"
+FLE_BASALT_KETTE_TOK0 = "1"
+FLE_GRAPH_STUB = "3"
+FLE_DOWN_SUB8 = "1"
+FLE_BASALT_MAXWIN = "8"
+FLE_WURF = "1"
+FLE_WURF_TD = "0.7"
+FLE_WURF_HALT = "1"
+FLE_MTP_VOCAB_KONTEXT = "4096"
+
+[[run.variant]]
+os = "windows"
+drop_args = ["-ctkd", "-ctvd", "--no-spec-draft-backend-sampling"]
+args = ["-ctk", "f16", "-ctv", "f16", "-b", "1024", "-ub", "1024", "--spec-draft-n-max", "3"]
+drop_env = ["FLE_HC_PF", "FLE_QSA_ROWS", "FLE_PREFILL_LEAN", "FLE_BASALT", "FLE_BASALT_MTP", "FLE_BASALT_MTP_KETTE", "FLE_BASALT_KAND", "FLE_BASALT_KOPF",
+  "FLE_BASALT_COMMIT_NEBEN", "FLE_BASALT_PDL", "FLE_BASALT_NVFP4_TILES", "FLE_BASALT_PROMPT_FP4", "FLE_BASALT_DENSE_FP4", "FLE_BASALT_DENSE_FP4_FREI", "FLE_BASALT_DENSE_I8",
+  "FLE_BASALT_HC_FP8", "FLE_BASALT_VHEAD", "FLE_BASALT_MTP_KOPF", "FLE_BASALT_FRUEH", "FLE_BASALT_PROMPT_UB", "FLE_BASALT_PROMPT_SEL", "FLE_BASALT_PROMPT_QKV16",
+  "FLE_BASALT_PROMPT_IDX8", "FLE_PROMPT_SCHNITTFREI",
+  "FLE_BASALT_PROMPT", "FLE_BASALT_KETTE_TOK0", "FLE_GRAPH_STUB", "FLE_DOWN_SUB8", "FLE_BASALT_MAXWIN", "FLE_WURF", "FLE_WURF_TD", "FLE_WURF_HALT", "FLE_MTP_VOCAB_KONTEXT"]
+
+[requires]
+ram_gib = 32
+vram_gib = 30
+vram_is_minimum = true
+
+[[measured]]
+tok_s = 591
+gpu_gib = 30
+on = "RTX PRO 4500 Blackwell 32 GB, Linux, FLE 2.2.0, 64k context, vision on the card, n-gram table in RAM, 24 agent tasks, answers of up to 600 tokens, thinking off, 3 runs, 26 Dec 2026; 507 with thinking on and answers of up to 300 tokens"

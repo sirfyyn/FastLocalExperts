@@ -1215,7 +1215,7 @@ impl Recipe {
 /// the release packs as its recipe archive; no copy in this folder.
 /// Tess v2 ships in two lines: sped up (the ids without suffix, suggested by card size) and abliterated
 /// (`-abliterated`, on request only).
-const BUILTIN_TOML: [&str; 9] = [
+const BUILTIN_TOML: [&str; 10] = [
     include_str!("../../../../recipes/kate-27b-dspine.toml"),
     include_str!("../../../../recipes/tess-35b-a3b.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-24gb.toml"),
@@ -1225,6 +1225,7 @@ const BUILTIN_TOML: [&str; 9] = [
     include_str!("../../../../recipes/tess-35b-a3b-24gb-abliterated.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-16gb-abliterated.toml"),
     include_str!("../../../../recipes/tess-35b-a3b-16gb-quality-abliterated.toml"),
+    include_str!("../../../../recipes/tess-35b-a3b-32gb-fast.toml"),
 ];
 
 /// The recipe folder of the engine (FastLocalExperts/recipes), for the tests that read the files themselves.
@@ -1827,17 +1828,25 @@ mod tests {
             .into_iter()
             .filter(|r| r.id.starts_with("tess-35b-a3b"))
             .collect();
-        assert_eq!(mit.len(), 8);
+        assert_eq!(mit.len(), 9);
         for r in &mit {
+            let fast = r.id == "tess-35b-a3b-32gb-fast"; // FLE 2.2: NVFP4 experts
             assert_eq!(
                 r.run.env.contains_key("FLE_BASALT_PROMPT"),
-                !r.id.contains("16gb"),
+                true,
                 "{}",
                 r.id
             );
-            assert_eq!(r.engine.min_version.as_deref(), Some("v2.1.0"), "{}", r.id);
+            // 2.2.0: prompts on Basalt with experts in host memory (24 and 16 GB)
+            let min = if fast || r.id.contains("24gb") || r.id.contains("16gb") {
+                "v2.2.0"
+            } else {
+                "v2.1.0"
+            };
+            assert_eq!(r.engine.min_version.as_deref(), Some(min), "{}", r.id);
             let lin = r.for_machine("linux", 64 << 30);
-            assert_eq!(n_max(&lin.run.args), "5", "{}", r.id);
+            let n = n_max(&lin.run.args);
+            assert!(n == "5" || (fast && n == "7"), "{}: {n}", r.id);
             assert_eq!(
                 lin.run.env.get("FLE_WURF_HALT").map(String::as_str),
                 Some("1"),
@@ -2240,16 +2249,22 @@ temperature = 0.2
         let get = |id: &str| all.iter().find(|r| r.id == id).unwrap();
         let has = |r: &Recipe, pair: [&str; 2]| r.run.args.windows(2).any(|w| w == pair);
         let tess = ["tess-35b-a3b", "tess-35b-a3b-24gb", "tess-35b-a3b-16gb"];
-        let tags = ["v1.2.5", "v1.2.6", "v1.4.1", "v1.5.1", "v2.0.0", "v2.1.0"];
+        let tags = [
+            "v1.2.5", "v1.2.6", "v1.4.1", "v1.5.1", "v2.0.0", "v2.1.0", "v2.2.0",
+        ];
         for &id in DRAFTS {
             let r = get(id);
             assert_eq!(r.engine.line, EngineLine::Dense, "{id}");
             // every Tess v2 recipe uses the shared draws and the early draft end of FLE 2.1.0
-            let min = "v2.1.0";
+            let min = if id == "tess-35b-a3b" {
+                "v2.1.0"
+            } else {
+                "v2.2.0"
+            };
             assert_eq!(r.engine.min_version.as_deref(), Some(min), "{id}");
             // FLE 2.x: the newest release is FLE 2.1, and it is admitted; a 1.x dense build is too old for the recipe
             let picked = crate::engines::pick_tag(tags, &r.engine).unwrap();
-            assert_eq!(picked, "v2.1.0", "{id}");
+            assert_eq!(picked, "v2.2.0", "{id}");
             assert!(!engine_too_old(&picked, min), "{id}");
             assert!(engine_too_old("fle-cuda-v1.5.1", "v2.0.0"), "{id}");
             assert!(r.engine.admits("fle-cuda-v2.0.0"), "{id}");
@@ -2335,9 +2350,9 @@ temperature = 0.2
         }
 
         // 2.1.0: both 16 GB recipes keep 1 GB free with a desktop on the card: the expert cache fills the card up to a reserve
-        for (id, reserve) in [
-            ("tess-35b-a3b-16gb", "3400"),
-            ("tess-35b-a3b-16gb-quality", "5000"),
+        for (id, reserve, windows) in [
+            ("tess-35b-a3b-16gb", "3500", "3400"),
+            ("tess-35b-a3b-16gb-quality", "5150", "5000"),
         ] {
             let q = get(id);
             let env = |k: &str| q.run.env.get(k).map(String::as_str);
@@ -2359,7 +2374,7 @@ temperature = 0.2
             );
             assert_eq!(
                 win.run.env.get("FLE_MOE_CACHE_AUTO").map(String::as_str),
-                Some(reserve),
+                Some(windows),
                 "{id}"
             );
         }
@@ -2369,7 +2384,7 @@ temperature = 0.2
         assert_eq!(kate.engine.min_version.as_deref(), Some("v1.4.1"));
         assert_eq!(
             crate::engines::pick_tag(tags, &kate.engine).as_deref(),
-            Some("v2.1.0")
+            Some("v2.2.0")
         );
         assert!(
             !kate.run.env.keys().any(|k| k.starts_with("FLE_BASALT")),

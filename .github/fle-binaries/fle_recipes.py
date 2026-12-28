@@ -118,6 +118,12 @@ def check(directory):
         for m in re.finditer(r"\{extra:([^}]*)\}", text):
             if m.group(1) not in keys:
                 errors.append("%s: {extra:%s} has no [[extra]] with that key" % (where, m.group(1)))
+        sums = list(model.get("sha256", {}).items())
+        sums += [(k, r[k].get("sha256", "")) for k in ("draft", "mmproj") if isinstance(r.get(k), dict)]
+        sums += [("extra %s" % x.get("key"), x.get("sha256", "")) for x in r.get("extra", [])]
+        for k, v in sums:
+            if v and not re.match(r"^[0-9a-f]{64}$", str(v)):
+                errors.append("%s: the sha256 of %s is %r, not a checksum: FLE Link would refuse the downloaded file" % (where, k, v))
         if "PENDING" in text:
             warnings.append("%s: still has a PENDING marker" % where)
     return errors, warnings

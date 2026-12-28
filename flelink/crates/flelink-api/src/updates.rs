@@ -104,12 +104,13 @@ pub fn installer_command() -> &'static str {
 }
 
 /// A found 2.x release as the notice to show, or `None` when it does not apply to this program: the tag is checked again
-/// (the file in the data folder is not trusted), the link is built from it, and a program that is 2.x itself needs no bridge.
+/// (the file in the data folder is not trusted), and the link is built from it. A program that is 2.x itself hears of a newer 2.x
+/// the same way: these releases are in FastLocalExperts, `flelink update` looks at FLE Link 0.1.x.
 fn fle2_notice_from(found: &Value) -> Option<Value> {
     let tag = found["tag"].as_str().filter(|t| plain_tag(t))?;
     let version = tag.trim_start_matches('v');
     let current = env!("CARGO_PKG_VERSION");
-    if version_key(current).is_none_or(|k| k.0 >= 2) || !is_newer(version, current) {
+    if !is_newer(version, current) {
         return None;
     }
     let mut out = found.clone();
@@ -124,9 +125,9 @@ fn fle2_notice_from(found: &Value) -> Option<Value> {
 /// The words for a terminal: what 2.0 is, that nothing changes without a yes, and the command.
 pub fn fle2_text(notice: &Value) -> String {
     format!(
-        "FLE 2.0 is out (version {}): {}\n\
+        "FLE {} is out: {}\n\
          It is one package: the engine, FLE Link and the monitor. Your models, chats and settings stay where they are, and \
-         this version keeps working if you stay. FLE Link installs nothing by itself; to install 2.0, run:\n  {}",
+         this version keeps working if you stay. FLE Link installs nothing by itself; to install it, run:\n  {}",
         notice["version"].as_str().unwrap_or(""),
         notice["url"].as_str().unwrap_or(""),
         notice["command"].as_str().unwrap_or("")
@@ -1095,7 +1096,13 @@ pub fn cli(
             .unwrap_or_default()
     };
     if !is_newer(version, current) {
-        return Ok(format!("FLE Link {current} is the newest version.{bridge}"));
+        if !bridge.is_empty() {
+            return Ok(format!(
+                "This is FLE Link {current}. {}",
+                bridge.trim_start()
+            ));
+        }
+        return Ok(format!("FLE Link {current} is the newest version."));
     }
     if check_only {
         return Ok(format!(
@@ -1737,6 +1744,38 @@ mod tests {
         assert!(bridge_later(&d).is_err());
         assert!(!d.join(FLE2_LATER).exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_2x_program_hears_of_a_newer_2x_and_only_of_that() {
+        let current = env!("CARGO_PKG_VERSION");
+        let (major, minor) = {
+            let k = version_key(current).unwrap();
+            (k.0, k.1)
+        };
+        assert!(major >= 2);
+        let newer = format!("v{major}.{}.0", minor + 1);
+        let found = pick_fle2(
+            &json!([{"tag_name": "v1.5.1"}, {"tag_name": newer}, {"tag_name": format!("v{current}")}]),
+        );
+        let n = fle2_notice_from(&found.unwrap()).expect("a newer 2.x is told");
+        assert_eq!(n["tag"], newer.as_str());
+        assert_eq!(n["command"], installer_command());
+        assert!(n["url"].as_str().unwrap().ends_with(&newer));
+        let text = fle2_text(&n);
+        assert!(
+            text.contains(&format!("FLE {} is out", newer.trim_start_matches('v')))
+                && !text.contains("2.0 is out")
+        );
+        // the same version, an older one and a tag that is not a plain version say nothing
+        for tag in [
+            format!("v{current}"),
+            "v2.0.0".into(),
+            "v99.0.0-rc1".into(),
+            "v99.0.0\"><script>".into(),
+        ] {
+            assert!(fle2_notice_from(&json!({"tag": tag})).is_none(), "{tag}");
+        }
     }
 
     #[test]
