@@ -23,7 +23,7 @@ llama-server --recipe tess-35b-a3b --recipe-print       # print the command line
 |---|---|
 | `--recipe NAME\|FILE` | a path (contains `/` or ends in `.toml`) or an id looked up as `<dir>/<id>.toml` |
 | `--recipe-dir DIR` | recipe folder, repeatable; also `$FLE_RECIPE_DIR`; then `recipes/` next to the binary, `../share/fle/recipes`, `./recipes` |
-| `--recipe-models DIR` | where the model files are; also `$FLE_MODELS_DIR`; a file is looked for as `DIR/file`, `DIR/<repo>/file`, then next to the recipe |
+| `--recipe-models DIR` | where the model files are; also `$FLE_MODELS_DIR`; a file is looked for as `DIR/file`, `DIR/<repo>/file`, `DIR/<owner>__<name>/file` (FLE Link's models folder, from v2.2.0), then next to the recipe |
 | `--recipe-vram GiB` | pick the `[[run.variant]]` for this much GPU memory instead of the detected one |
 | `--recipe-print` | print the expanded command line and the environment, do not start |
 
@@ -48,15 +48,15 @@ Rules:
 ### How it fits with FLE Link
 
 The recipe file is the same one. FLE Link downloads the files, picks the engine line, sets its own automatic arguments and then starts
-`llama-server`. With the engine carrying the recipes there are two ways, and they can coexist:
+`llama-server`. With the engine carrying the recipes there are two ways:
 
 1. FLE Link keeps expanding the recipe itself (today) and starts the server with plain arguments. Nothing changes for it.
-2. FLE Link reads `recipes/` from the release of the installed engine and starts `llama-server --recipe ID --recipe-models <its models folder>`.
+2. Not built, an idea: FLE Link reads `recipes/` from the release of the installed engine and starts `llama-server --recipe ID --recipe-models <its models folder>`.
    Then a new switch or a new default arrives with the engine, and FLE Link needs no release for it. The variant choice, the placeholders and
    the "your flags win" rule are the same on both sides, so a recipe behaves the same when started by hand.
 
 The release carries `recipes/*.toml` and `recipes/index.txt` (one id per line, written by `package.py`) next to the program, so that
-`--recipe list` can list them, and as `fle-<sha8>-recipes.tar.gz`; all of it is in `SHA256SUMS` ([RECIPES.md](RECIPES.md)). FLE Link-only fields (the `[model] size` fit check before a download, `[requires]`) stay in FLE Link.
+`--recipe list` can list them ([RECIPES.md](RECIPES.md)). FLE Link-only fields (the `[model] size` fit check before a download, `[requires]`) stay in FLE Link.
 The `min_version` check is not enforced by the engine (it does not know its release tag at run time; `llama_build_info()` is the commit).
 
 ## 2. Start report

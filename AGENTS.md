@@ -266,3 +266,7 @@ Basalt's Qwen4 decode kernels (MIT, `third_party/basalt/`, origin and changes in
 library `libfle-basalt.so` (CMake `-DFLE_BASALT_DECODE=ON`, default OFF) and loaded at run time with `FLE_BASALT=1`; the C interface is
 `include/fle_basalt.h`, FLE's side is `src/fle-basalt*.{h,cpp}`, the library side `third_party/basalt/fle/`. Switches and their defaults:
 [docs/fle/ENV.md](docs/fle/ENV.md). Tests: `test-fle-basalt` (self-test of the library) and `test-fle-basalt-weights` (need a GPU).
+
+Dense projections of a decode window have three forms: FLE's own tensors, int8 rows (`fle/fle_dense_i8.cu`) and NVFP4 rows (`fle/fle_dense_fp4.cu` loads them, the format is in
+`include/basalt/kernels/fle_fp4_rows.hpp`). The GDN layers read them in `mid_chain_pr4057.cuh`, the attention layers in `dense_sk.cu` or `fle_fp4_dense.cu`; `gdn_mid` and `qsa_mid_x` in
+`fle/fle_shadow.cu` choose.
