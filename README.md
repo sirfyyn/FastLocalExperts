@@ -8,7 +8,7 @@
 
 <div align="center">
 
-# FLE 2.0 · Marble
+# FLE 2.2 · Marble
 
 **FLE is a llama.cpp fork that runs large language models fast on one GPU. Version 2 ships the engine, FLE Link,
 the measured recipes and a status monitor as one package.**
